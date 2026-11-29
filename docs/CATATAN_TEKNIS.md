@@ -609,3 +609,10 @@ token dengan metode lain dan **meremehkan prefill MLX**. Klaim "6/8" dan "8/8" d
 selalu diukur ulang di sesi yang sama dengan ukuran yang sama; angka lama tidak dipakai untuk klaim.
 MLX hanya memakai GPU (CPU/GPU; tidak ada backend ANE), jadi selisih prefill adalah selisih kernel GEMM.
 Target berikutnya: prefill (GEMM berkuantisasi M=512).
+
+### 18.1 1.7.3.dev3: alat ukur prefill
+- `BIHABA_BENCH_KERNELS=2` (qwen35): microbench M=512 per tensor (gate+up, down, in_proj, out_proj, q+k+v, o_proj),
+  µs + TFLOPS. Pembanding: `scripts/bench_mlx_kernels.py <model> --m 512`.
+- Transformer `MAX_P` 128 → 512 (buffer saja; default chunk tetap 128). Ukur `bench --prefill-chunk 256/512` untuk 1.7B
+  (selisih prefill terbesar vs MLX: −13.8%).
+- Dicek dengan powermetrics: MLX memakai GPU ~31–36 W, ANE 0 mW → selisih prefill murni kernel.

@@ -4,6 +4,7 @@
 
 Jalankan di lingkungan MLX terbaru (Python ≥3.10), mis.:
   source ~/mlx-env/bin/activate && python scripts/bench_mlx_kernels.py ~/models/Qwythos-9B-Claude
+  ... --m 512   → microbench PREFILL (M=512, TFLOPS), pembanding BIHABA_BENCH_KERNELS=2
 
 Setiap matmul dibuat bergantung pada hasil sebelumnya (seperti decode yang serial), sehingga MLX tidak
 bisa menjalankannya bersamaan. Biaya rantai dependensi (2 kernel kecil) ikut terhitung → angka MLX
@@ -29,7 +30,14 @@ def find(index: dict, pattern: str):
 
 
 def main() -> int:
-    mdir = Path(sys.argv[1]).expanduser()
+    args = sys.argv[1:]
+    M = 1
+    if "--m" in args:
+        i = args.index("--m"); M = int(args[i + 1]); del args[i:i + 2]
+    global R
+    if M > 1:
+        R = 10
+    mdir = Path(args[0]).expanduser()
     cfg = json.loads((mdir / "config.json").read_text())
     q = cfg.get("quantization") or cfg.get("quantization_config") or {}
     idx_path = mdir / "model.safetensors.index.json"
@@ -63,7 +71,9 @@ def main() -> int:
         ("deltanet out_proj", r"layers\.\d+\.linear_attn\.out_proj\.weight$"),
         ("lm_head", r"(^|\.)lm_head\.weight$"),
     ]
-    print(f"▸ Kernel microbench MLX {mx.__version__} (M=1, R={R}, serial, quantized_matmul):")
+    if M > 1:
+        targets = [t for t in targets if t[0] != "lm_head"]   # prefill hanya butuh lm_head untuk token terakhir
+    print(f"▸ Kernel microbench MLX {mx.__version__} (M={M}, R={R}, serial, quantized_matmul):")
     total_ffn = 0.0
     sums: dict = {}
     for nm, pat in targets:
@@ -78,7 +88,7 @@ def main() -> int:
         w, s, b = tensor(key), tensor(base + ".scales"), tensor(base + ".biases")
         gs, bits = qparams(key)
         N, K = w.shape[0], w.shape[1] * 32 // bits
-        x = mx.random.normal((1, K)).astype(s.dtype)
+        x = mx.random.normal((M, K)).astype(s.dtype)
         mx.eval(w, s, b, x)
 
         def run(x0):
@@ -106,7 +116,10 @@ def main() -> int:
             sums["dn"] = sums.get("dn", 0.0) + us
         if nm in ("attn q_proj", "attn k_proj", "attn v_proj"):
             sums["qkv"] = sums.get("qkv", 0.0) + us
-        print(f"   {nm:20s} N={N:<6d} K={K:<6d} {bits}b : {us:8.1f} us  {nbytes / (us * 1e3):5.0f} GB/s")
+        if M > 1:
+            print(f"   {nm:20s} N={N:<6d} K={K:<6d} {bits}b : {us:9.1f} us  {2.0 * M * N * K / (us * 1e6):6.2f} TFLOPS")
+        else:
+            print(f"   {nm:20s} N={N:<6d} K={K:<6d} {bits}b : {us:8.1f} us  {nbytes / (us * 1e3):5.0f} GB/s")
     if total_ffn:
         print(f"   {'ffn gate+up (jumlah)':20s} {'':22s}: {total_ffn:8.1f} us")
     if "dn" in sums:

@@ -277,8 +277,8 @@ static void check_qtensor(const char* name, int bits, int gs, int K, int N) {
 
 struct TransformerEngine {
     static constexpr int MAX_M = 8;     // batas verifikasi spekulatif (draft ≤ 7)
-    static constexpr int MAX_P = 128;   // batas chunk prefill (GEMM: grid y = M/32 → GPU penuh terisi)
-    int prefill_chunk = MAX_P;          // --prefill-chunk (1..128); 8 = perilaku lama
+    static constexpr int MAX_P = 512;   // batas chunk prefill (1.7.3.dev3: 128 → 512, buffer saja; default chunk tetap 128 dari Python)
+    int prefill_chunk = 128;            // --prefill-chunk (1..512); 8 = perilaku lama
     uint64_t model_fp = 0;              // sidik jari model untuk validasi .tstate
 
     std::vector<MappedFile> mapped_files;
@@ -1378,12 +1378,12 @@ int main(int argc, char** argv) {
     }
     @autoreleasepool {
         if (argc < 2) {
-            printf("Usage: %s <model_dir> [--bench 128] [--daemon] [--spec 7] [--max-seq 4096] [--prefill-chunk 128] [--rep-penalty 1.0]\n", argv[0]);
+            printf("Usage: %s <model_dir> [--bench 128] [--daemon] [--spec 7] [--max-seq 4096] [--prefill-chunk 128 (1..512)] [--rep-penalty 1.0]\n", argv[0]);
             return 1;
         }
         std::string model_path = argv[1], state_path = "";
         bool daemon_mode = false, willneed = false;
-        int bench_toks = 0, max_spec = 7, req_max_seq = 4096, prefill_chunk = TransformerEngine::MAX_P;
+        int bench_toks = 0, max_spec = 7, req_max_seq = 4096, prefill_chunk = 128;
         SamplingConfig def_sc;
         for (int i = 2; i < argc; ++i) {
             if (strcmp(argv[i], "--daemon") == 0) daemon_mode = true;

@@ -1912,6 +1912,44 @@ struct Qwen35Engine {
             const double bytes = qt_bytes(a) + (b2 ? qt_bytes(*b2) : 0.0);
             printf("   %-20s N=%-6d K=%-6d %db : %8.1f us  %5.0f GB/s\n", nm, a.N, a.K, a.bits, us, bytes / (us * 1e3));
         };
+        // 1.7.3.dev3: BIHABA_BENCH_KERNELS=2 → microbench PREFILL (M=512) per tensor, pembanding scripts/bench_mlx_kernels.py --m 512
+        if (const char* kv = getenv("BIHABA_BENCH_KERNELS"); kv && atoi(kv) == 2) {
+            const int M = MAX_P, RP = 10;
+            auto timeitP = [&](auto&& fn) {
+                double best = 1e30;
+                for (int t = 0; t < 4; ++t) {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    for (int r = 0; r < RP; ++r) { fn(e); bar(e); }
+                    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    if (t > 0) best = std::min(best, (cb.GPUEndTime - cb.GPUStartTime) * 1e6 / RP);
+                }
+                return best;
+            };
+            auto repP = [&](const char* nm, int N, int K, double us) {
+                printf("   %-22s N=%-6d K=%-6d : %9.1f us  %6.2f TFLOPS\n", nm, N, K, us, 2.0 * M * double(N) * K / (us * 1e6));
+            };
+            printf("▸ Kernel microbench PREFILL bihaba (M=%d, R=%d, waktu GPU):\n", M, RP);
+            if (ld >= 0) {
+                const auto& L = layers[size_t(ld)];
+                repP("ffn gate+up", 2 * L.gate.N, L.gate.K, timeitP([&](id<MTLComputeCommandEncoder> e) { enc_swiglu(e, M, b_xn, L.gate, L.up, b_dense_h); }));
+                repP("ffn down", L.down.N, L.down.K, timeitP([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_dense_h, L.down, b_x, false); }));
+            }
+            if (la >= 0) {
+                const auto& L = layers[size_t(la)];
+                repP("deltanet in_proj(4)", L.in_qkv.N + L.in_z.N + L.in_a.N + L.in_b.N, L.in_qkv.K,
+                     timeitP([&](id<MTLComputeCommandEncoder> e) { enc_dn_inproj(e, M, la); }));
+                repP("deltanet out_proj", L.out_p.N, L.out_p.K, timeitP([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_dn_out, L.out_p, b_x, false); }));
+            }
+            for (int l = 0; l < n_layers; ++l) if (layers[size_t(l)].type == 1) {
+                const auto& L = layers[size_t(l)];
+                repP("attn q+k+v", L.q.N + L.k.N + L.v.N, L.q.K, timeitP([&](id<MTLComputeCommandEncoder> e) { enc_full_qkv(e, M, l); }));
+                repP("attn o_proj", L.o.N, L.o.K, timeitP([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_att, L.o, b_x, false); }));
+                break;
+            }
+            reset_states();
+            return;
+        }
         printf("▸ Kernel microbench bihaba (M=1, R=%d, barrier di antara, waktu GPU):\n", R);
         if (ld >= 0) {
             const auto& L = layers[size_t(ld)];
