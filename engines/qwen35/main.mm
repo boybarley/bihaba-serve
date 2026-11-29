@@ -455,8 +455,9 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_moe_group = nil, pso_moe_sw_g4 = nil, pso_moe_dn_g4 = nil;
     id<MTLBuffer> b_g_cnt = nil, b_g_off = nil, b_g_pairs = nil, b_g_tiles = nil;
     id<MTLComputePipelineState> pso_moe_sw_t16 = nil, pso_moe_dn_t16 = nil;   // 1.7.1.dev3: MMA ubin 16 (mode 2)
-    // 1.7.4.dev3: shared expert dijadwalkan bersamaan dengan moe_group / expert swiglu (opt-in BIHABA_MOE_OVERLAP=1)
-    bool moe_overlap = false;
+    // 1.7.4: shared expert dijadwalkan bersamaan dengan moe_group / expert swiglu; default sejak 1.7.4.dev4
+    // (MoE prefill +2.2%, bit-identik). env BIHABA_MOE_OVERLAP=0 → jadwal lama
+    bool moe_overlap = true;
     int moe_group = 2;      // 0 lama, 1 berkelompok ubin 4 (bit-identik), 2 MMA ubin 16 (default sejak 1.7.1.dev5, kebijakan B)
 
     id<MTLBuffer> b_tok=nil, b_x=nil, b_xn=nil;

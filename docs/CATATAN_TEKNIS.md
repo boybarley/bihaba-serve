@@ -709,3 +709,7 @@ Barrier+drain MoE 10% (≈99 ms) vs dense 3%: banyak gelombang dengan ekor sempi
 thread, ekor ubin expert). Shared expert (swiglu + down, independen dari routing sampai combine) dipindah:
 swiglu → gelombang moe_group, down → gelombang expert swiglu. Kernel, data dan jumlah barrier sama → bit-identik.
 A/B: baris "prefill 512 A/B moe_overlap".
+
+Hasil 1.7.4.dev3: moe_overlap 981 → **960 ms (522 → 533 tok/s, +2.2%)**, logit 0/248320 berbeda (bit-identik).
+### 20.4 1.7.4.dev4: moe_overlap default (`BIHABA_MOE_OVERLAP=0` → jadwal lama)
+Sisa selisih MoE top-8 vs MLX ±4% (533 vs 557). Berikutnya: ukur biaya barrier per titik di lapisan MoE.
