@@ -425,6 +425,9 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_qmv1[9], pso_qmv1_add[9];
     // split-K untuk qmv 4-bit M=1 dengan K >= splitk_min (default 8192 sejak 1.7.1.dev2; env BIHABA_SPLITK=0 → mati)
     id<MTLComputePipelineState> pso_qmv4sk = nil, pso_qmv4sk_add = nil;
+    // 1.7.2.dev1: varian qmv 4-bit M=1 (0 = biasa, 1 = w16 2 baris/sg, 2 = w16 4 baris/sg; env BIHABA_QMV_VAR)
+    id<MTLComputePipelineState> pso_qmv_w16[3] = {nil, nil, nil}, pso_qmv_w16_add[3] = {nil, nil, nil};
+    int qmv_var = 0;
     int splitk_min = 8192;
     id<MTLComputePipelineState> pso_qmvm[9], pso_qmvm_add[9], pso_sw[9];
     id<MTLComputePipelineState> pso_sw1[9] = {nil};   // 1.7.0.dev6: SwiGLU M=1 skalar (env BIHABA_SW1=0 → kernel lama)
@@ -1030,6 +1033,7 @@ struct Qwen35Engine {
         pso_attn_merge    = make_pso(dev, lib, "attn_merge_256_gated",    false, bf);
         if (const char* cv = getenv("BIHABA_CKPT_MB")) ckpt_budget = size_t(std::max(0, atoi(cv))) << 20;
         if (const char* kv = getenv("BIHABA_SPLITK")) splitk_min = std::max(0, atoi(kv));
+        if (const char* vv = getenv("BIHABA_QMV_VAR")) qmv_var = std::max(0, std::min(2, atoi(vv)));
         if (const char* gv = getenv("BIHABA_MOE_GROUP")) moe_group = std::max(0, std::min(2, atoi(gv)));
         if (const char* sv = getenv("BIHABA_SW1")) use_sw1 = atoi(sv) != 0;
         if (const char* av = getenv("BIHABA_ATTN_SPLIT")) { const int v = atoi(av); attn_split_min = v <= 0 ? (1 << 30) : v; }
@@ -1078,7 +1082,9 @@ struct Qwen35Engine {
             int b = bvals[i];
             pso_qmv1[b]     = make_pso(dev, lib, qmv1_n[i], false, bf);
             pso_qmv1_add[b] = make_pso(dev, lib, qmv1_n[i], true,  bf);
-            if (b == 4) { pso_qmv4sk = make_pso(dev, lib, "qmv_4b_sk", false, bf); pso_qmv4sk_add = make_pso(dev, lib, "qmv_4b_sk", true, bf); }
+            if (b == 4) { pso_qmv4sk = make_pso(dev, lib, "qmv_4b_sk", false, bf); pso_qmv4sk_add = make_pso(dev, lib, "qmv_4b_sk", true, bf);
+                          pso_qmv_w16[1] = make_pso(dev, lib, "qmv_4b_w16r2", false, bf); pso_qmv_w16_add[1] = make_pso(dev, lib, "qmv_4b_w16r2", true, bf);
+                          pso_qmv_w16[2] = make_pso(dev, lib, "qmv_4b_w16r4", false, bf); pso_qmv_w16_add[2] = make_pso(dev, lib, "qmv_4b_w16r4", true, bf); }
             pso_qmvm[b]     = make_pso(dev, lib, qmvm_n[i], false, bf);
             pso_qmvm_add[b] = make_pso(dev, lib, qmvm_n[i], true,  bf);
             pso_sw[b]       = make_pso(dev, lib, sw_n[i],   false, bf);
@@ -1384,7 +1390,9 @@ struct Qwen35Engine {
         id<MTLComputePipelineState> pso; int rows_per_tg; bool multi = true;
         if (M == 1) {
             pso = add_res ? pso_qmv1_add[qt.bits] : pso_qmv1[qt.bits]; rows_per_tg = 8; multi = false;
-            if (qt.bits == 4 && splitk_min > 0 && qt.K >= splitk_min && pso_qmv4sk) {
+            if (qt.bits == 4 && qmv_var > 0 && pso_qmv_w16[qmv_var] && (qt.K % 32) == 0 && (qt.w % 16) == 0) {   // uint4 butuh 16-byte align
+                pso = add_res ? pso_qmv_w16_add[qmv_var] : pso_qmv_w16[qmv_var]; rows_per_tg = qmv_var == 1 ? 8 : 16;
+            } else if (qt.bits == 4 && splitk_min > 0 && qt.K >= splitk_min && pso_qmv4sk) {
                 pso = add_res ? pso_qmv4sk_add : pso_qmv4sk; rows_per_tg = 4;
             }
         } else if (M >= mma_min_m(qt.bits) && mma_ok) {
@@ -1926,6 +1934,38 @@ struct Qwen35Engine {
             rep("deltanet out_proj", L.out_p, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_dn_out, L.out_p, b_x, false); }));
         }
         rep("lm_head", lm_head, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_xn, lm_head, b_logits, false); }));
+
+        // 1.7.2.dev1: sweep varian qmv (lebar baca 16 byte, 2/4 baris per simdgroup) + decode A/B
+        if (pso_qmv_w16[1] && lm_head.bits == 4) {
+            const int sv = qmv_var;
+            const char* vn[3] = {"biasa", "w16 r2", "w16 r4"};
+            for (int v = 1; v < 3; ++v) {
+                qmv_var = v;
+                char nm[48];
+                snprintf(nm, sizeof(nm), "lm_head (%s)", vn[v]);
+                rep(nm, lm_head, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_xn, lm_head, b_logits, false); }));
+                if (ld >= 0) { const auto& L = layers[size_t(ld)];
+                    snprintf(nm, sizeof(nm), "ffn down (%s)", vn[v]);
+                    rep(nm, L.down, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_dense_h, L.down, b_x, false); })); }
+                if (la >= 0) { const auto& L = layers[size_t(la)];
+                    snprintf(nm, sizeof(nm), "out_proj (%s)", vn[v]);
+                    rep(nm, L.out_p, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_dn_out, L.out_p, b_x, false); })); }
+            }
+            std::vector<int32_t> seq[3]; double tps[3] = {0, 0, 0};
+            for (int v = 0; v < 3; ++v) {
+                qmv_var = v; reset_states();
+                int32_t t = 9707;
+                auto ta = std::chrono::high_resolution_clock::now();
+                for (int i = 0; i < 128; ++i) { run_step_m(&t, 1, i, &t, true, RepRowsParams{}); seq[v].push_back(t); }
+                tps[v] = 128000.0 / std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
+            }
+            printf("   decode A/B varian qmv:");
+            for (int v = 0; v < 3; ++v) {
+                int same = 0; while (same < 128 && seq[v][size_t(same)] == seq[0][size_t(same)]) same++;
+                printf(" %s %.2f tok/s (identik %d/128)%s", vn[v], tps[v], same, v < 2 ? " |" : "\n");
+            }
+            qmv_var = sv;
+        }
 
         // 1.7.0.dev19: split-K A/B (proyeksi down) + decode 128 token: greedy identik berapa
         if (pso_qmv4sk && ld >= 0 && layers[size_t(ld)].down.bits == 4) {

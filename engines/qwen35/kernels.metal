@@ -2344,6 +2344,51 @@ kernel void qmv_4b_sk(
     }
 }
 
+
+// ─── 1.7.2.dev1: varian qmv 4-bit M=1 untuk sweep microbench (kebijakan B: urutan per lane berubah) ───
+// w16: tiap lane membaca 16 byte bobot per baris per putaran (4 word = 32 nilai), langkah K 1024.
+// R = baris per simdgroup (2 atau 4). TG = 4 simdgroup → 4·R baris per TG.
+template <int R>
+inline void qmv_4b_w16_impl(device const half* x, device const uint32_t* w, device const ushort* scales,
+                            device const ushort* biases, device half* out, constant QMVParams& p,
+                            uint tg_x, uint sg, uint lane) {
+    const int K = p.K, N = p.N, gsh = p.gs_shift;
+    const int row0 = (int(tg_x) * 4 + int(sg)) * R;
+    if (row0 >= N) return;
+    const ulong kw = ulong(K >> 3), kg = ulong(K >> gsh);
+    int rr[R]; float acc[R];
+    for (int r = 0; r < R; ++r) { rr[r] = min(row0 + r, N - 1); acc[r] = 0.0f; }
+    for (int k0 = 0; k0 < K; k0 += 1024) {
+        const int gk = k0 + int(lane) * 32;
+        if (gk >= K) break;
+        const int wi = gk >> 3, g = gk >> gsh;
+        const device half4* xp = (const device half4*)(x + gk);
+        for (int r = 0; r < R; ++r) {
+            const ulong wo = ulong(rr[r]) * kw + ulong(wi);
+            const uint4 wv = *((const device uint4*)(w + wo));
+            const half2 hs = half2(load_sb_h(scales, ulong(rr[r]) * kg + ulong(g)));
+            const half2 hb = half2(load_sb_h(biases, ulong(rr[r]) * kg + ulong(g)));
+            acc[r] += dot_4bit_word(wv.x, hs, hb, xp) + dot_4bit_word(wv.y, hs, hb, xp + 2)
+                    + dot_4bit_word(wv.z, hs, hb, xp + 4) + dot_4bit_word(wv.w, hs, hb, xp + 6);
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        const float v = simd_sum(acc[r]);
+        if (lane == 0 && row0 + r < N) {
+            if (ADD_RES_C) out[row0 + r] += half(v);
+            else           out[row0 + r]  = half(v);
+        }
+    }
+}
+#define DECL_QMV_W16(NAME, R) \
+kernel void NAME(device const half* x [[buffer(0)]], device const uint32_t* w [[buffer(1)]], \
+    device const ushort* scales [[buffer(2)]], device const ushort* biases [[buffer(3)]], \
+    device half* out [[buffer(4)]], constant QMVParams& p [[buffer(5)]], \
+    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
+{ qmv_4b_w16_impl<R>(x, w, scales, biases, out, p, tg_x, sg, lane); }
+DECL_QMV_W16(qmv_4b_w16r2, 2)
+DECL_QMV_W16(qmv_4b_w16r4, 4)
+
 // ═════════════ 1.7.0.dev10: expert MoE berkelompok (prefill, 4-bit, bit-identik) ═════════════
 // moe_group: 1 threadgroup. Hitung jumlah pasangan per expert, offset (prefix), dan daftar pasangan per expert
 // berurutan menurut id pasangan (deterministik, tanpa ketergantungan urutan atomik).

@@ -527,3 +527,11 @@ sekali dan diambil terbaik per metrik (batas 5% tetap) — 0.3B decode bergoyang
 Dari bihaba-next 1.7.1.dev6: `uji_semua` LULUS 5 kelas. MoE memakai acuan baru (expert MMA, kebijakan B,
 jawaban dicek manual); kelas lain identik dengan acuan v1.7.0. Unggul vs mlx-lm 0.32.2 di 6 dari 8 sel;
 tersisa decode dense besar (9B −5%, 27B −4%). Acuan v1.7.0 diarsipkan ke `~/bihaba-acuan-v1.7.0`.
+
+## 16. Setelah v1.7.1 (bihaba-next 1.7.2.devN)
+
+### 16.1 1.7.2.dev1: sweep varian qmv 4-bit M=1 (decode dense besar)
+Sisa celah decode 27B vs MLX: lm_head −0.3 ms, gate+up −0.6 ms, down −0.8 ms per token. Pola MLX (4 baris/sg)
+sudah kalah (§12.7). Variabel yang belum diuji: lebar baca per lane. `qmv_4b_w16r2` / `qmv_4b_w16r4`: 16 byte
+bobot per baris per putaran (uint4, butuh offset 16-byte), 2 atau 4 baris per simdgroup. `BIHABA_QMV_VAR=1/2`
+(opt-in, kebijakan B). Microbench: µs lm_head/down/out_proj per varian + decode A/B 128 token.
