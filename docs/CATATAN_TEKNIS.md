@@ -639,3 +639,15 @@ Lompatan sebenarnya (melampaui KEDUA mesin) ada di plafon 4.3 TFLOPS GEMM itu se
 
 ### 18.3 1.7.3.dev4: chunk prefill 512 untuk transformer
 `default_prefill_chunk` → 512 untuk semua kelas (fungsi tetap per kelas).
+
+### 18.4 Atribusi prefill 9B (chunk 512, 1790.8 ms)
+proyeksi qmv 895.9 ms (50%) + ffn swiglu 783.7 ms (44%) = GEMM 94%; deltanet 86.6 ms (5%); attention 18.6;
+norm/rope/lm_head ~6 ms; barrier+drain 3% (48 ms). 1.7.3.dev4 di stabil: 0.3B prefill 4432 → 5378, 1.7B 1137 → 1266.
+
+### 18.5 1.7.3.dev5: GEMM prefill tile 64 token (opt-in `BIHABA_GEMM64=1`, 4-bit)
+Kernel lama: TG 32 token × 64 fitur, sg 16×32 → 6 simdgroup_load per 8 MMA; bobot didekuantisasi untuk 32 token.
+`qmm_4b_gemm64`: TG 64×64, sg 32×32 (16 akumulator) → 8 load per 16 MMA, dekuantisasi dibagi 64 token.
+`dense_swiglu_4b_gemm64`: TG 64 token × 32 fitur; gate 32 baris + up 32 baris dimuat dalam SATU fase (2 barrier
+per langkah K, lama 4); sg 32 token × 16 fitur, 8+8 akumulator. Threadgroup ~19.5 KB.
+Urutan akumulasi per elemen sama → diharapkan bit-identik; diverifikasi: logit token terakhir prefill 512 dibandingkan
+bit per bit. in_proj/q+k+v (kernel fusi mmaP) belum ikut. Microbench: `BIHABA_BENCH_KERNELS=2` baris "(g64)".

@@ -442,6 +442,9 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_sw4_mma8=nil, pso_sw2_mma8=nil;
     // MMA generik per bit-width: [bits][0=mma8,1=mmaP][add_res] dan swiglu [bits][mma8/mmaP]. nil = tidak ada.
     id<MTLComputePipelineState> pso_mm[9][2][2] = {}, pso_swm[9][2] = {};
+    // 1.7.3.dev5: GEMM prefill tile 64 token (4-bit), opt-in env BIHABA_GEMM64=1
+    id<MTLComputePipelineState> pso_mm64[2] = {nil, nil}, pso_swm64 = nil;
+    bool gemm64 = false;
     id<MTLComputePipelineState> pso_conv1d_m1=nil, pso_conv1d_spec=nil;
     id<MTLComputePipelineState> pso_dn_m1=nil, pso_dn_spec=nil;
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;
@@ -1069,6 +1072,10 @@ struct Qwen35Engine {
                 pso_swm[bb][P]   = make_pso(dev, lib, sn, false, bf);
             }
         }
+        pso_mm64[0] = make_pso(dev, lib, "qmm_4b_gemm64", false, bf);
+        pso_mm64[1] = make_pso(dev, lib, "qmm_4b_gemm64", true,  bf);
+        pso_swm64   = make_pso(dev, lib, "dense_swiglu_4b_gemm64", false, bf);
+        if (const char* gv = getenv("BIHABA_GEMM64")) gemm64 = atoi(gv) != 0;
         pso_conv1d_m1     = make_pso(dev, lib, "deltanet_conv1d_silu_m1", false, bf);
         pso_conv1d_spec   = make_pso(dev, lib, "deltanet_conv1d_silu_spec",false,bf);
         pso_dn_m1         = make_pso(dev, lib, "deltanet_recurrent_m1",   false, bf);
@@ -1395,7 +1402,7 @@ struct Qwen35Engine {
         }
         const NSUInteger ioff = NSUInteger(in_row) * NSUInteger(qt.K) * 2;
         const NSUInteger ooff = NSUInteger(out_row) * NSUInteger(qt.N) * 2;
-        id<MTLComputePipelineState> pso; int rows_per_tg; bool multi = true;
+        id<MTLComputePipelineState> pso; int rows_per_tg; bool multi = true, g64 = false;
         if (M == 1) {
             pso = add_res ? pso_qmv1_add[qt.bits] : pso_qmv1[qt.bits]; rows_per_tg = 8; multi = false;
             if (qmv_var == 1 && pso_qmv_w16[1] && w16_ok(qt)) {   // uint4 butuh 16-byte align, 32 nilai/lane dalam 1 grup
@@ -1406,6 +1413,7 @@ struct Qwen35Engine {
         } else if (M >= mma_min_m(qt.bits) && mma_ok) {
             pso = pso_mm[qt.bits][M > MAX_M ? 1 : 0][add_res ? 1 : 0];
             rows_per_tg = (M > MAX_M) ? 64 : 32;
+            if (M > MAX_M && gemm64 && qt.bits == 4 && pso_mm64[0]) g64 = true, pso = pso_mm64[add_res ? 1 : 0];
         } else {
             pso = add_res ? pso_qmvm_add[qt.bits] : pso_qmvm[qt.bits]; rows_per_tg = 4;
         }
@@ -1415,7 +1423,7 @@ struct Qwen35Engine {
         [e setBuffer:outp offset:ooff atIndex:4];
         if (multi) { QMVMultiParams p{M, qt.K, qt.N, qt.gs_shift}; [e setBytes:&p length:sizeof(p) atIndex:5]; }
         else       { QMVParams p{qt.K, qt.N, qt.gs_shift};         [e setBytes:&p length:sizeof(p) atIndex:5]; }
-        const NSUInteger gy = (multi && rows_per_tg == 64) ? NSUInteger((M + 31) / 32) : 1;
+        const NSUInteger gy = g64 ? NSUInteger((M + 63) / 64) : (multi && rows_per_tg == 64) ? NSUInteger((M + 31) / 32) : 1;
         [e dispatchThreadgroups:MTLSizeMake((qt.N + rows_per_tg - 1) / rows_per_tg, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
@@ -1432,13 +1440,15 @@ struct Qwen35Engine {
             ? pso_swm[gp.bits][M > MAX_M ? 1 : 0]
             : ((M == 1 && w16_fused && pso_sw1w && w16_ok(gp) && w16_ok(up)) ? pso_sw1w
             : ((M == 1 && use_sw1 && pso_sw1[gp.bits]) ? pso_sw1[gp.bits] : pso_sw[gp.bits]));
-        const int rows_per_tg = use_mma ? (M > MAX_M ? 64 : 32) : 4;
+        int rows_per_tg = use_mma ? (M > MAX_M ? 64 : 32) : 4;
+        const bool g64 = use_mma && M > MAX_M && gemm64 && gp.bits == 4 && pso_swm64;
+        if (g64) { pso = pso_swm64; rows_per_tg = 32; }
         set_pso(e, pso);
         [e setBuffer:inp offset:NSUInteger(row0) * NSUInteger(gp.K) * 2 atIndex:0];
         [e setBuffer:gp.w_buf offset:gp.w atIndex:1]; [e setBuffer:gp.s_buf offset:gp.s atIndex:2]; [e setBuffer:gp.b_buf offset:gp.b atIndex:3];
         [e setBuffer:up.w_buf offset:up.w atIndex:4]; [e setBuffer:up.s_buf offset:up.s atIndex:5]; [e setBuffer:up.b_buf offset:up.b atIndex:6];
         [e setBuffer:outp offset:NSUInteger(row0) * NSUInteger(gp.N) * 2 atIndex:7]; [e setBytes:&p length:sizeof(p) atIndex:8];
-        const NSUInteger gy = (rows_per_tg == 64) ? NSUInteger((M + 31) / 32) : 1;
+        const NSUInteger gy = g64 ? NSUInteger((M + 63) / 64) : (rows_per_tg == 64) ? NSUInteger((M + 31) / 32) : 1;
         [e dispatchThreadgroups:MTLSizeMake((gp.N + rows_per_tg - 1) / rows_per_tg, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
@@ -1946,6 +1956,43 @@ struct Qwen35Engine {
                 repP("attn q+k+v", L.q.N + L.k.N + L.v.N, L.q.K, timeitP([&](id<MTLComputeCommandEncoder> e) { enc_full_qkv(e, M, l); }));
                 repP("attn o_proj", L.o.N, L.o.K, timeitP([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_att, L.o, b_x, false); }));
                 break;
+            }
+            // 1.7.3.dev5: GEMM tile 64 token — per tensor + prefill penuh A/B (logit token terakhir dibandingkan bit per bit)
+            if (pso_mm64[0]) {
+                const bool sg64 = gemm64;
+                gemm64 = true;
+                if (ld >= 0) {
+                    const auto& L = layers[size_t(ld)];
+                    repP("ffn gate+up (g64)", 2 * L.gate.N, L.gate.K, timeitP([&](id<MTLComputeCommandEncoder> e) { enc_swiglu(e, M, b_xn, L.gate, L.up, b_dense_h); }));
+                    repP("ffn down (g64)", L.down.N, L.down.K, timeitP([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_dense_h, L.down, b_x, false); }));
+                }
+                if (la >= 0) {
+                    const auto& L = layers[size_t(la)];
+                    repP("deltanet out_proj (g64)", L.out_p.N, L.out_p.K, timeitP([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_dn_out, L.out_p, b_x, false); }));
+                }
+                std::vector<int32_t> pp(512);
+                for (size_t i = 0; i < pp.size(); ++i) pp[i] = int32_t((i * 7919u + 13u) % uint32_t(std::min(vocab, 150000)));
+                std::vector<uint16_t> lg[2]; double ms[2] = {1e30, 1e30};
+                const int saved_chunk = prefill_chunk;
+                prefill_chunk = MAX_P;
+                for (int v = 0; v < 2; ++v) {
+                    gemm64 = (v == 1);
+                    for (int it = 0; it < 2; ++it) {
+                        reset_states(); ram_snap = StateSnapshot{};
+                        int pos = 0; int32_t o = 0;
+                        auto ta = std::chrono::high_resolution_clock::now();
+                        prefill_range(pp, 0, pp.size(), pos, true, false, &o, nullptr, nullptr);
+                        ms[v] = std::min(ms[v], std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count());
+                    }
+                    const uint16_t* Lg = (const uint16_t*)[b_logits contents];
+                    lg[v].assign(Lg, Lg + vocab);
+                }
+                prefill_chunk = saved_chunk;
+                int diff = 0; for (int i = 0; i < vocab; ++i) diff += lg[0][size_t(i)] != lg[1][size_t(i)];
+                printf("   prefill 512 A/B: lama %.1f ms (%.0f tok/s) | g64 %.1f ms (%.0f tok/s, %+.1f%%) | logit berbeda %d/%d%s\n",
+                       ms[0], 512000.0 / ms[0], ms[1], 512000.0 / ms[1], 100.0 * (ms[0] / ms[1] - 1.0), diff, vocab,
+                       diff == 0 ? " (bit-identik)" : "");
+                gemm64 = sg64;
             }
             reset_states();
             return;

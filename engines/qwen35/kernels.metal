@@ -1307,6 +1307,169 @@ DECL_SWIG_GEMM(dense_swiglu_6b_gemm, 6)
 DECL_QMM_GEMM(qmm_8b_gemm, 8)
 DECL_SWIG_GEMM(dense_swiglu_8b_gemm, 8)
 
+// ─── 1.7.3.dev5: GEMM prefill tile 64 token (opt-in BIHABA_GEMM64=1) ───
+// qmm: TG = 64 token × 64 fitur, 4 simdgroup 2×2, tiap sg 32×32 (16 akumulator 8×8) → 8 simdgroup_load per 16 MMA
+// (lama 6 per 8). swiglu: TG = 64 token × 32 fitur, Ws memuat 32 baris gate + 32 baris up dalam SATU fase
+// (barrier per langkah K: 2, lama 4); tiap sg 32 token × 16 fitur, gate 8 + up 8 akumulator.
+// Urutan akumulasi per elemen keluaran (k0, lalu kk per 8) dan posisi dalam blok 8×8 sama → diharapkan bit-identik.
+inline void gemm_load_x64(device const half* x, int M, int K, int k0, threadgroup half* Xs, uint tid) {
+    const int m = int(tid) >> 1, kq = (int(tid) & 1) * 32;
+    threadgroup half4* d = (threadgroup half4*)(Xs + m * GEMM_LD + kq);
+    if (m < M) {
+        const device half4* src = (const device half4*)(x + m * K + k0 + kq);
+        for (int i = 0; i < 8; ++i) d[i] = src[i];
+    } else {
+        for (int i = 0; i < 8; ++i) d[i] = half4(0.0h);
+    }
+}
+
+template <int BITS>
+inline void qmm_gemm64_impl(
+    device const half* x, device const uint32_t* w, device const ushort* scales, device const ushort* biases,
+    device half* out, QMVMultiParams p, threadgroup half* Xs, threadgroup half* Ws, threadgroup float* Cs,
+    uint tg_x, uint tid, uint sg, uint lane)
+{
+    const int M = p.M, K = p.K, N = p.N, gsh = p.gs_shift, KG = K >> gsh;
+    const int row_base = int(tg_x) * 64;
+    const int sm = int(sg) >> 1, sn = int(sg) & 1;
+    const threadgroup half* xs_sg = Xs + (sm * 32) * GEMM_LD;
+    const threadgroup half* ws_sg = Ws + (sn * 32) * GEMM_LD;
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = c00, c02 = c00, c03 = c00, c10 = c00, c11 = c00, c12 = c00, c13 = c00;
+    simdgroup_float8x8 c20 = c00, c21 = c00, c22 = c00, c23 = c00, c30 = c00, c31 = c00, c32 = c00, c33 = c00;
+    const bool act = sm * 32 < M;
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        gemm_load_x64(x, M, K, k0, Xs, tid);
+        gemm_load_w<BITS>(w, scales, biases, row_base, N, K, KG, gsh, k0, Ws, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (act) {
+            #pragma unroll
+            for (int kk = 0; kk < 64; kk += 8) {
+                simdgroup_half8x8 a0, a1, a2, a3, b0, b1, b2, b3;
+                simdgroup_load(a0, xs_sg + kk, GEMM_LD);
+                simdgroup_load(a1, xs_sg + 8 * GEMM_LD + kk, GEMM_LD);
+                simdgroup_load(a2, xs_sg + 16 * GEMM_LD + kk, GEMM_LD);
+                simdgroup_load(a3, xs_sg + 24 * GEMM_LD + kk, GEMM_LD);
+                simdgroup_load(b0, ws_sg + kk, GEMM_LD, ulong2(0, 0), true);
+                simdgroup_load(b1, ws_sg + 8 * GEMM_LD + kk, GEMM_LD, ulong2(0, 0), true);
+                simdgroup_load(b2, ws_sg + 16 * GEMM_LD + kk, GEMM_LD, ulong2(0, 0), true);
+                simdgroup_load(b3, ws_sg + 24 * GEMM_LD + kk, GEMM_LD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(c00, a0, b0, c00); simdgroup_multiply_accumulate(c01, a0, b1, c01);
+                simdgroup_multiply_accumulate(c02, a0, b2, c02); simdgroup_multiply_accumulate(c03, a0, b3, c03);
+                simdgroup_multiply_accumulate(c10, a1, b0, c10); simdgroup_multiply_accumulate(c11, a1, b1, c11);
+                simdgroup_multiply_accumulate(c12, a1, b2, c12); simdgroup_multiply_accumulate(c13, a1, b3, c13);
+                simdgroup_multiply_accumulate(c20, a2, b0, c20); simdgroup_multiply_accumulate(c21, a2, b1, c21);
+                simdgroup_multiply_accumulate(c22, a2, b2, c22); simdgroup_multiply_accumulate(c23, a2, b3, c23);
+                simdgroup_multiply_accumulate(c30, a3, b0, c30); simdgroup_multiply_accumulate(c31, a3, b1, c31);
+                simdgroup_multiply_accumulate(c32, a3, b2, c32); simdgroup_multiply_accumulate(c33, a3, b3, c33);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* cbuf = Cs + int(sg) * 64;
+    const int m0 = sm * 32, n0 = row_base + sn * 32;
+    qmm_store_tile(c00, m0,      cbuf, out, M, N, n0,      lane); qmm_store_tile(c01, m0,      cbuf, out, M, N, n0 + 8,  lane);
+    qmm_store_tile(c02, m0,      cbuf, out, M, N, n0 + 16, lane); qmm_store_tile(c03, m0,      cbuf, out, M, N, n0 + 24, lane);
+    qmm_store_tile(c10, m0 + 8,  cbuf, out, M, N, n0,      lane); qmm_store_tile(c11, m0 + 8,  cbuf, out, M, N, n0 + 8,  lane);
+    qmm_store_tile(c12, m0 + 8,  cbuf, out, M, N, n0 + 16, lane); qmm_store_tile(c13, m0 + 8,  cbuf, out, M, N, n0 + 24, lane);
+    qmm_store_tile(c20, m0 + 16, cbuf, out, M, N, n0,      lane); qmm_store_tile(c21, m0 + 16, cbuf, out, M, N, n0 + 8,  lane);
+    qmm_store_tile(c22, m0 + 16, cbuf, out, M, N, n0 + 16, lane); qmm_store_tile(c23, m0 + 16, cbuf, out, M, N, n0 + 24, lane);
+    qmm_store_tile(c30, m0 + 24, cbuf, out, M, N, n0,      lane); qmm_store_tile(c31, m0 + 24, cbuf, out, M, N, n0 + 8,  lane);
+    qmm_store_tile(c32, m0 + 24, cbuf, out, M, N, n0 + 16, lane); qmm_store_tile(c33, m0 + 24, cbuf, out, M, N, n0 + 24, lane);
+}
+
+template <int BITS>
+inline void swiglu_gemm64_impl(
+    device const half* x,
+    device const uint32_t* wg, device const ushort* sg_a, device const ushort* bg_a,
+    device const uint32_t* wu, device const ushort* su_a, device const ushort* bu_a,
+    device half* out, QMVMultiParams p, threadgroup half* Xs, threadgroup half* Ws,
+    threadgroup float* Cg_s, threadgroup float* Cu_s, uint tg_x, uint tid, uint sg, uint lane)
+{
+    const int M = p.M, K = p.K, N = p.N, gsh = p.gs_shift, KG = K >> gsh;
+    const int row_base = int(tg_x) * 32;
+    const int sm = int(sg) >> 1, sn = int(sg) & 1;
+    const threadgroup half* xs_sg = Xs + (sm * 32) * GEMM_LD;
+    const threadgroup half* wg_sg = Ws + (sn * 16) * GEMM_LD;          // baris 0..31 = gate
+    const threadgroup half* wu_sg = Ws + (32 + sn * 16) * GEMM_LD;     // baris 32..63 = up
+    // loader: thread → (baris Ws = tid>>1, separuh K); baris < 32 dari gate, sisanya dari up
+    const int r_off = int(tid) >> 1, kq = (int(tid) & 1) * 32;
+    const bool is_up = r_off >= 32;
+    const int r = min(row_base + (r_off & 31), N - 1);
+    device const uint32_t* wsrc = is_up ? wu : wg;
+    device const ushort* ssrc = is_up ? su_a : sg_a;
+    device const ushort* bsrc = is_up ? bu_a : bg_a;
+    simdgroup_float8x8 g00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g01 = g00, g10 = g00, g11 = g00, g20 = g00, g21 = g00, g30 = g00, g31 = g00;
+    simdgroup_float8x8 u00 = g00, u01 = g00, u10 = g00, u11 = g00, u20 = g00, u21 = g00, u30 = g00, u31 = g00;
+    const bool act = sm * 32 < M;
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        gemm_load_x64(x, M, K, k0, Xs, tid);
+        dequant_row16<BITS>(wsrc, ssrc, bsrc, r, K, KG, gsh, k0 + kq,      Ws + r_off * GEMM_LD + kq);
+        dequant_row16<BITS>(wsrc, ssrc, bsrc, r, K, KG, gsh, k0 + kq + 16, Ws + r_off * GEMM_LD + kq + 16);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (act) {
+            #pragma unroll
+            for (int kk = 0; kk < 64; kk += 8) {
+                simdgroup_half8x8 a0, a1, a2, a3, bg0, bg1, bu0, bu1;
+                simdgroup_load(a0, xs_sg + kk, GEMM_LD);
+                simdgroup_load(a1, xs_sg + 8 * GEMM_LD + kk, GEMM_LD);
+                simdgroup_load(a2, xs_sg + 16 * GEMM_LD + kk, GEMM_LD);
+                simdgroup_load(a3, xs_sg + 24 * GEMM_LD + kk, GEMM_LD);
+                simdgroup_load(bg0, wg_sg + kk, GEMM_LD, ulong2(0, 0), true);
+                simdgroup_load(bg1, wg_sg + 8 * GEMM_LD + kk, GEMM_LD, ulong2(0, 0), true);
+                simdgroup_load(bu0, wu_sg + kk, GEMM_LD, ulong2(0, 0), true);
+                simdgroup_load(bu1, wu_sg + 8 * GEMM_LD + kk, GEMM_LD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(g00, a0, bg0, g00); simdgroup_multiply_accumulate(g01, a0, bg1, g01);
+                simdgroup_multiply_accumulate(g10, a1, bg0, g10); simdgroup_multiply_accumulate(g11, a1, bg1, g11);
+                simdgroup_multiply_accumulate(g20, a2, bg0, g20); simdgroup_multiply_accumulate(g21, a2, bg1, g21);
+                simdgroup_multiply_accumulate(g30, a3, bg0, g30); simdgroup_multiply_accumulate(g31, a3, bg1, g31);
+                simdgroup_multiply_accumulate(u00, a0, bu0, u00); simdgroup_multiply_accumulate(u01, a0, bu1, u01);
+                simdgroup_multiply_accumulate(u10, a1, bu0, u10); simdgroup_multiply_accumulate(u11, a1, bu1, u11);
+                simdgroup_multiply_accumulate(u20, a2, bu0, u20); simdgroup_multiply_accumulate(u21, a2, bu1, u21);
+                simdgroup_multiply_accumulate(u30, a3, bu0, u30); simdgroup_multiply_accumulate(u31, a3, bu1, u31);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* gbuf = Cg_s + int(sg) * 64;
+    threadgroup float* ubuf = Cu_s + int(sg) * 64;
+    const int m0 = sm * 32, n0 = row_base + sn * 16;
+    swiglu_store_tile(g00, u00, m0,      gbuf, ubuf, out, M, N, n0,     lane); swiglu_store_tile(g01, u01, m0,      gbuf, ubuf, out, M, N, n0 + 8, lane);
+    swiglu_store_tile(g10, u10, m0 + 8,  gbuf, ubuf, out, M, N, n0,     lane); swiglu_store_tile(g11, u11, m0 + 8,  gbuf, ubuf, out, M, N, n0 + 8, lane);
+    swiglu_store_tile(g20, u20, m0 + 16, gbuf, ubuf, out, M, N, n0,     lane); swiglu_store_tile(g21, u21, m0 + 16, gbuf, ubuf, out, M, N, n0 + 8, lane);
+    swiglu_store_tile(g30, u30, m0 + 24, gbuf, ubuf, out, M, N, n0,     lane); swiglu_store_tile(g31, u31, m0 + 24, gbuf, ubuf, out, M, N, n0 + 8, lane);
+}
+
+#define DECL_QMM_GEMM64(NAME, BITS) \
+[[max_total_threads_per_threadgroup(128)]] \
+kernel void NAME(device const half* x [[buffer(0)]], device const uint32_t* w [[buffer(1)]], \
+    device const ushort* s [[buffer(2)]], device const ushort* b [[buffer(3)]], device half* out [[buffer(4)]], \
+    constant QMVMultiParams& p [[buffer(5)]], \
+    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
+{ \
+    threadgroup half Xs[64 * GEMM_LD], Ws[64 * GEMM_LD]; threadgroup float Cs[4 * 64]; \
+    const int mb = int(tgp.y) * 64; QMVMultiParams q = p; q.M = min(64, p.M - mb); \
+    qmm_gemm64_impl<BITS>(x + ulong(mb) * ulong(p.K), w, s, b, out + ulong(mb) * ulong(p.N), q, Xs, Ws, Cs, tgp.x, tid, sg, lane); \
+}
+#define DECL_SWIG_GEMM64(NAME, BITS) \
+[[max_total_threads_per_threadgroup(128)]] \
+kernel void NAME(device const half* x [[buffer(0)]], \
+    device const uint32_t* wg [[buffer(1)]], device const ushort* sg_a [[buffer(2)]], device const ushort* bg_a [[buffer(3)]], \
+    device const uint32_t* wu [[buffer(4)]], device const ushort* su_a [[buffer(5)]], device const ushort* bu_a [[buffer(6)]], \
+    device half* out [[buffer(7)]], constant QMVMultiParams& p [[buffer(8)]], \
+    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
+{ \
+    threadgroup half Xs[64 * GEMM_LD], Ws[64 * GEMM_LD]; threadgroup float Cg_s[4 * 64], Cu_s[4 * 64]; \
+    const int mb = int(tgp.y) * 64; QMVMultiParams q = p; q.M = min(64, p.M - mb); \
+    swiglu_gemm64_impl<BITS>(x + ulong(mb) * ulong(p.K), wg, sg_a, bg_a, wu, su_a, bu_a, out + ulong(mb) * ulong(p.N), q, \
+                             Xs, Ws, Cg_s, Cu_s, tgp.x, tid, sg, lane); \
+}
+DECL_QMM_GEMM64(qmm_4b_gemm64, 4)
+DECL_SWIG_GEMM64(dense_swiglu_4b_gemm64, 4)
+
 // ─────────────────────── 5. Zero-Copy Speculative Chunked DeltaNet (M=1 & M=2..8 + Delayed Commit) ───────────────────────
 kernel void deltanet_conv1d_silu_m1(
     device half* qkv [[buffer(0)]], device half* conv_state [[buffer(1)]],
