@@ -570,3 +570,11 @@ uji_semua dengan w16 default: LULUS SEMUA, jawaban identik di 5 kelas.
 
 ### 16.3 1.7.2.dev3: proyeksi fusi w16 jadi default
 `w16_fused = true`; `BIHABA_W16_FUSED=0` → kernel m1 lama. Syarat `w16_ok` sama dengan qmv.
+
+uji_semua 1.7.2.dev3: dense kecil/menengah/9B/27B identik, **MoE jawaban BERBEDA** (decode 100, tidak naik).
+Urutan penjumlahan per lane berubah di in_proj/q+k+v → logit bergeser sedikit → router/teks MoE berubah.
+Kebijakan B tidak dipakai karena syarat 1 (ada angka naik) tidak terpenuhi untuk MoE.
+
+### 16.4 1.7.2.dev4: fusi w16 default per kelas
+`w16_fused = !is_moe`. Dense (9B, 27B) memakai fusi w16; MoE tetap kernel m1 lama (jawaban identik acuan).
+`BIHABA_W16_FUSED=0/1` memaksa untuk semua kelas. qmv w16 (dev2) tetap aktif di semua kelas (sudah LULUS).
