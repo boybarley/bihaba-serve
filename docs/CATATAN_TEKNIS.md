@@ -593,3 +593,19 @@ jawaban tidak perlu diganti; acuan kecepatan disimpan ulang (`--simpan-acuan`), 
   keluaran (bukan per elemen K) → tidak ada untung kecepatan, hanya mengubah bit.
 - Aliasing threadgroup `Cg_s/Cu_s` ke `Ws` + audit register `swiglu_gemm`: bit-identik, mungkin menaikkan
   occupancy prefill. Kandidat percobaan prefill berikutnya (belum diukur).
+
+## 18. Koreksi pembanding mlx-lm (1.7.3.dev1, `scripts/banding_mlx.py`)
+Adu berselang-seling 3 ronde, prompt 512 + decode 128 di kedua mesin (`mlx_lm.benchmark -p 512 -g 128 -n 1`), median:
+
+| Model | Decode bihaba / MLX | Prefill bihaba / MLX |
+|---|---|---|
+| 1.7B | **140.4** / 133.1 (+5.5%) | 1143 / **1325** (−13.8%) |
+| 9B | 56.0 / 56.1 (seri) | 286 / **294** (−2.6%) |
+| 27B | **18.9** / 18.5 (+2.1%) | 81 / **82.6** (−1.9%) |
+| MoE top-8 | **87.9** / 71.6 (+22.8%) | 512 / **557** (−8.0%) |
+
+Angka MLX lama (§12, README v1.7–v1.7.2: prefill 9B 184, 27B 78.4, MoE 433, 1.7B 754) berasal dari prompt 570–1009
+token dengan metode lain dan **meremehkan prefill MLX**. Klaim "6/8" dan "8/8" dicabut. Pelajaran: pembanding
+selalu diukur ulang di sesi yang sama dengan ukuran yang sama; angka lama tidak dipakai untuk klaim.
+MLX hanya memakai GPU (CPU/GPU; tidak ada backend ANE), jadi selisih prefill adalah selisih kernel GEMM.
+Target berikutnya: prefill (GEMM berkuantisasi M=512).

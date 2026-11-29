@@ -154,14 +154,25 @@ python3 scripts/uji_semua.py                  # every new build → one table, P
 The rules every contributor (human or AI) follows are in `docs/CATATAN_TEKNIS.md` §0.
 
 ## What's new in v1.7.2
-Same M1 Max (64 GB), compared with v1.7.1 and with mlx-lm 0.32.2. All 5 test classes pass `scripts/uji_semua.py`, and answers are identical to the v1.7.1 baseline in every class.
+Same M1 Max (64 GB). All 5 test classes pass `scripts/uji_semua.py`, and answers are identical to the v1.7.1 baseline in every class.
 
-| Model | Metric | v1.7.1 | **v1.7.2** | mlx-lm 0.32.2 |
+### Head-to-head with mlx-lm 0.32.2 (corrected)
+Measured with `scripts/banding_mlx.py`: both engines in the same session, alternating order, 3 rounds, 20 s cooldown. Each run uses a 512-token prompt and 128 decode tokens (`mlx_lm.benchmark -p 512 -g 128`). Values are medians in tok/s, with the min–max range.
+
+| Model | Metric | bihaba v1.7.2 | mlx-lm 0.32.2 | Difference |
 |---|---|---|---|---|
-| Qwythos-9B (4-bit) | Prefill / decode | 285 / 52 | **286 / 56** | 184 / 55.4 |
-| Qwen3.8-27B (4-bit) | Prefill / decode | 81 / 18 | **81 / 18.9** | 78.4 / 18.6 |
+| Bihaba-AI-1.7B (6-bit) | Decode | **140.4** (140.3–141.1) | 133.1 (131.9–134.0) | **+5.5%** |
+| | Prefill | 1143 | **1325** (1307–1332) | −13.8% |
+| Qwythos-9B (4-bit) | Decode | 56.0 (55.9–56.1) | 56.1 (55.8–56.2) | tie |
+| | Prefill | 286 | **294** (292–295) | −2.6% |
+| Qwen3.8-27B (4-bit) | Decode | **18.9** (18.9–19.0) | 18.5 (18.3–18.5) | **+2.1%** |
+| | Prefill | 81 | **82.6** (82.3–83.1) | −1.9% |
+| 35B-A3B MoE, native top-8 | Decode | **87.9** (87.7–88.1) | 71.6 (71.5–71.8) | **+22.8%** |
+| | Prefill | 512 | **557** (557–557) | −8.0% |
 
-bihaba now leads mlx-lm in all 8 prefill/decode cells measured (1.7B, 9B, 27B, MoE). The dense-decode lead is small (about 1–2%), which is within run-to-run variance.
+**Correction.** Earlier README sections (v1.7, v1.7.1, and the first v1.7.2 text) compared against older mlx-lm numbers. Those used 570–1009-token prompts and a different method, and they understated mlx-lm prefill. On the same 512-token measurement, mlx-lm leads prefill in every class. bihaba leads decode in 3 of 4 classes and ties on 9B. Prefill is the next target.
+
+What changed in v1.7.2:
 
 - **Wider weight reads in 4-bit decode matvec.** Each lane now reads 16 bytes of weights per row per step instead of 8, with 2 rows per simdgroup. This applies to every class and keeps greedy output identical. On 27B, lm_head drops from 2462 to 2218 µs and the down projection from 183 to 166 µs. Measured bandwidth rises from about 290 to about 320 GB/s. Disable with `BIHABA_QMV_VAR=0`.
 - **The same wider reads in the fused M=1 projections** (gate+up, DeltaNet in_proj, attention q/k/v), for dense models only. On 27B, gate+up drops from 346 to 325 µs and q+k+v from 157 to 128 µs. MoE keeps the previous kernels: it gained no speed and its answers shifted. Force on or off with `BIHABA_W16_FUSED=1/0`.
