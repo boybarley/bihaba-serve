@@ -684,3 +684,17 @@ Adu adil `banding_mlx.py` (3 ronde berselang-seling, median):
 
 6/8 sel unggul, 1 seri, 1 kalah. Target berikutnya: prefill MoE (kernel expert t16), decode 9B, kernel fusi
 in_proj/q+k+v versi tile 64.
+
+## 20. Prefill MoE (1.7.4.dev1–)
+### 20.1 Atribusi MoE top-8 vs MLX (1.7.4.dev1)
+bihaba (chunk 512): total 982 ms (521 tok/s), barrier+drain 10%; kelompok "moe expert" 468.6 ms (48%), proyeksi 274 ms,
+deltanet 121 ms, router 41 ms, combine 33 ms. (Angka kelompok lain di MoE kurang andal: metode pengurangan mengubah data →
+routing ikut berubah → ada nilai negatif.)
+MLX (`scripts/bench_mlx_moe.py`, routing acak seragam, 40 lapisan): sort 8.9 ms, gate+up 297 ms, down 164 ms,
+SwitchGLU penuh 470 ms. → **kernel expert SETARA** (468.6 vs 470). Wajar: `gather_qmm_rhs` MLX = 16×32, BK 32, 64 thread,
+sama dengan t16 kita. MLX total 919 ms → selisih ±63 ms ada di luar expert (barrier MoE 10% ≈ 99 ms, proyeksi, deltanet).
+
+### 20.2 1.7.4.dev2: expert "lebar" `moe_{swiglu,down}_w64` (opt-in `BIHABA_MOE_WIDE=1`)
+Ubin 16 token × 64 fitur per TG (64 thread), tiap simdgroup 16 × 32. swiglu 10 load per 16 MMA (t16 6 per 8), down 6 per 8
+(t16 4 per 4), X dimuat sekali untuk 64 fitur. BK, urutan kk, posisi blok 8×8 sama dengan t16 → diharapkan bit-identik
+dengan t16. Syarat gs ≥ 32. A/B: `BIHABA_BENCH_KERNELS=2` baris "prefill 512 A/B moe_wide".

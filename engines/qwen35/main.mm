@@ -455,6 +455,8 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_moe_group = nil, pso_moe_sw_g4 = nil, pso_moe_dn_g4 = nil;
     id<MTLBuffer> b_g_cnt = nil, b_g_off = nil, b_g_pairs = nil, b_g_tiles = nil;
     id<MTLComputePipelineState> pso_moe_sw_t16 = nil, pso_moe_dn_t16 = nil;   // 1.7.1.dev3: MMA ubin 16 (mode 2)
+    id<MTLComputePipelineState> pso_moe_sw_w64 = nil, pso_moe_dn_w64 = nil;   // 1.7.4.dev2: ubin 16 × 64 fitur, opt-in BIHABA_MOE_WIDE=1
+    bool moe_wide = false;
     int moe_group = 2;      // 0 lama, 1 berkelompok ubin 4 (bit-identik), 2 MMA ubin 16 (default sejak 1.7.1.dev5, kebijakan B)
 
     id<MTLBuffer> b_tok=nil, b_x=nil, b_xn=nil;
@@ -1110,6 +1112,9 @@ struct Qwen35Engine {
         pso_moe_dn_g4  = make_pso(dev, lib, "moe_down_g4",       false, bf);
         pso_moe_sw_t16 = make_pso(dev, lib, "moe_swiglu_t16",    false, bf);
         pso_moe_dn_t16 = make_pso(dev, lib, "moe_down_t16",      false, bf);
+        pso_moe_sw_w64 = make_pso(dev, lib, "moe_swiglu_w64",    false, bf);
+        pso_moe_dn_w64 = make_pso(dev, lib, "moe_down_w64",      false, bf);
+        if (const char* wv = getenv("BIHABA_MOE_WIDE")) moe_wide = atoi(wv) != 0;
         pso_moe_sw1[2] = make_pso(dev, lib, "moe_swiglu_2b",     false, bf);
         pso_moe_sw1[3] = make_pso(dev, lib, "moe_swiglu_3b",     false, bf);
         pso_moe_sw1[4] = make_pso(dev, lib, "moe_swiglu_4b",     false, bf);
@@ -1674,20 +1679,22 @@ struct Qwen35Engine {
                 MoEProjParams dnp{M, L.moe_dp.K, L.moe_dp.N, top_k, L.moe_dp.gs_shift, L.moe_dp.stride_w, L.moe_dp.stride_s};
                 const NSUInteger max_tiles = NSUInteger((M * top_k + 15) / 16 + num_experts);
                 if (moe_group == 2 && pso_moe_sw_t16 && (L.moe_gp.K % 32) == 0 && (L.moe_dp.K % 32) == 0) {
-                    set_pso(e, pso_moe_sw_t16);
+                    const bool wide = moe_wide && pso_moe_sw_w64 && L.moe_gp.gs_shift >= 5 && L.moe_dp.gs_shift >= 5;
+                    const NSUInteger tw = wide ? 64 : 32;
+                    set_pso(e, wide ? pso_moe_sw_w64 : pso_moe_sw_t16);
                     [e setBuffer:b_xn offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
                     [e setBuffer:b_g_off offset:0 atIndex:2]; [e setBuffer:b_g_pairs offset:0 atIndex:3]; [e setBuffer:b_g_tiles offset:0 atIndex:4];
                     [e setBuffer:L.moe_gp.w_buf offset:L.moe_gp.w atIndex:5]; [e setBuffer:L.moe_gp.s_buf offset:L.moe_gp.s atIndex:6]; [e setBuffer:L.moe_gp.b_buf offset:L.moe_gp.b atIndex:7];
                     [e setBuffer:L.moe_up.w_buf offset:L.moe_up.w atIndex:8]; [e setBuffer:L.moe_up.s_buf offset:L.moe_up.s atIndex:9]; [e setBuffer:L.moe_up.b_buf offset:L.moe_up.b atIndex:10];
                     [e setBuffer:b_moe_h offset:0 atIndex:11]; [e setBytes:&swp length:sizeof(swp) atIndex:12];
-                    [e dispatchThreadgroups:MTLSizeMake((L.moe_gp.N + 31) / 32, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [e dispatchThreadgroups:MTLSizeMake((L.moe_gp.N + tw - 1) / tw, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     bar(e);
-                    set_pso(e, pso_moe_dn_t16);
+                    set_pso(e, wide ? pso_moe_dn_w64 : pso_moe_dn_t16);
                     [e setBuffer:b_moe_h offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
                     [e setBuffer:b_g_off offset:0 atIndex:2]; [e setBuffer:b_g_pairs offset:0 atIndex:3]; [e setBuffer:b_g_tiles offset:0 atIndex:4];
                     [e setBuffer:L.moe_dp.w_buf offset:L.moe_dp.w atIndex:5]; [e setBuffer:L.moe_dp.s_buf offset:L.moe_dp.s atIndex:6]; [e setBuffer:L.moe_dp.b_buf offset:L.moe_dp.b atIndex:7];
                     [e setBuffer:b_moe_out offset:0 atIndex:8]; [e setBytes:&dnp length:sizeof(dnp) atIndex:9];
-                    [e dispatchThreadgroups:MTLSizeMake((L.moe_dp.N + 31) / 32, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [e dispatchThreadgroups:MTLSizeMake((L.moe_dp.N + tw - 1) / tw, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     bar(e);
                 } else {
                 set_pso(e, pso_moe_sw_g4);
@@ -1957,6 +1964,34 @@ struct Qwen35Engine {
                 repP("attn o_proj", L.o.N, L.o.K, timeitP([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_att, L.o, b_x, false); }));
                 break;
             }
+            // prefill penuh 512 token A/B untuk satu flag; logit token terakhir dibandingkan bit per bit
+            auto ab_prefill = [&](const char* nm, bool& flag) {
+                const bool saved = flag;
+                std::vector<int32_t> pp(512);
+                for (size_t i = 0; i < pp.size(); ++i) pp[i] = int32_t((i * 7919u + 13u) % uint32_t(std::min(vocab, 150000)));
+                std::vector<uint16_t> lg[2]; double ms[2] = {1e30, 1e30};
+                const int saved_chunk = prefill_chunk;
+                prefill_chunk = MAX_P;
+                for (int v = 0; v < 2; ++v) {
+                    flag = (v == 1);
+                    for (int it = 0; it < 2; ++it) {
+                        reset_states(); ram_snap = StateSnapshot{};
+                        int pos = 0; int32_t o = 0;
+                        auto ta = std::chrono::high_resolution_clock::now();
+                        prefill_range(pp, 0, pp.size(), pos, true, false, &o, nullptr, nullptr);
+                        ms[v] = std::min(ms[v], std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count());
+                    }
+                    const uint16_t* Lg = (const uint16_t*)[b_logits contents];
+                    lg[v].assign(Lg, Lg + vocab);
+                }
+                prefill_chunk = saved_chunk;
+                flag = saved;
+                int diff = 0; for (int i = 0; i < vocab; ++i) diff += lg[0][size_t(i)] != lg[1][size_t(i)];
+                printf("   prefill 512 A/B %s: mati %.1f ms (%.0f tok/s) | nyala %.1f ms (%.0f tok/s, %+.1f%%) | logit berbeda %d/%d%s\n",
+                       nm, ms[0], 512000.0 / ms[0], ms[1], 512000.0 / ms[1], 100.0 * (ms[0] / ms[1] - 1.0), diff, vocab,
+                       diff == 0 ? " (bit-identik)" : "");
+            };
+            if (is_moe && pso_moe_sw_w64 && moe_group == 2) ab_prefill("moe_wide", moe_wide);
             // 1.7.3.dev5: GEMM tile 64 token — per tensor + prefill penuh A/B (logit token terakhir dibandingkan bit per bit)
             if (pso_mm64[0]) {
                 const bool sg64 = gemm64;
@@ -1970,29 +2005,8 @@ struct Qwen35Engine {
                     const auto& L = layers[size_t(la)];
                     repP("deltanet out_proj (g64)", L.out_p.N, L.out_p.K, timeitP([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_dn_out, L.out_p, b_x, false); }));
                 }
-                std::vector<int32_t> pp(512);
-                for (size_t i = 0; i < pp.size(); ++i) pp[i] = int32_t((i * 7919u + 13u) % uint32_t(std::min(vocab, 150000)));
-                std::vector<uint16_t> lg[2]; double ms[2] = {1e30, 1e30};
-                const int saved_chunk = prefill_chunk;
-                prefill_chunk = MAX_P;
-                for (int v = 0; v < 2; ++v) {
-                    gemm64 = (v == 1);
-                    for (int it = 0; it < 2; ++it) {
-                        reset_states(); ram_snap = StateSnapshot{};
-                        int pos = 0; int32_t o = 0;
-                        auto ta = std::chrono::high_resolution_clock::now();
-                        prefill_range(pp, 0, pp.size(), pos, true, false, &o, nullptr, nullptr);
-                        ms[v] = std::min(ms[v], std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count());
-                    }
-                    const uint16_t* Lg = (const uint16_t*)[b_logits contents];
-                    lg[v].assign(Lg, Lg + vocab);
-                }
-                prefill_chunk = saved_chunk;
-                int diff = 0; for (int i = 0; i < vocab; ++i) diff += lg[0][size_t(i)] != lg[1][size_t(i)];
-                printf("   prefill 512 A/B: lama %.1f ms (%.0f tok/s) | g64 %.1f ms (%.0f tok/s, %+.1f%%) | logit berbeda %d/%d%s\n",
-                       ms[0], 512000.0 / ms[0], ms[1], 512000.0 / ms[1], 100.0 * (ms[0] / ms[1] - 1.0), diff, vocab,
-                       diff == 0 ? " (bit-identik)" : "");
                 gemm64 = sg64;
+                ab_prefill("g64", gemm64);
             }
             reset_states();
             return;
