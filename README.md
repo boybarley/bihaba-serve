@@ -153,6 +153,23 @@ python3 scripts/uji_semua.py                  # every new build → one table, P
 ```
 The rules every contributor (human or AI) follows are in `docs/CATATAN_TEKNIS.md` §0.
 
+## What's new in v1.7.1
+Same M1 Max (64 GB), compared with v1.7.0 and with mlx-lm 0.32.2. All 5 test classes pass `scripts/uji_semua.py`.
+
+| Model | Metric | v1.7.0 | **v1.7.1** | mlx-lm 0.32.2 |
+|---|---|---|---|---|
+| Qwythos-9B (4-bit) | Prefill / decode | 276 / 52 | **285 / 52** | 184 / 55.4 |
+| Qwen3.8-27B (4-bit) | Prefill / decode | 78 / 18 | **81 / 18** | 78.4 / 18.6 |
+| 35B-A3B MoE, native top-8 | Prefill / decode | 402 / 87 | **512 / 87** | 433 / 70 |
+| 35B-A3B MoE, `--top-k 4` | Prefill / decode | 550 / 100 | **641 / 101** | – |
+
+bihaba now leads mlx-lm in 6 of the 8 prefill/decode cells measured (1.7B, 9B, 27B, MoE). The two it trails are dense-model decode: 9B by about 5% and 27B by about 4%.
+
+- **MoE expert MMA kernel for prefill** (16 tokens × 32 features per tile, the `gather_qmm` pattern from MLX). It only schedules tiles that hold tokens. Its output is not bit-identical: the last-token logit differs by up to 0.2 at top-k 8 and 0.9 at top-k 4. Answers were reviewed by hand and a new MoE baseline was saved. The MoE `Prefill check` now uses a tolerance (Δlogit ≤ 2.0, argmax equal or a near tie). `BIHABA_MOE_GROUP=1` restores the bit-identical grouped path.
+- **Split-K matvec for long-K projections** (down projection, K ≥ 8192): two simdgroups per row. Greedy output stayed identical over 128 tokens on 9B and 27B. Disable with `BIHABA_SPLITK=0`.
+- **Prefill chunk 512 for every Qwen3.5-family model** (previously MoE only).
+- `uji_semua.py`: if a speed number looks more than 5% low, the bench is run once more and the best result is kept. The 5% limit is unchanged.
+
 ## What's new in v1.7
 Measured on the same M1 Max (64 GB) against v1.6.2 and against mlx-lm 0.32.2 (latest at the time), same models. Every class passes `scripts/uji_semua.py`, and answers are identical to the v1.6.2 baseline.
 

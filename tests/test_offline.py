@@ -573,7 +573,7 @@ class TestPrefillChunkDefault(unittest.TestCase):
         from types import SimpleNamespace as NS
         from bihaba_serve.daemon import default_prefill_chunk
         self.assertEqual(default_prefill_chunk(NS(engine="qwen35", is_moe=True)), 512)
-        self.assertEqual(default_prefill_chunk(NS(engine="qwen35", is_moe=False)), 128)
+        self.assertEqual(default_prefill_chunk(NS(engine="qwen35", is_moe=False)), 512)
         self.assertEqual(default_prefill_chunk(NS(engine="transformer", is_moe=False)), 128)
 
 

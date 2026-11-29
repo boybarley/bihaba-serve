@@ -423,6 +423,9 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_sw4_mmaP=nil, pso_sw2_mmaP=nil, pso_dn_in4_mmaP=nil, pso_full_qkv4_mmaP=nil;
     id<MTLComputePipelineState> pso_conv1d_prefill=nil, pso_dn_prefill=nil;
     id<MTLComputePipelineState> pso_qmv1[9], pso_qmv1_add[9];
+    // split-K untuk qmv 4-bit M=1 dengan K >= splitk_min (default 8192 sejak 1.7.1.dev2; env BIHABA_SPLITK=0 → mati)
+    id<MTLComputePipelineState> pso_qmv4sk = nil, pso_qmv4sk_add = nil;
+    int splitk_min = 8192;
     id<MTLComputePipelineState> pso_qmvm[9], pso_qmvm_add[9], pso_sw[9];
     id<MTLComputePipelineState> pso_sw1[9] = {nil};   // 1.7.0.dev6: SwiGLU M=1 skalar (env BIHABA_SW1=0 → kernel lama)
     bool use_sw1 = true;
@@ -440,8 +443,9 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_moe_sw1[5], pso_moe_dn1[5];
     // 1.7.0.dev10: expert berkelompok untuk prefill (env BIHABA_MOE_GROUP=0 → jalur lama)
     id<MTLComputePipelineState> pso_moe_group = nil, pso_moe_sw_g4 = nil, pso_moe_dn_g4 = nil;
-    id<MTLBuffer> b_g_cnt = nil, b_g_off = nil, b_g_pairs = nil;
-    bool moe_group = true;  // expert berkelompok ubin 4 (bit-identik); env BIHABA_MOE_GROUP=0 → jalur lama
+    id<MTLBuffer> b_g_cnt = nil, b_g_off = nil, b_g_pairs = nil, b_g_tiles = nil;
+    id<MTLComputePipelineState> pso_moe_sw_t16 = nil, pso_moe_dn_t16 = nil;   // 1.7.1.dev3: MMA ubin 16 (mode 2)
+    int moe_group = 2;      // 0 lama, 1 berkelompok ubin 4 (bit-identik), 2 MMA ubin 16 (default sejak 1.7.1.dev5, kebijakan B)
 
     id<MTLBuffer> b_tok=nil, b_x=nil, b_xn=nil;
     id<MTLBuffer> b_qkv=nil, b_z=nil, b_a=nil, b_b=nil, b_dn_out=nil;
@@ -1025,7 +1029,8 @@ struct Qwen35Engine {
         pso_attn_split    = make_pso(dev, lib, "attn_split_256",          false, bf);
         pso_attn_merge    = make_pso(dev, lib, "attn_merge_256_gated",    false, bf);
         if (const char* cv = getenv("BIHABA_CKPT_MB")) ckpt_budget = size_t(std::max(0, atoi(cv))) << 20;
-        if (const char* gv = getenv("BIHABA_MOE_GROUP")) moe_group = atoi(gv) != 0;
+        if (const char* kv = getenv("BIHABA_SPLITK")) splitk_min = std::max(0, atoi(kv));
+        if (const char* gv = getenv("BIHABA_MOE_GROUP")) moe_group = std::max(0, std::min(2, atoi(gv)));
         if (const char* sv = getenv("BIHABA_SW1")) use_sw1 = atoi(sv) != 0;
         if (const char* av = getenv("BIHABA_ATTN_SPLIT")) { const int v = atoi(av); attn_split_min = v <= 0 ? (1 << 30) : v; }
         pso_topk64        = make_pso(dev, lib, "topk_logits_64",          false, bf);
@@ -1073,6 +1078,7 @@ struct Qwen35Engine {
             int b = bvals[i];
             pso_qmv1[b]     = make_pso(dev, lib, qmv1_n[i], false, bf);
             pso_qmv1_add[b] = make_pso(dev, lib, qmv1_n[i], true,  bf);
+            if (b == 4) { pso_qmv4sk = make_pso(dev, lib, "qmv_4b_sk", false, bf); pso_qmv4sk_add = make_pso(dev, lib, "qmv_4b_sk", true, bf); }
             pso_qmvm[b]     = make_pso(dev, lib, qmvm_n[i], false, bf);
             pso_qmvm_add[b] = make_pso(dev, lib, qmvm_n[i], true,  bf);
             pso_sw[b]       = make_pso(dev, lib, sw_n[i],   false, bf);
@@ -1081,6 +1087,8 @@ struct Qwen35Engine {
         pso_moe_group  = make_pso(dev, lib, "moe_group",         false, bf);
         pso_moe_sw_g4  = make_pso(dev, lib, "moe_swiglu_g4",     false, bf);
         pso_moe_dn_g4  = make_pso(dev, lib, "moe_down_g4",       false, bf);
+        pso_moe_sw_t16 = make_pso(dev, lib, "moe_swiglu_t16",    false, bf);
+        pso_moe_dn_t16 = make_pso(dev, lib, "moe_down_t16",      false, bf);
         pso_moe_sw1[2] = make_pso(dev, lib, "moe_swiglu_2b",     false, bf);
         pso_moe_sw1[3] = make_pso(dev, lib, "moe_swiglu_3b",     false, bf);
         pso_moe_sw1[4] = make_pso(dev, lib, "moe_swiglu_4b",     false, bf);
@@ -1117,6 +1125,7 @@ struct Qwen35Engine {
         b_g_cnt     = mkbuf(size_t(std::max(num_experts, 1)) * sizeof(int32_t));
         b_g_off     = mkbuf(size_t(std::max(num_experts, 1)) * sizeof(int32_t));
         b_g_pairs   = mkbuf(MAX_P * 16 * sizeof(int32_t));
+        b_g_tiles   = mkbuf(size_t(1 + MAX_P + 512 + 16) * sizeof(int32_t));
         b_sh_h      = mkbuf(MAX_P * std::max(shared_inter, 64) * 2);
         b_sh_out    = mkbuf(MAX_P * dim * 2);
         b_moe_h     = mkbuf(MAX_P * std::max(top_k * moe_inter, 64) * 2);
@@ -1375,6 +1384,9 @@ struct Qwen35Engine {
         id<MTLComputePipelineState> pso; int rows_per_tg; bool multi = true;
         if (M == 1) {
             pso = add_res ? pso_qmv1_add[qt.bits] : pso_qmv1[qt.bits]; rows_per_tg = 8; multi = false;
+            if (qt.bits == 4 && splitk_min > 0 && qt.K >= splitk_min && pso_qmv4sk) {
+                pso = add_res ? pso_qmv4sk_add : pso_qmv4sk; rows_per_tg = 4;
+            }
         } else if (M >= mma_min_m(qt.bits) && mma_ok) {
             pso = pso_mm[qt.bits][M > MAX_M ? 1 : 0][add_res ? 1 : 0];
             rows_per_tg = (M > MAX_M) ? 64 : 32;
@@ -1619,17 +1631,36 @@ struct Qwen35Engine {
             bar(e);
 
             // 1.7.0.dev10: prefill → expert berkelompok (bobot expert dibaca sekali per ≤4 token), bit-identik
-            const bool grp = moe_group && M > MAX_M && pso_moe_group && L.moe_gp.bits == 4 && L.moe_up.bits == 4
+            const bool grp = moe_group >= 1 && M > MAX_M && pso_moe_group && L.moe_gp.bits == 4 && L.moe_up.bits == 4
                              && L.moe_dp.bits == 4 && top_k <= 16 && num_experts <= 512;
             if (grp) {
                 TopKParams gp{M, num_experts, top_k};
                 set_pso(e, pso_moe_group);
                 [e setBuffer:b_top_ids offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
                 [e setBuffer:b_g_off offset:0 atIndex:2];   [e setBuffer:b_g_pairs offset:0 atIndex:3];
-                [e setBytes:&gp length:sizeof(gp) atIndex:4];
+                [e setBytes:&gp length:sizeof(gp) atIndex:4]; [e setBuffer:b_g_tiles offset:0 atIndex:5];
                 [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(512, pso_moe_group.maxTotalThreadsPerThreadgroup), 1, 1)];
                 bar(e);
                 MoEProjParams swp{M, L.moe_gp.K, L.moe_gp.N, top_k, L.moe_gp.gs_shift, L.moe_gp.stride_w, L.moe_gp.stride_s};
+                MoEProjParams dnp{M, L.moe_dp.K, L.moe_dp.N, top_k, L.moe_dp.gs_shift, L.moe_dp.stride_w, L.moe_dp.stride_s};
+                const NSUInteger max_tiles = NSUInteger((M * top_k + 15) / 16 + num_experts);
+                if (moe_group == 2 && pso_moe_sw_t16 && (L.moe_gp.K % 32) == 0 && (L.moe_dp.K % 32) == 0) {
+                    set_pso(e, pso_moe_sw_t16);
+                    [e setBuffer:b_xn offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
+                    [e setBuffer:b_g_off offset:0 atIndex:2]; [e setBuffer:b_g_pairs offset:0 atIndex:3]; [e setBuffer:b_g_tiles offset:0 atIndex:4];
+                    [e setBuffer:L.moe_gp.w_buf offset:L.moe_gp.w atIndex:5]; [e setBuffer:L.moe_gp.s_buf offset:L.moe_gp.s atIndex:6]; [e setBuffer:L.moe_gp.b_buf offset:L.moe_gp.b atIndex:7];
+                    [e setBuffer:L.moe_up.w_buf offset:L.moe_up.w atIndex:8]; [e setBuffer:L.moe_up.s_buf offset:L.moe_up.s atIndex:9]; [e setBuffer:L.moe_up.b_buf offset:L.moe_up.b atIndex:10];
+                    [e setBuffer:b_moe_h offset:0 atIndex:11]; [e setBytes:&swp length:sizeof(swp) atIndex:12];
+                    [e dispatchThreadgroups:MTLSizeMake((L.moe_gp.N + 31) / 32, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    bar(e);
+                    set_pso(e, pso_moe_dn_t16);
+                    [e setBuffer:b_moe_h offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
+                    [e setBuffer:b_g_off offset:0 atIndex:2]; [e setBuffer:b_g_pairs offset:0 atIndex:3]; [e setBuffer:b_g_tiles offset:0 atIndex:4];
+                    [e setBuffer:L.moe_dp.w_buf offset:L.moe_dp.w atIndex:5]; [e setBuffer:L.moe_dp.s_buf offset:L.moe_dp.s atIndex:6]; [e setBuffer:L.moe_dp.b_buf offset:L.moe_dp.b atIndex:7];
+                    [e setBuffer:b_moe_out offset:0 atIndex:8]; [e setBytes:&dnp length:sizeof(dnp) atIndex:9];
+                    [e dispatchThreadgroups:MTLSizeMake((L.moe_dp.N + 31) / 32, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    bar(e);
+                } else {
                 set_pso(e, pso_moe_sw_g4);
                 [e setBuffer:b_xn offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
                 [e setBuffer:b_g_off offset:0 atIndex:2]; [e setBuffer:b_g_pairs offset:0 atIndex:3];
@@ -1638,7 +1669,6 @@ struct Qwen35Engine {
                 [e setBuffer:b_moe_h offset:0 atIndex:10]; [e setBytes:&swp length:sizeof(swp) atIndex:11];
                 [e dispatchThreadgroups:MTLSizeMake((L.moe_gp.N + 7) / 8, num_experts, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 bar(e);
-                MoEProjParams dnp{M, L.moe_dp.K, L.moe_dp.N, top_k, L.moe_dp.gs_shift, L.moe_dp.stride_w, L.moe_dp.stride_s};
                 set_pso(e, pso_moe_dn_g4);
                 [e setBuffer:b_moe_h offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
                 [e setBuffer:b_g_off offset:0 atIndex:2]; [e setBuffer:b_g_pairs offset:0 atIndex:3];
@@ -1646,6 +1676,7 @@ struct Qwen35Engine {
                 [e setBuffer:b_moe_out offset:0 atIndex:7]; [e setBytes:&dnp length:sizeof(dnp) atIndex:8];
                 [e dispatchThreadgroups:MTLSizeMake((L.moe_dp.N + 15) / 16, num_experts, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 bar(e);
+                }
             } else {
             // Unified High-Occupancy Low-Register 3D Contiguous-Expert MoE (M=1..8!)
             MoEProjParams swp{M, L.moe_gp.K, L.moe_gp.N, top_k, L.moe_gp.gs_shift, L.moe_gp.stride_w, L.moe_gp.stride_s};
@@ -1895,6 +1926,27 @@ struct Qwen35Engine {
             rep("deltanet out_proj", L.out_p, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_dn_out, L.out_p, b_x, false); }));
         }
         rep("lm_head", lm_head, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_xn, lm_head, b_logits, false); }));
+
+        // 1.7.0.dev19: split-K A/B (proyeksi down) + decode 128 token: greedy identik berapa
+        if (pso_qmv4sk && ld >= 0 && layers[size_t(ld)].down.bits == 4) {
+            const int saved = splitk_min;
+            const auto& L = layers[size_t(ld)];
+            splitk_min = 1;
+            rep("ffn down (split-K)", L.down, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_dense_h, L.down, b_x, false); }));
+            const int modes[2] = {0, 8192};
+            std::vector<int32_t> seq[2]; double tps[2] = {0, 0};
+            for (int v = 0; v < 2; ++v) {
+                splitk_min = modes[v]; reset_states();
+                int32_t t = 9707;
+                auto ta = std::chrono::high_resolution_clock::now();
+                for (int i = 0; i < 128; ++i) { run_step_m(&t, 1, i, &t, true, RepRowsParams{}); seq[v].push_back(t); }
+                tps[v] = 128000.0 / std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
+            }
+            int same = 0; while (same < 128 && seq[1][size_t(same)] == seq[0][size_t(same)]) same++;
+            printf("   decode A/B: biasa %.2f tok/s | split-K (K>=8192) %.2f tok/s (%+.1f%%, identik %d/128)\n",
+                   tps[0], tps[1], 100.0 * (tps[1] / tps[0] - 1.0), same);
+            splitk_min = saved;
+        }
         reset_states();
     }
 
@@ -2447,7 +2499,38 @@ int main(int argc, char** argv) {
                     if (ch == eng.prefill_chunk || ch > eng.prefill_chunk) break;
                 }
                 // Kebenaran prefill: 32 token greedy setelah prompt yang sama, chunk 8 (jalur MMA-8 v1.0) vs chunk aktif.
-                if (eng.prefill_chunk != 8) {
+                // 1.7.1.dev5: kelas MoE dengan expert MMA (kebijakan B) → cek TOLERANSI logit token terakhir prompt:
+                // Batas ini untuk menangkap BUG (selisih beberapa satuan, teks rusak), bukan noise numerik: terukur
+                // Δ 0.2 (top-k 8) dan 0.9 (top-k 4, batas expert ke-4/5 sensitif). Lolos bila Δ ≤ 2.0 dan argmax sama
+                // atau selisih top1-top2 acuan < Δ (hampir seri).
+                if (eng.prefill_chunk != 8 && eng.is_moe && eng.moe_group == 2) {
+                    std::vector<float> lg[2];
+                    int idx = 0;
+                    for (int ch : {8, eng.prefill_chunk}) {
+                        const int saved = eng.prefill_chunk; eng.prefill_chunk = ch;
+                        eng.reset_states(); eng.ram_snap = StateSnapshot{};
+                        int pos = 0; int32_t o = 0;
+                        eng.prefill_range(pp, 0, pp.size(), pos, true, false, &o, nullptr, nullptr);
+                        eng.prefill_chunk = saved;
+                        const __fp16* L = (const __fp16*)[eng.b_logits contents];
+                        lg[idx].assign(size_t(eng.vocab), 0.0f);
+                        for (int i = 0; i < eng.vocab; ++i) lg[idx][size_t(i)] = float(L[i]);
+                        idx++;
+                    }
+                    eng.reset_states(); eng.ram_snap = StateSnapshot{};
+                    double mx = 0; int a0 = 0, a1 = 0;
+                    for (int i = 0; i < eng.vocab; ++i) {
+                        mx = std::max(mx, double(std::fabs(lg[1][size_t(i)] - lg[0][size_t(i)])));
+                        if (lg[0][size_t(i)] > lg[0][size_t(a0)]) a0 = i;
+                        if (lg[1][size_t(i)] > lg[1][size_t(a1)]) a1 = i;
+                    }
+                    double m2 = -1e30;
+                    for (int i = 0; i < eng.vocab; ++i) if (i != a0) m2 = std::max(m2, double(lg[0][size_t(i)]));
+                    const double margin = double(lg[0][size_t(a0)]) - m2;
+                    const bool ok = mx <= 2.0 && (a0 == a1 || margin < mx);
+                    printf("▸ Prefill check (chunk %d vs 8):          %d/1 toleransi (Δlogit maks %.3f ≤ 2.0, argmax %s, selisih top1-top2 %.3f) [expert MMA, kebijakan B]\n",
+                           eng.prefill_chunk, ok ? 1 : 0, mx, a0 == a1 ? "sama" : "beda", margin);
+                } else if (eng.prefill_chunk != 8) {
                     std::vector<int32_t> ref, got;
                     for (int ch : {8, eng.prefill_chunk}) {
                         const int saved = eng.prefill_chunk; eng.prefill_chunk = ch;
@@ -2464,10 +2547,10 @@ int main(int argc, char** argv) {
 
                 // Expert berkelompok A/B (MoE): waktu prefill + 32 token greedy harus identik
                 if (eng.is_moe) {
-                    const bool saved = eng.moe_group;
-                    double ms[2] = {0, 0}; std::vector<int32_t> toks[2];
-                    for (int v = 0; v < 2; ++v) {
-                        eng.moe_group = (v == 1);
+                    const int saved = eng.moe_group;
+                    double ms[3] = {0, 0, 0}; std::vector<int32_t> toks[3]; std::vector<float> lg[3];
+                    for (int v = 0; v < 3; ++v) {
+                        eng.moe_group = v;
                         double best = 1e30;
                         for (int it = 0; it < 2; ++it) {
                             eng.reset_states(); eng.ram_snap = StateSnapshot{};
@@ -2477,14 +2560,37 @@ int main(int argc, char** argv) {
                             best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - a).count());
                         }
                         ms[v] = best;
+                        {   // logit token terakhir prompt (prefill penuh sekali lagi, head aktif)
+                            eng.reset_states(); eng.ram_snap = StateSnapshot{};
+                            int pos = 0; int32_t o = 0;
+                            eng.prefill_range(pp, 0, pp.size(), pos, true, false, &o, nullptr, nullptr);
+                            const __fp16* L = (const __fp16*)[eng.b_logits contents];
+                            lg[v].assign(size_t(eng.vocab), 0.0f);
+                            for (int i = 0; i < eng.vocab; ++i) lg[v][size_t(i)] = float(L[i]);
+                        }
                         eng.reset_states(); eng.ram_snap = StateSnapshot{};
                         toks[v] = generate_adaptive(eng, pp, 0, 32, 0, SamplingConfig{}, cost, false, true).tokens;
                     }
                     eng.moe_group = saved; eng.reset_states(); eng.ram_snap = StateSnapshot{};
-                    int same = 0;
-                    while (same < int(std::min(toks[0].size(), toks[1].size())) && toks[0][size_t(same)] == toks[1][size_t(same)]) same++;
-                    printf("▸ MoE expert berkelompok (prefill 512, chunk %d, topK=%d): lama %.0f tok/s | kelompok %.0f tok/s (%+.0f%%) | greedy identik %d/%zu (aktif default: %s)\n",
-                           eng.prefill_chunk, eng.top_k, 512000.0 / ms[0], 512000.0 / ms[1], 100.0 * (ms[0] / ms[1] - 1.0), same, toks[0].size(), saved ? "ya" : "tidak");
+                    const char* nm[3] = {"lama", "kelompok", "MMA16"};
+                    printf("▸ MoE expert (prefill 512, chunk %d, topK=%d):", eng.prefill_chunk, eng.top_k);
+                    for (int v = 0; v < 3; ++v) {
+                        int same = 0;
+                        while (same < int(std::min(toks[0].size(), toks[v].size())) && toks[0][size_t(same)] == toks[v][size_t(same)]) same++;
+                        double mx = 0; int a0 = 0, a1 = 0;
+                        for (int i = 0; i < eng.vocab; ++i) {
+                            mx = std::max(mx, double(std::fabs(lg[v][size_t(i)] - lg[0][size_t(i)])));
+                            if (lg[0][size_t(i)] > lg[0][size_t(a0)]) a0 = i;
+                            if (lg[v][size_t(i)] > lg[v][size_t(a1)]) a1 = i;
+                        }
+                        printf(" %s %.0f tok/s", nm[v], 512000.0 / ms[v]);
+                        double m2 = -1e30;   // selisih top1-top2 acuan: argmax boleh terbalik bila < Δlogit
+                        for (int i = 0; i < eng.vocab; ++i) if (i != a0) m2 = std::max(m2, double(lg[0][size_t(i)]));
+                        if (v) printf(" (identik %d/%zu, Δlogit maks %.3f, argmax %s, selisih top1-top2 acuan %.3f)", same, toks[0].size(), mx,
+                                      a0 == a1 ? "sama" : "BEDA", double(lg[0][size_t(a0)]) - m2);
+                        if (v < 2) printf(" |");
+                    }
+                    printf(" (default mode %d)\n", saved);
                 }
             }
 

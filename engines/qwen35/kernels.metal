@@ -2299,14 +2299,60 @@ DECL_ATTN_SPLIT(attn_split_256, 256)
 DECL_ATTN_MERGE(attn_merge_256_gated, 256, true)
 
 
+
+// ─── 1.7.0.dev19: qmv 4-bit M=1 split-K (K panjang, mis. proyeksi down 9B/27B) ───
+// TG 4 simdgroup = 2 pasang; tiap pasang menghitung 2 baris, simdgroup 0/1 masing-masing separuh K,
+// lalu dijumlah lewat threadgroup memory. Unit kerja 2× lebih banyak → gelombang terakhir GPU lebih penuh.
+// Urutan penjumlahan beda dari qmv_4b (simd_sum per separuh) → kebijakan B.
+kernel void qmv_4b_sk(
+    device const half* x [[buffer(0)]], device const uint32_t* w [[buffer(1)]],
+    device const ushort* scales [[buffer(2)]], device const ushort* biases [[buffer(3)]],
+    device half* out [[buffer(4)]], constant QMVParams& p [[buffer(5)]],
+    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[4][2];
+    const int K = p.K, N = p.N, gsh = p.gs_shift;
+    const int pair = int(sg) >> 1, half_k = int(sg) & 1;
+    const int row0 = (int(tg_x) * 2 + pair) * 2;
+    const int r0 = min(row0, N - 1), r1 = min(row0 + 1, N - 1);
+    const ulong kw = ulong(K >> 3), kg = ulong(K >> gsh);
+    const ulong wo0 = ulong(r0) * kw, wo1 = ulong(r1) * kw;
+    const ulong so0 = ulong(r0) * kg, so1 = ulong(r1) * kg;
+    const int nblk = (K + 511) / 512, kh = (nblk / 2) * 512;
+    const int kbeg = half_k ? kh : 0, kend = half_k ? K : kh;
+
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int k0 = kbeg; k0 < kend; k0 += 512) {
+        const int gk = k0 + int(lane) * 16;
+        if (gk >= K) break;
+        const int wi = gk >> 3, g = gk >> gsh;
+        const uint32_t w0a = w[wo0 + wi], w0b = w[wo0 + wi + 1];
+        const uint32_t w1a = w[wo1 + wi], w1b = w[wo1 + wi + 1];
+        const half2 hs0 = half2(load_sb_h(scales, so0 + g)), hb0 = half2(load_sb_h(biases, so0 + g));
+        const half2 hs1 = half2(load_sb_h(scales, so1 + g)), hb1 = half2(load_sb_h(biases, so1 + g));
+        const device half4* xp = (const device half4*)(x + gk);
+        a0 += dot_4bit_word(w0a, hs0, hb0, xp) + dot_4bit_word(w0b, hs0, hb0, xp + 2);
+        a1 += dot_4bit_word(w1a, hs1, hb1, xp) + dot_4bit_word(w1b, hs1, hb1, xp + 2);
+    }
+    const float v0 = simd_sum(a0), v1 = simd_sum(a1);
+    if (lane == 0) { part[sg][0] = v0; part[sg][1] = v1; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (half_k == 0 && lane == 0 && row0 < N) {
+        const float s0 = part[sg][0] + part[sg + 1][0], s1 = part[sg][1] + part[sg + 1][1];
+        if (ADD_RES_C) { out[r0] += half(s0); if (row0 + 1 < N) out[r1] += half(s1); }
+        else           { out[r0]  = half(s0); if (row0 + 1 < N) out[r1]  = half(s1); }
+    }
+}
+
 // ═════════════ 1.7.0.dev10: expert MoE berkelompok (prefill, 4-bit, bit-identik) ═════════════
 // moe_group: 1 threadgroup. Hitung jumlah pasangan per expert, offset (prefix), dan daftar pasangan per expert
 // berurutan menurut id pasangan (deterministik, tanpa ketergantungan urutan atomik).
 kernel void moe_group(
     device const int* top_ids [[buffer(0)]], device int* g_cnt [[buffer(1)]], device int* g_off [[buffer(2)]],
-    device int* g_pairs [[buffer(3)]], constant TopKParams& p [[buffer(4)]],
+    device int* g_pairs [[buffer(3)]], constant TopKParams& p [[buffer(4)]], device int* g_tiles [[buffer(5)]],
     uint tid [[thread_position_in_threadgroup]], uint ntg [[threads_per_threadgroup]])
 {
+    // 1.7.1.dev3: juga menulis tabel ubin 16 token per expert: g_tiles[0] = jumlah, g_tiles[1+i] = (expert << 16) | t0
     // 1.7.0.dev11: satu thread per expert memindai semua pasangan berurutan (P ≤ MAX_P·16) → deterministik,
     // tanpa salinan id di threadgroup memory (muat untuk chunk 512 × top-k 16).
     threadgroup int cnt[512];
@@ -2319,7 +2365,12 @@ kernel void moe_group(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         int s = 0;
-        for (int ex = 0; ex < E; ++ex) { const int c = cnt[ex]; g_off[ex] = s; g_cnt[ex] = c; cnt[ex] = s; s += c; }
+        int nt = 0;
+        for (int ex = 0; ex < E; ++ex) {
+            const int c = cnt[ex]; g_off[ex] = s; g_cnt[ex] = c; cnt[ex] = s; s += c;
+            for (int t0 = 0; t0 < c; t0 += 16) g_tiles[1 + nt++] = (ex << 16) | t0;
+        }
+        g_tiles[0] = nt;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int ex = int(tid); ex < E; ex += int(ntg)) {
@@ -2458,6 +2509,166 @@ kernel void moe_down_g4(
 }
 
 
+
+
+// ═════════════ 1.7.1.dev3: expert MoE MMA ubin 16 token × 32 fitur (pola gather_qmm MLX), kebijakan B ═════════════
+// Grid (N/32, jumlah ubin maks); TG 64 thread = 2 simdgroup, tiap simdgroup 16 fitur × 16 token (4 akumulator 8×8).
+// BK = 32: per langkah K, X (16×32, di-gather dari slot pasangan) dan W (32×32, didekuantisasi) masuk threadgroup memory.
+[[max_total_threads_per_threadgroup(64)]]
+kernel void moe_swiglu_t16(
+    device const half* x [[buffer(0)]], device const int* g_cnt [[buffer(1)]], device const int* g_off [[buffer(2)]],
+    device const int* g_pairs [[buffer(3)]], device const int* g_tiles [[buffer(4)]],
+    device const uint32_t* wg [[buffer(5)]], device const ushort* sg_a [[buffer(6)]], device const ushort* bg_a [[buffer(7)]],
+    device const uint32_t* wu [[buffer(8)]], device const ushort* su_a [[buffer(9)]], device const ushort* bu_a [[buffer(10)]],
+    device half* out [[buffer(11)]], constant MoEProjParams& p [[buffer(12)]],
+    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr int XS = 40, WS = 40;
+    threadgroup half Xs[16 * XS], Wg[32 * WS], Wu[32 * WS];
+    threadgroup float Cg[2 * 4 * 64], Cu[2 * 4 * 64];
+    const int ti = int(tgp.y);
+    if (ti >= g_tiles[0]) return;
+    const int packed = g_tiles[1 + ti];
+    const int ei = packed >> 16, t0 = packed & 0xFFFF;
+    const int Mt = min(16, g_cnt[ei] - t0);
+    device const int* pairs = g_pairs + g_off[ei] + t0;
+    const int K = p.K, N = p.N, gsh = p.gs_shift, KG = K >> gsh;
+    const int row_base = int(tgp.x) * 32;
+    if (row_base >= N) return;
+
+    const int xr = int(tid) >> 2, xc = (int(tid) & 3) * 8;
+    const bool xok = xr < Mt;
+    const device half* xrow = x + (xok ? (pairs[xr] / p.top_k) : 0) * K;
+    threadgroup half* xd = Xs + xr * XS + xc;
+
+    const int wl = int(tid) >> 1, wc = (int(tid) & 1) * 16;
+    const int wr = min(row_base + wl, N - 1);
+    const ulong e = ulong(ei);
+    device const uint32_t* wge = wg + e * p.stride_w + ulong(wr) * ulong(K >> 3);
+    device const uint32_t* wue = wu + e * p.stride_w + ulong(wr) * ulong(K >> 3);
+    device const ushort* sge = sg_a + e * p.stride_s + ulong(wr) * ulong(KG);
+    device const ushort* bge = bg_a + e * p.stride_s + ulong(wr) * ulong(KG);
+    device const ushort* sue = su_a + e * p.stride_s + ulong(wr) * ulong(KG);
+    device const ushort* bue = bu_a + e * p.stride_s + ulong(wr) * ulong(KG);
+    threadgroup half* wgd = Wg + wl * WS + wc;
+    threadgroup half* wud = Wu + wl * WS + wc;
+
+    simdgroup_float8x8 g00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), g01 = g00, g10 = g00, g11 = g00;
+    simdgroup_float8x8 u00 = g00, u01 = g00, u10 = g00, u11 = g00;
+    const threadgroup half* bg0 = Wg + (int(sg) * 16) * WS;
+    const threadgroup half* bg1 = Wg + (int(sg) * 16 + 8) * WS;
+    const threadgroup half* bu0 = Wu + (int(sg) * 16) * WS;
+    const threadgroup half* bu1 = Wu + (int(sg) * 16 + 8) * WS;
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        *((threadgroup half4*)xd)       = xok ? *((const device half4*)(xrow + k0 + xc))     : half4(0.0h);
+        *((threadgroup half4*)(xd + 4)) = xok ? *((const device half4*)(xrow + k0 + xc + 4)) : half4(0.0h);
+        const int wi = (k0 + wc) >> 3, g = (k0 + wc) >> gsh;
+        const half2 hsg = half2(load_sb_h(sge, ulong(g))), hbg = half2(load_sb_h(bge, ulong(g)));
+        const half2 hsu = half2(load_sb_h(sue, ulong(g))), hbu = half2(load_sb_h(bue, ulong(g)));
+        dequant_4bit_to_tg(wge[wi], hsg, hbg, wgd); dequant_4bit_to_tg(wge[wi + 1], hsg, hbg, wgd + 8);
+        dequant_4bit_to_tg(wue[wi], hsu, hbu, wud); dequant_4bit_to_tg(wue[wi + 1], hsu, hbu, wud + 8);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {
+            simdgroup_half8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, Xs + kk, XS);
+            simdgroup_load(a1, Xs + 8 * XS + kk, XS);
+            simdgroup_load(b0, bg0 + kk, WS, ulong2(0, 0), true);
+            simdgroup_load(b1, bg1 + kk, WS, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(g00, a0, b0, g00); simdgroup_multiply_accumulate(g01, a0, b1, g01);
+            simdgroup_multiply_accumulate(g10, a1, b0, g10); simdgroup_multiply_accumulate(g11, a1, b1, g11);
+            simdgroup_load(b0, bu0 + kk, WS, ulong2(0, 0), true);
+            simdgroup_load(b1, bu1 + kk, WS, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(u00, a0, b0, u00); simdgroup_multiply_accumulate(u01, a0, b1, u01);
+            simdgroup_multiply_accumulate(u10, a1, b0, u10); simdgroup_multiply_accumulate(u11, a1, b1, u11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* gb = Cg + int(sg) * 256;
+    threadgroup float* ub = Cu + int(sg) * 256;
+    simdgroup_store(g00, gb, 8); simdgroup_store(g01, gb + 64, 8); simdgroup_store(g10, gb + 128, 8); simdgroup_store(g11, gb + 192, 8);
+    simdgroup_store(u00, ub, 8); simdgroup_store(u01, ub + 64, 8); simdgroup_store(u10, ub + 128, 8); simdgroup_store(u11, ub + 192, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int q = 0; q < 8; ++q) {
+        const int idx = int(lane) * 8 + q, tt = idx >> 6, e8 = idx & 63;
+        const int mi = (tt >> 1) * 8 + (e8 >> 3);
+        const int col = row_base + int(sg) * 16 + (tt & 1) * 8 + (e8 & 7);
+        if (mi < Mt && col < N) {
+            const float gv = gb[idx];
+            out[pairs[mi] * N + col] = half((gv / (1.0f + exp(-gv))) * ub[idx]);
+        }
+    }
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void moe_down_t16(
+    device const half* moe_h [[buffer(0)]], device const int* g_cnt [[buffer(1)]], device const int* g_off [[buffer(2)]],
+    device const int* g_pairs [[buffer(3)]], device const int* g_tiles [[buffer(4)]],
+    device const uint32_t* wd [[buffer(5)]], device const ushort* sd [[buffer(6)]], device const ushort* bd [[buffer(7)]],
+    device half* moe_out [[buffer(8)]], constant MoEProjParams& p [[buffer(9)]],
+    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr int XS = 40, WS = 40;
+    threadgroup half Xs[16 * XS], Wd[32 * WS];
+    threadgroup float Cs[2 * 4 * 64];
+    const int ti = int(tgp.y);
+    if (ti >= g_tiles[0]) return;
+    const int packed = g_tiles[1 + ti];
+    const int ei = packed >> 16, t0 = packed & 0xFFFF;
+    const int Mt = min(16, g_cnt[ei] - t0);
+    device const int* pairs = g_pairs + g_off[ei] + t0;
+    const int K = p.K, N = p.N, gsh = p.gs_shift, KG = K >> gsh;
+    const int row_base = int(tgp.x) * 32;
+    if (row_base >= N) return;
+
+    const int xr = int(tid) >> 2, xc = (int(tid) & 3) * 8;
+    const bool xok = xr < Mt;
+    const device half* xrow = moe_h + (xok ? pairs[xr] : 0) * K;
+    threadgroup half* xd = Xs + xr * XS + xc;
+
+    const int wl = int(tid) >> 1, wc = (int(tid) & 1) * 16;
+    const int wr = min(row_base + wl, N - 1);
+    const ulong e = ulong(ei);
+    device const uint32_t* wde = wd + e * p.stride_w + ulong(wr) * ulong(K >> 3);
+    device const ushort* sde = sd + e * p.stride_s + ulong(wr) * ulong(KG);
+    device const ushort* bde = bd + e * p.stride_s + ulong(wr) * ulong(KG);
+    threadgroup half* wdd = Wd + wl * WS + wc;
+
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), c01 = c00, c10 = c00, c11 = c00;
+    const threadgroup half* b0p = Wd + (int(sg) * 16) * WS;
+    const threadgroup half* b1p = Wd + (int(sg) * 16 + 8) * WS;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        *((threadgroup half4*)xd)       = xok ? *((const device half4*)(xrow + k0 + xc))     : half4(0.0h);
+        *((threadgroup half4*)(xd + 4)) = xok ? *((const device half4*)(xrow + k0 + xc + 4)) : half4(0.0h);
+        const int wi = (k0 + wc) >> 3, g = (k0 + wc) >> gsh;
+        const half2 hs = half2(load_sb_h(sde, ulong(g))), hb = half2(load_sb_h(bde, ulong(g)));
+        dequant_4bit_to_tg(wde[wi], hs, hb, wdd); dequant_4bit_to_tg(wde[wi + 1], hs, hb, wdd + 8);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {
+            simdgroup_half8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, Xs + kk, XS);
+            simdgroup_load(a1, Xs + 8 * XS + kk, XS);
+            simdgroup_load(b0, b0p + kk, WS, ulong2(0, 0), true);
+            simdgroup_load(b1, b1p + kk, WS, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00); simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10); simdgroup_multiply_accumulate(c11, a1, b1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* cb = Cs + int(sg) * 256;
+    simdgroup_store(c00, cb, 8); simdgroup_store(c01, cb + 64, 8); simdgroup_store(c10, cb + 128, 8); simdgroup_store(c11, cb + 192, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int q = 0; q < 8; ++q) {
+        const int idx = int(lane) * 8 + q, tt = idx >> 6, e8 = idx & 63;
+        const int mi = (tt >> 1) * 8 + (e8 >> 3);
+        const int col = row_base + int(sg) * 16 + (tt & 1) * 8 + (e8 & 7);
+        if (mi < Mt && col < N) moe_out[pairs[mi] * N + col] = half(cb[idx]);
+    }
+}
 
 // Fase 0: kernel kosong untuk mengukur biaya dispatch/barrier murni (dipakai hanya oleh bench_overhead)
 kernel void null_kernel() {}

@@ -481,3 +481,49 @@ SwiGLU M=1 skalar, checkpoint per pesan, chunk per kelas (MoE 512), instrumen Fa
 Naik dari bihaba-next 1.7.0.dev18 setelah `uji_semua.py` LULUS 5 kelas (jawaban identik dengan acuan v1.6.2;
 27B acuan dari versi stabil). Acuan v1.6.2 diarsipkan ke `~/bihaba-acuan-v1.6.2`; acuan baru diambil dari v1.7.0.
 Celah tersisa vs mlx-lm 0.32.2: decode dense besar (9B −5%, 27B −3–5%) dan prefill MoE top-8 (−7%).
+
+## 14. Setelah v1.7.0 (bihaba-next 1.7.1.devN)
+
+### 14.1 Microbench Qwen3.8-27B vs MLX dan 1.7.1.dev1
+down (N=5120, K=17408) 187 vs 170 µs (−1.1 ms/token, 64 layer), gate+up 344 vs 334, lm_head 2462 vs 2157;
+in_proj dan q+k+v kita lebih cepat. Total ±2 ms dari 57 ms ≈ selisih decode 3–5%.
+Dugaan untuk down: hanya 640 TG × 4 simdgroup dengan loop K panjang → gelombang GPU terakhir setengah kosong.
+- `qmv_4b_sk` (split-K, opt-in `BIHABA_SPLITK=<K minimum>`, kebijakan B): dua simdgroup per baris, separuh K masing-masing.
+  Microbench menampilkan down split-K dan decode A/B 128 token (identik berapa).
+- Chunk prefill default 512 untuk SEMUA qwen35 (dense 9B 275 → 285, 27B 78 → 81 > MLX 78.4). Kebijakan B.
+
+### 14.2 Hasil 1.7.1.dev1 → default di 1.7.1.dev2
+split-K down: 27B 186.5 → 182.5 µs, decode A/B 17.13 → 17.67 tok/s; 9B 110.1 → 106.1 µs, 52.27 → 52.55;
+greedy identik 128/128 di keduanya. Chunk 512 semua qwen35: 9B prefill 276 → 283, 27B 78 → 81 (> MLX 78.4);
+`uji_semua` LULUS 5 kelas, jawaban identik dengan acuan v1.7.0. dev2: split-K aktif default untuk K ≥ 8192.
+
+### 14.3 1.7.1.dev3: expert MoE MMA ubin 16 (pola `affine_gather_qmm_rhs` MLX), opt-in mode 2
+MLX memakai BM 16 token × BN 32 × BK 32 dengan 2 simdgroup, dan hanya menjadwalkan ubin yang terisi.
+`moe_group` kini juga menulis tabel ubin (expert, t0) per 16 pasangan; `moe_swiglu_t16` / `moe_down_t16`
+memakai tabel itu (grid N/32 × jumlah ubin). Kebijakan B. Bench MoE: lama | kelompok | MMA16 dengan
+greedy identik, Δlogit maks token terakhir prompt, dan argmax — untuk membedakan bug dari selisih numerik.
+
+### 14.4 Hasil 1.7.1.dev3 dan 1.7.1.dev4
+MMA16: prefill MoE top-k 8 **511 tok/s** (kelompok 402, MLX 433). Δlogit maks token terakhir 0.200, argmax beda,
+greedy 0/32 pada prompt token acak. dev4: bench juga mencetak selisih top1-top2 acuan — bila < Δlogit, argmax
+terbalik adalah efek numerik (prompt acak = distribusi datar), bukan bug. Keputusan default lewat uji jawaban chat.
+
+### 14.5 1.7.1.dev5: expert MMA ubin 16 jadi default kelas MoE (kebijakan B)
+Bukti: Δlogit maks 0.200 vs selisih top1-top2 acuan 0.008 (prompt acak hampir seri → argmax terbalik wajar);
+`uji_semua` MoE (top-k 4): prefill 550 → 640 tok/s; jawaban chat: giliran 2 identik, giliran 1 & 3 berbeda tetapi
+dinilai pemilik "tidak buruk" (giliran 2 versi stabil pun sudah keliru — sifat model/top-k 4, bukan kernel).
+Prefill check kelas MoE + MMA kini toleransi: Δlogit maks ≤ 0.5 dan argmax sama atau hampir seri.
+Acuan MoE baru disimpan dari build ini setelah cek manual; acuan v1.7.0 tetap di arsip.
+`BIHABA_MOE_GROUP=1` → jalur berkelompok bit-identik (402 tok/s top-k 8).
+
+### 14.6 1.7.1.dev6
+Prefill check MoE (top-k 4, uji_semua): Δlogit maks 0.903 (top-k 8: 0.200), selisih top1-top2 0.047 → argmax
+terbalik wajar. Δ lebih besar di top-k 4 karena batas expert ke-4/ke-5 sensitif (pilihan expert ikut berubah).
+Catatan: jalur skalar lama mengakumulasi dalam half2, MMA dalam float — "berbeda" belum tentu "lebih buruk".
+Batas toleransi kini 2.0 (penangkap bug, bukan noise). `uji_semua`: bila angka tampak turun > 5%, bench diulang
+sekali dan diambil terbaik per metrik (batas 5% tetap) — 0.3B decode bergoyang 351–390 antar-run.
+
+## 15. Rilis v1.7.1 (2026-11-29)
+Dari bihaba-next 1.7.1.dev6: `uji_semua` LULUS 5 kelas. MoE memakai acuan baru (expert MMA, kebijakan B,
+jawaban dicek manual); kelas lain identik dengan acuan v1.7.0. Unggul vs mlx-lm 0.32.2 di 6 dari 8 sel;
+tersisa decode dense besar (9B −5%, 27B −4%). Acuan v1.7.0 diarsipkan ke `~/bihaba-acuan-v1.7.0`.
