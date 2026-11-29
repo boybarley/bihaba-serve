@@ -1307,7 +1307,7 @@ DECL_SWIG_GEMM(dense_swiglu_6b_gemm, 6)
 DECL_QMM_GEMM(qmm_8b_gemm, 8)
 DECL_SWIG_GEMM(dense_swiglu_8b_gemm, 8)
 
-// ─── 1.7.3.dev5: GEMM prefill tile 64 token (opt-in BIHABA_GEMM64=1) ───
+// ─── 1.7.3.dev5: GEMM prefill tile 64 token (default sejak 1.7.3.dev6; BIHABA_GEMM64=0 → kernel lama) ───
 // qmm: TG = 64 token × 64 fitur, 4 simdgroup 2×2, tiap sg 32×32 (16 akumulator 8×8) → 8 simdgroup_load per 16 MMA
 // (lama 6 per 8). swiglu: TG = 64 token × 32 fitur, Ws memuat 32 baris gate + 32 baris up dalam SATU fase
 // (barrier per langkah K: 2, lama 4); tiap sg 32 token × 16 fitur, gate 8 + up 8 akumulator.

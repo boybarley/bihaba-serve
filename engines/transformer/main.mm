@@ -379,6 +379,9 @@ struct TransformerEngine {
     id<MTLComputePipelineState> pso_sw4_mma8=nil, pso_sw2_mma8=nil;
     // MMA generik per bit-width: [bits][0=mma8,1=mmaP][add_res] dan swiglu [bits][mma8/mmaP]. nil = tidak ada.
     id<MTLComputePipelineState> pso_mm[9][2][2] = {}, pso_swm[9][2] = {};
+    // 1.7.3.dev6: GEMM prefill tile 64 token (4-bit & 6-bit, dari qwen35 1.7.3.dev5); env BIHABA_GEMM64=0 → kernel lama
+    id<MTLComputePipelineState> pso_mm64[9][2] = {}, pso_swm64[9] = {};
+    bool gemm64 = true;
     id<MTLComputePipelineState> pso_qmm4_mmaP=nil, pso_qmm4_mmaP_add=nil, pso_qmm2_mmaP=nil, pso_qmm2_mmaP_add=nil;
     id<MTLComputePipelineState> pso_sw4_mmaP=nil, pso_sw2_mmaP=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa=nil;
@@ -746,6 +749,15 @@ struct TransformerEngine {
                 pso_swm[bb][P]   = make_pso(dev, lib, sn, false, bf);
             }
         }
+        for (int bb : {4, 6}) {
+            char qn[48], sn[48];
+            snprintf(qn, sizeof(qn), "qmm_%db_gemm64", bb);
+            snprintf(sn, sizeof(sn), "dense_swiglu_%db_gemm64", bb);
+            pso_mm64[bb][0] = make_pso(dev, lib, qn, false, bf);
+            pso_mm64[bb][1] = make_pso(dev, lib, qn, true,  bf);
+            pso_swm64[bb]   = make_pso(dev, lib, sn, false, bf);
+        }
+        if (const char* gv = getenv("BIHABA_GEMM64")) gemm64 = atoi(gv) != 0;
         pso_qk_rope       = make_pso(dev, lib, "tr_qknorm_rope_kv",       false, bf);
         pso_gqa           = make_pso(dev, lib, (head_dim == 64 ? "gqa_attention_64" : (head_dim == 128 ? "gqa_attention_128" : "gqa_attention_256")), false, bf);
 
@@ -901,12 +913,13 @@ struct TransformerEngine {
         }
         const NSUInteger ioff = NSUInteger(in_row) * NSUInteger(qt.K) * 2;
         const NSUInteger ooff = NSUInteger(out_row) * NSUInteger(qt.N) * 2;
-        id<MTLComputePipelineState> pso; int rows_per_tg; bool multi = true;
+        id<MTLComputePipelineState> pso; int rows_per_tg; bool multi = true, g64 = false;
         if (M == 1) {
             pso = add_res ? pso_qmv1_add[qt.bits] : pso_qmv1[qt.bits]; rows_per_tg = 8; multi = false;
         } else if (M >= mma_min_m(qt.bits) && mma_ok) {
             pso = pso_mm[qt.bits][M > MAX_M ? 1 : 0][add_res ? 1 : 0];
             rows_per_tg = (M > MAX_M) ? 64 : 32;
+            if (M > MAX_M && gemm64 && pso_mm64[qt.bits][0]) { g64 = true; pso = pso_mm64[qt.bits][add_res ? 1 : 0]; }
         } else {
             pso = add_res ? pso_qmvm_add[qt.bits] : pso_qmvm[qt.bits]; rows_per_tg = 4;
         }
@@ -916,7 +929,7 @@ struct TransformerEngine {
         [e setBuffer:outp offset:ooff atIndex:4];
         if (multi) { QMVMultiParams p{M, qt.K, qt.N, qt.gs_shift}; [e setBytes:&p length:sizeof(p) atIndex:5]; }
         else       { QMVParams p{qt.K, qt.N, qt.gs_shift};         [e setBytes:&p length:sizeof(p) atIndex:5]; }
-        const NSUInteger gy = (multi && rows_per_tg == 64) ? NSUInteger((M + 31) / 32) : 1;
+        const NSUInteger gy = g64 ? NSUInteger((M + 63) / 64) : (multi && rows_per_tg == 64) ? NSUInteger((M + 31) / 32) : 1;
         [e dispatchThreadgroups:MTLSizeMake((qt.N + rows_per_tg - 1) / rows_per_tg, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
@@ -932,13 +945,15 @@ struct TransformerEngine {
         id<MTLComputePipelineState> pso = use_mma
             ? pso_swm[gp.bits][M > MAX_M ? 1 : 0]
             : ((M == 1 && use_sw1 && pso_sw1[gp.bits]) ? pso_sw1[gp.bits] : pso_sw[gp.bits]);
-        const int rows_per_tg = use_mma ? (M > MAX_M ? 64 : 32) : 4;
+        int rows_per_tg = use_mma ? (M > MAX_M ? 64 : 32) : 4;
+        const bool g64 = use_mma && M > MAX_M && gemm64 && pso_swm64[gp.bits];
+        if (g64) { pso = pso_swm64[gp.bits]; rows_per_tg = 32; }
         set_pso(e, pso);
         [e setBuffer:inp offset:NSUInteger(row0) * NSUInteger(gp.K) * 2 atIndex:0];
         [e setBuffer:gp.w_buf offset:gp.w atIndex:1]; [e setBuffer:gp.s_buf offset:gp.s atIndex:2]; [e setBuffer:gp.b_buf offset:gp.b atIndex:3];
         [e setBuffer:up.w_buf offset:up.w atIndex:4]; [e setBuffer:up.s_buf offset:up.s atIndex:5]; [e setBuffer:up.b_buf offset:up.b atIndex:6];
         [e setBuffer:outp offset:NSUInteger(row0) * NSUInteger(gp.N) * 2 atIndex:7]; [e setBytes:&p length:sizeof(p) atIndex:8];
-        const NSUInteger gy = (rows_per_tg == 64) ? NSUInteger((M + 31) / 32) : 1;
+        const NSUInteger gy = g64 ? NSUInteger((M + 63) / 64) : (rows_per_tg == 64) ? NSUInteger((M + 31) / 32) : 1;
         [e dispatchThreadgroups:MTLSizeMake((gp.N + rows_per_tg - 1) / rows_per_tg, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 

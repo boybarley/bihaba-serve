@@ -442,9 +442,9 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_sw4_mma8=nil, pso_sw2_mma8=nil;
     // MMA generik per bit-width: [bits][0=mma8,1=mmaP][add_res] dan swiglu [bits][mma8/mmaP]. nil = tidak ada.
     id<MTLComputePipelineState> pso_mm[9][2][2] = {}, pso_swm[9][2] = {};
-    // 1.7.3.dev5: GEMM prefill tile 64 token (4-bit), opt-in env BIHABA_GEMM64=1
+    // 1.7.3: GEMM prefill tile 64 token (4-bit), default sejak 1.7.3.dev6 (9B prefill +7.7%, bit-identik); env BIHABA_GEMM64=0 → lama
     id<MTLComputePipelineState> pso_mm64[2] = {nil, nil}, pso_swm64 = nil;
-    bool gemm64 = false;
+    bool gemm64 = true;
     id<MTLComputePipelineState> pso_conv1d_m1=nil, pso_conv1d_spec=nil;
     id<MTLComputePipelineState> pso_dn_m1=nil, pso_dn_spec=nil;
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;

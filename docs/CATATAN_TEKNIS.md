@@ -651,3 +651,20 @@ Kernel lama: TG 32 token × 64 fitur, sg 16×32 → 6 simdgroup_load per 8 MMA; 
 per langkah K, lama 4); sg 32 token × 16 fitur, 8+8 akumulator. Threadgroup ~19.5 KB.
 Urutan akumulasi per elemen sama → diharapkan bit-identik; diverifikasi: logit token terakhir prefill 512 dibandingkan
 bit per bit. in_proj/q+k+v (kernel fusi mmaP) belum ikut. Microbench: `BIHABA_BENCH_KERNELS=2` baris "(g64)".
+
+Hasil 1.7.3.dev5 (M=512, µs):
+
+| Tensor | 9B lama → g64 | 27B lama → g64 |
+|---|---|---|
+| ffn gate+up | 23755 → **21930** (4.34 → 4.70 TFLOPS) | 42077 → **38931** |
+| ffn down | 12021 → **11412** | 21278 → **19753** |
+| dn out_proj | 3998 → **3813** | 7516 → **6984** |
+
+Prefill penuh 9B: 1794 → **1666 ms (285 → 307 tok/s, +7.7%)**, logit token terakhir **0/248320 berbeda (bit-identik)**.
+Kini di atas mlx-lm (294). Tekanan register 16 akumulator per simdgroup ternyata tidak masalah.
+
+### 18.6 1.7.3.dev6: g64 default + engine transformer
+- qwen35: `gemm64 = true` (4-bit). `BIHABA_GEMM64=0` → kernel lama.
+- transformer: kernel yang sama disalin (`qmm_{4,6}b_gemm64`, `dense_swiglu_{4,6}b_gemm64`), default aktif, untuk 0.3B (4-bit)
+  dan 1.7B (6-bit). Bit lain (2/3/8) tetap kernel lama sampai ada model uji.
+- Belum: kernel fusi in_proj DeltaNet / q+k+v (mmaP) versi tile 64 — ±20% waktu GEMM 9B.
