@@ -2345,9 +2345,10 @@ kernel void qmv_4b_sk(
 }
 
 
-// ─── 1.7.2.dev1: varian qmv 4-bit M=1 untuk sweep microbench (kebijakan B: urutan per lane berubah) ───
-// w16: tiap lane membaca 16 byte bobot per baris per putaran (4 word = 32 nilai), langkah K 1024.
-// R = baris per simdgroup (2 atau 4). TG = 4 simdgroup → 4·R baris per TG.
+// ─── 1.7.2: qmv 4-bit M=1 "w16" (default sejak 1.7.2.dev2; env BIHABA_QMV_VAR=0 → kernel lama) ───
+// Tiap lane membaca 16 byte bobot per baris per putaran (4 word = 32 nilai), langkah K 1024.
+// R = baris per simdgroup. TG = 4 simdgroup → 4·R baris per TG. Syarat host: K%32==0, offset w 16-byte, gs>=32.
+// Sweep 1.7.2.dev1 (M1 Max): R=2 lm_head 27B 2462→2218 us, down 183→166 us; R=4 lebih lambat (dibuang).
 template <int R>
 inline void qmv_4b_w16_impl(device const half* x, device const uint32_t* w, device const ushort* scales,
                             device const ushort* biases, device half* out, constant QMVParams& p,
@@ -2387,7 +2388,107 @@ kernel void NAME(device const half* x [[buffer(0)]], device const uint32_t* w [[
     uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
 { qmv_4b_w16_impl<R>(x, w, scales, biases, out, p, tg_x, sg, lane); }
 DECL_QMV_W16(qmv_4b_w16r2, 2)
-DECL_QMV_W16(qmv_4b_w16r4, 4)
+
+// ─── 1.7.2.dev2: proyeksi fusi M=1 versi w16 (opt-in BIHABA_W16_FUSED=1, kebijakan B) ───
+// Sama dengan versi m1 lama, hanya lebar baca per lane 16 byte (uint4) dan langkah K 1024.
+inline void dual_row_w16(device const half* x, device const uint32_t* wp, device const ushort* sp, device const ushort* bp,
+                         int r0, int r1, int K, int gsh, uint lane, thread float& a0, thread float& a1) {
+    const ulong kw = ulong(K >> 3), kg = ulong(K >> gsh);
+    const ulong wo0 = ulong(r0) * kw, wo1 = ulong(r1) * kw, so0 = ulong(r0) * kg, so1 = ulong(r1) * kg;
+    for (int k0 = 0; k0 < K; k0 += 1024) {
+        const int gk = k0 + int(lane) * 32;
+        if (gk >= K) break;
+        const int wi = gk >> 3, g = gk >> gsh;
+        const uint4 w0 = *((const device uint4*)(wp + wo0 + wi));
+        const uint4 w1 = *((const device uint4*)(wp + wo1 + wi));
+        const half2 hs0 = half2(load_sb_h(sp, so0 + g)), hb0 = half2(load_sb_h(bp, so0 + g));
+        const half2 hs1 = half2(load_sb_h(sp, so1 + g)), hb1 = half2(load_sb_h(bp, so1 + g));
+        const device half4* xp = (const device half4*)(x + gk);
+        a0 += dot_4bit_word(w0.x, hs0, hb0, xp) + dot_4bit_word(w0.y, hs0, hb0, xp + 2)
+            + dot_4bit_word(w0.z, hs0, hb0, xp + 4) + dot_4bit_word(w0.w, hs0, hb0, xp + 6);
+        a1 += dot_4bit_word(w1.x, hs1, hb1, xp) + dot_4bit_word(w1.y, hs1, hb1, xp + 2)
+            + dot_4bit_word(w1.z, hs1, hb1, xp + 4) + dot_4bit_word(w1.w, hs1, hb1, xp + 6);
+    }
+}
+
+kernel void dense_swiglu_4b_m1w(device const half* x [[buffer(0)]],
+    device const uint32_t* wg [[buffer(1)]], device const ushort* sg_a [[buffer(2)]], device const ushort* bg_a [[buffer(3)]],
+    device const uint32_t* wu [[buffer(4)]], device const ushort* su_a [[buffer(5)]], device const ushort* bu_a [[buffer(6)]],
+    device half* out [[buffer(7)]], constant QMVMultiParams& p [[buffer(8)]],
+    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int K = p.K, N = p.N, gsh = p.gs_shift;
+    const int row = int(tg_x) * 4 + int(sg);
+    if (row >= N) return;
+    const ulong kw = ulong(K >> 3), wo = ulong(row) * kw, kg = ulong(K >> gsh), so = ulong(row) * kg;
+    float ag0 = 0.0f, au0 = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 1024) {
+        const int gk = k0 + int(lane) * 32;
+        if (gk >= K) break;
+        const int wi = gk >> 3, g = gk >> gsh;
+        const uint4 gv = *((const device uint4*)(wg + wo + wi));
+        const uint4 uv = *((const device uint4*)(wu + wo + wi));
+        const half2 hsg = half2(load_sb_h(sg_a, so + g)), hbg = half2(load_sb_h(bg_a, so + g));
+        const half2 hsu = half2(load_sb_h(su_a, so + g)), hbu = half2(load_sb_h(bu_a, so + g));
+        const device half4* xp = (const device half4*)(x + gk);
+        ag0 += dot_4bit_word(gv.x, hsg, hbg, xp) + dot_4bit_word(gv.y, hsg, hbg, xp + 2)
+             + dot_4bit_word(gv.z, hsg, hbg, xp + 4) + dot_4bit_word(gv.w, hsg, hbg, xp + 6);
+        au0 += dot_4bit_word(uv.x, hsu, hbu, xp) + dot_4bit_word(uv.y, hsu, hbu, xp + 2)
+             + dot_4bit_word(uv.z, hsu, hbu, xp + 4) + dot_4bit_word(uv.w, hsu, hbu, xp + 6);
+    }
+    const float gsum = simd_sum(ag0), usum = simd_sum(au0);
+    if (lane == 0) out[row] = half((gsum / (1.0f + exp(-gsum))) * usum);
+}
+
+kernel void deltanet_in_proj_4b_m1w(
+    device const half*     x      [[buffer(0)]],
+    device const uint32_t* w_qkv  [[buffer(1)]],  device const ushort* s_qkv [[buffer(2)]],  device const ushort* b_qkv [[buffer(3)]],
+    device const uint32_t* w_z    [[buffer(4)]],  device const ushort* s_z   [[buffer(5)]],  device const ushort* b_z   [[buffer(6)]],
+    device const uint32_t* w_a    [[buffer(7)]],  device const ushort* s_a   [[buffer(8)]],  device const ushort* b_a   [[buffer(9)]],
+    device const uint32_t* w_b    [[buffer(10)]], device const ushort* s_b   [[buffer(11)]], device const ushort* b_b   [[buffer(12)]],
+    device half* o_qkv [[buffer(13)]], device half* o_z [[buffer(14)]], device half* o_a [[buffer(15)]], device half* o_b [[buffer(16)]],
+    constant DeltaNetInParams& p  [[buffer(17)]],
+    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int g_row = (int(tg_x) * 4 + int(sg)) * 2;
+    const int c0 = p.n_qkv, c1 = c0 + p.n_z, c2 = c1 + p.n_a, c3 = c2 + p.n_b;
+    if (g_row >= c3) return;
+    device const uint32_t* wp; device const ushort *sp, *bp; device half* op;
+    int lr0, stride;
+    if (g_row < c0)      { wp = w_qkv; sp = s_qkv; bp = b_qkv; op = o_qkv; lr0 = g_row;      stride = p.n_qkv; }
+    else if (g_row < c1) { wp = w_z;   sp = s_z;   bp = b_z;   op = o_z;   lr0 = g_row - c0; stride = p.n_z;   }
+    else if (g_row < c2) { wp = w_a;   sp = s_a;   bp = b_a;   op = o_a;   lr0 = g_row - c1; stride = p.n_a;   }
+    else                 { wp = w_b;   sp = s_b;   bp = b_b;   op = o_b;   lr0 = g_row - c2; stride = p.n_b;   }
+    const int r0 = lr0, r1 = min(lr0 + 1, stride - 1);
+    float a0 = 0.0f, a1 = 0.0f;
+    dual_row_w16(x, wp, sp, bp, r0, r1, p.K, p.gs_shift, lane, a0, a1);
+    const float v0 = simd_sum(a0), v1 = simd_sum(a1);
+    if (lane == 0) { op[r0] = half(v0); if (lr0 + 1 < stride) op[r1] = half(v1); }
+}
+
+kernel void q35_qkv_proj_4b_m1w(
+    device const half*     x   [[buffer(0)]],
+    device const uint32_t* w_q [[buffer(1)]], device const ushort* s_q [[buffer(2)]], device const ushort* b_q [[buffer(3)]],
+    device const uint32_t* w_k [[buffer(4)]], device const ushort* s_k [[buffer(5)]], device const ushort* b_k [[buffer(6)]],
+    device const uint32_t* w_v [[buffer(7)]], device const ushort* s_v [[buffer(8)]], device const ushort* b_v [[buffer(9)]],
+    device half* o_q [[buffer(10)]], device half* o_k [[buffer(11)]], device half* o_v [[buffer(12)]],
+    constant FullQKVParams& p [[buffer(13)]],
+    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int g_row = (int(tg_x) * 4 + int(sg)) * 2;
+    const int c0 = p.n_q, c1 = c0 + p.n_k, c2 = c1 + p.n_v;
+    if (g_row >= c2) return;
+    device const uint32_t* wp; device const ushort *sp, *bp; device half* op;
+    int lr0, stride;
+    if (g_row < c0)      { wp = w_q; sp = s_q; bp = b_q; op = o_q; lr0 = g_row;      stride = p.n_q; }
+    else if (g_row < c1) { wp = w_k; sp = s_k; bp = b_k; op = o_k; lr0 = g_row - c0; stride = p.n_k; }
+    else                 { wp = w_v; sp = s_v; bp = b_v; op = o_v; lr0 = g_row - c1; stride = p.n_v; }
+    const int r0 = lr0, r1 = min(lr0 + 1, stride - 1);
+    float a0 = 0.0f, a1 = 0.0f;
+    dual_row_w16(x, wp, sp, bp, r0, r1, p.K, p.gs_shift, lane, a0, a1);
+    const float v0 = simd_sum(a0), v1 = simd_sum(a1);
+    if (lane == 0) { op[r0] = half(v0); if (lr0 + 1 < stride) op[r1] = half(v1); }
+}
 
 // ═════════════ 1.7.0.dev10: expert MoE berkelompok (prefill, 4-bit, bit-identik) ═════════════
 // moe_group: 1 threadgroup. Hitung jumlah pasangan per expert, offset (prefix), dan daftar pasangan per expert

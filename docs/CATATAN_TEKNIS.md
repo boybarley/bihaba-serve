@@ -535,3 +535,25 @@ Sisa celah decode 27B vs MLX: lm_head −0.3 ms, gate+up −0.6 ms, down −0.8 
 sudah kalah (§12.7). Variabel yang belum diuji: lebar baca per lane. `qmv_4b_w16r2` / `qmv_4b_w16r4`: 16 byte
 bobot per baris per putaran (uint4, butuh offset 16-byte), 2 atau 4 baris per simdgroup. `BIHABA_QMV_VAR=1/2`
 (opt-in, kebijakan B). Microbench: µs lm_head/down/out_proj per varian + decode A/B 128 token.
+
+Hasil (M1 Max, microbench µs, decode A/B 128 token):
+
+| | lm_head | down | out_proj | decode |
+|---|---|---|---|---|
+| 27B biasa | 2462 | 183 | 68.6 | 17.18 |
+| 27B w16 r2 | **2218** | **166** | **61.3** | **18.05** (+5.1%, identik 128/128) |
+| 27B w16 r4 | 2331 | 184 | 68.3 | 17.22 |
+| 9B biasa | 1987 | 107 | 41.1 | 52.39 |
+| 9B w16 r2 | **1771** | **95** | **35.8** | **53.70** (+2.5%, identik 128/128) |
+| 9B w16 r4 | 1876 | 102 | 39.9 | 52.10 |
+
+Bandwidth naik ~290 → ~320 GB/s. r4 lebih lambat (tekanan register / akses 4 baris bersamaan) → dibuang.
+w16 r2 juga mengalahkan split-K untuk down (166 vs 183 µs), jadi split-K tinggal cadangan.
+
+### 16.2 1.7.2.dev2: w16 r2 jadi default + proyeksi fusi w16 (opt-in)
+- `qmv_var = 1` default; `BIHABA_QMV_VAR=0` → kernel lama. Syarat `w16_ok`: 4-bit, K%32==0, offset bobot
+  16-byte, gs ≥ 32 (32 nilai per lane harus dalam satu grup skala). Bentuk lain jatuh ke split-K / kernel lama.
+- Lebar baca yang sama diterapkan ke kernel fusi M=1: `dense_swiglu_4b_m1w`, `deltanet_in_proj_4b_m1w`,
+  `q35_qkv_proj_4b_m1w`. Opt-in `BIHABA_W16_FUSED=1` sampai diukur.
+- Microbench: baris "(lama)" sebagai pembanding, "(w16)" untuk kernel fusi, decode A/B lama | w16 | w16+fusi.
+  Decode A/B split-K dibuang (sudah tidak relevan).

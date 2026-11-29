@@ -425,9 +425,13 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_qmv1[9], pso_qmv1_add[9];
     // split-K untuk qmv 4-bit M=1 dengan K >= splitk_min (default 8192 sejak 1.7.1.dev2; env BIHABA_SPLITK=0 → mati)
     id<MTLComputePipelineState> pso_qmv4sk = nil, pso_qmv4sk_add = nil;
-    // 1.7.2.dev1: varian qmv 4-bit M=1 (0 = biasa, 1 = w16 2 baris/sg, 2 = w16 4 baris/sg; env BIHABA_QMV_VAR)
-    id<MTLComputePipelineState> pso_qmv_w16[3] = {nil, nil, nil}, pso_qmv_w16_add[3] = {nil, nil, nil};
-    int qmv_var = 0;
+    // 1.7.2: qmv 4-bit M=1 baca 16 byte/lane (1 = default sejak 1.7.2.dev2; env BIHABA_QMV_VAR=0 → kernel lama)
+    id<MTLComputePipelineState> pso_qmv_w16[2] = {nil, nil}, pso_qmv_w16_add[2] = {nil, nil};
+    int qmv_var = 1;
+    // 1.7.2.dev2: proyeksi fusi M=1 (gate+up, in_proj DeltaNet, q/k/v) versi w16 — opt-in env BIHABA_W16_FUSED=1
+    id<MTLComputePipelineState> pso_sw1w = nil, pso_dn_in4_m1w = nil, pso_full_qkv4_m1w = nil;
+    bool w16_fused = false;
+    static bool w16_ok(const QTensor& t) { return t.bits == 4 && (t.K % 32) == 0 && (t.w % 16) == 0 && t.gs_shift >= 5; }
     int splitk_min = 8192;
     id<MTLComputePipelineState> pso_qmvm[9], pso_qmvm_add[9], pso_sw[9];
     id<MTLComputePipelineState> pso_sw1[9] = {nil};   // 1.7.0.dev6: SwiGLU M=1 skalar (env BIHABA_SW1=0 → kernel lama)
@@ -1033,16 +1037,19 @@ struct Qwen35Engine {
         pso_attn_merge    = make_pso(dev, lib, "attn_merge_256_gated",    false, bf);
         if (const char* cv = getenv("BIHABA_CKPT_MB")) ckpt_budget = size_t(std::max(0, atoi(cv))) << 20;
         if (const char* kv = getenv("BIHABA_SPLITK")) splitk_min = std::max(0, atoi(kv));
-        if (const char* vv = getenv("BIHABA_QMV_VAR")) qmv_var = std::max(0, std::min(2, atoi(vv)));
+        if (const char* vv = getenv("BIHABA_QMV_VAR")) qmv_var = std::max(0, std::min(1, atoi(vv)));
+        if (const char* fv = getenv("BIHABA_W16_FUSED")) w16_fused = atoi(fv) != 0;
         if (const char* gv = getenv("BIHABA_MOE_GROUP")) moe_group = std::max(0, std::min(2, atoi(gv)));
         if (const char* sv = getenv("BIHABA_SW1")) use_sw1 = atoi(sv) != 0;
         if (const char* av = getenv("BIHABA_ATTN_SPLIT")) { const int v = atoi(av); attn_split_min = v <= 0 ? (1 << 30) : v; }
         pso_topk64        = make_pso(dev, lib, "topk_logits_64",          false, bf);
         pso_dn_in4        = make_pso(dev, lib, "deltanet_in_proj_4b",     false, bf);
         pso_dn_in4_m1     = make_pso(dev, lib, "deltanet_in_proj_4b_m1",  false, bf);
+        pso_dn_in4_m1w    = make_pso(dev, lib, "deltanet_in_proj_4b_m1w", false, bf);
         pso_dn_in4_mma8   = make_pso(dev, lib, "deltanet_in_proj_4b_mma8",false, bf);
         pso_full_qkv4     = make_pso(dev, lib, "q35_qkv_proj_4b",         false, bf);
         pso_full_qkv4_m1  = make_pso(dev, lib, "q35_qkv_proj_4b_m1",      false, bf);
+        pso_full_qkv4_m1w = make_pso(dev, lib, "q35_qkv_proj_4b_m1w",     false, bf);
         pso_full_qkv4_mma8= make_pso(dev, lib, "q35_qkv_proj_4b_mma8",    false, bf);
         pso_qmm4_mma8     = make_pso(dev, lib, "qmm_4b_mma8",             false, bf);
         pso_qmm4_mma8_add = make_pso(dev, lib, "qmm_4b_mma8",             true,  bf);
@@ -1084,7 +1091,7 @@ struct Qwen35Engine {
             pso_qmv1_add[b] = make_pso(dev, lib, qmv1_n[i], true,  bf);
             if (b == 4) { pso_qmv4sk = make_pso(dev, lib, "qmv_4b_sk", false, bf); pso_qmv4sk_add = make_pso(dev, lib, "qmv_4b_sk", true, bf);
                           pso_qmv_w16[1] = make_pso(dev, lib, "qmv_4b_w16r2", false, bf); pso_qmv_w16_add[1] = make_pso(dev, lib, "qmv_4b_w16r2", true, bf);
-                          pso_qmv_w16[2] = make_pso(dev, lib, "qmv_4b_w16r4", false, bf); pso_qmv_w16_add[2] = make_pso(dev, lib, "qmv_4b_w16r4", true, bf); }
+                          pso_sw1w = make_pso(dev, lib, "dense_swiglu_4b_m1w", false, bf); }
             pso_qmvm[b]     = make_pso(dev, lib, qmvm_n[i], false, bf);
             pso_qmvm_add[b] = make_pso(dev, lib, qmvm_n[i], true,  bf);
             pso_sw[b]       = make_pso(dev, lib, sw_n[i],   false, bf);
@@ -1390,8 +1397,8 @@ struct Qwen35Engine {
         id<MTLComputePipelineState> pso; int rows_per_tg; bool multi = true;
         if (M == 1) {
             pso = add_res ? pso_qmv1_add[qt.bits] : pso_qmv1[qt.bits]; rows_per_tg = 8; multi = false;
-            if (qt.bits == 4 && qmv_var > 0 && pso_qmv_w16[qmv_var] && (qt.K % 32) == 0 && (qt.w % 16) == 0) {   // uint4 butuh 16-byte align
-                pso = add_res ? pso_qmv_w16_add[qmv_var] : pso_qmv_w16[qmv_var]; rows_per_tg = qmv_var == 1 ? 8 : 16;
+            if (qmv_var == 1 && pso_qmv_w16[1] && w16_ok(qt)) {   // uint4 butuh 16-byte align, 32 nilai/lane dalam 1 grup
+                pso = add_res ? pso_qmv_w16_add[1] : pso_qmv_w16[1]; rows_per_tg = 8;
             } else if (qt.bits == 4 && splitk_min > 0 && qt.K >= splitk_min && pso_qmv4sk) {
                 pso = add_res ? pso_qmv4sk_add : pso_qmv4sk; rows_per_tg = 4;
             }
@@ -1422,7 +1429,8 @@ struct Qwen35Engine {
         const bool use_mma = (M >= mma_min_m(gp.bits) && mma_ok);
         id<MTLComputePipelineState> pso = use_mma
             ? pso_swm[gp.bits][M > MAX_M ? 1 : 0]
-            : ((M == 1 && use_sw1 && pso_sw1[gp.bits]) ? pso_sw1[gp.bits] : pso_sw[gp.bits]);
+            : ((M == 1 && w16_fused && pso_sw1w && w16_ok(gp) && w16_ok(up)) ? pso_sw1w
+            : ((M == 1 && use_sw1 && pso_sw1[gp.bits]) ? pso_sw1[gp.bits] : pso_sw[gp.bits]));
         const int rows_per_tg = use_mma ? (M > MAX_M ? 64 : 32) : 4;
         set_pso(e, pso);
         [e setBuffer:inp offset:NSUInteger(row0) * NSUInteger(gp.K) * 2 atIndex:0];
@@ -1445,6 +1453,7 @@ struct Qwen35Engine {
                 int tot_n = L.in_qkv.N + L.in_z.N + L.in_a.N + L.in_b.N;
                 const bool mma = (M >= 4 && (dim % 64 == 0));
                 id<MTLComputePipelineState> pso_dn = (M == 1) ? pso_dn_in4_m1 : (mma ? (M > MAX_M ? pso_dn_in4_mmaP : pso_dn_in4_mma8) : pso_dn_in4);
+                if (M == 1 && w16_fused && pso_dn_in4_m1w && w16_ok(L.in_qkv) && w16_ok(L.in_z) && w16_ok(L.in_a) && w16_ok(L.in_b)) pso_dn = pso_dn_in4_m1w;
                 int rpt_dn = (M == 1) ? 8 : (mma ? 32 : 4);
                 set_pso(e, pso_dn);
                 [e setBuffer:b_xn offset:0 atIndex:0];
@@ -1475,6 +1484,7 @@ struct Qwen35Engine {
                 int tot_n = L.q.N + L.k.N + L.v.N;
                 const bool mma = (M >= 4 && (dim % 64 == 0));
                 id<MTLComputePipelineState> pso_fq = (M == 1) ? pso_full_qkv4_m1 : (mma ? (M > MAX_M ? pso_full_qkv4_mmaP : pso_full_qkv4_mma8) : pso_full_qkv4);
+                if (M == 1 && w16_fused && pso_full_qkv4_m1w && w16_ok(L.q) && w16_ok(L.k) && w16_ok(L.v)) pso_fq = pso_full_qkv4_m1w;
                 int rpt_fq = (M == 1) ? 8 : (mma ? 32 : 4);
                 set_pso(e, pso_fq);
                 [e setBuffer:b_xn offset:0 atIndex:0];
@@ -1935,57 +1945,51 @@ struct Qwen35Engine {
         }
         rep("lm_head", lm_head, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_xn, lm_head, b_logits, false); }));
 
-        // 1.7.2.dev1: sweep varian qmv (lebar baca 16 byte, 2/4 baris per simdgroup) + decode A/B
+        // 1.7.2.dev2: pembanding kernel lama (qmv w16 sekarang default) + proyeksi fusi w16 (opt-in) + decode A/B
         if (pso_qmv_w16[1] && lm_head.bits == 4) {
-            const int sv = qmv_var;
-            const char* vn[3] = {"biasa", "w16 r2", "w16 r4"};
-            for (int v = 1; v < 3; ++v) {
-                qmv_var = v;
-                char nm[48];
-                snprintf(nm, sizeof(nm), "lm_head (%s)", vn[v]);
-                rep(nm, lm_head, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_xn, lm_head, b_logits, false); }));
-                if (ld >= 0) { const auto& L = layers[size_t(ld)];
-                    snprintf(nm, sizeof(nm), "ffn down (%s)", vn[v]);
-                    rep(nm, L.down, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_dense_h, L.down, b_x, false); })); }
-                if (la >= 0) { const auto& L = layers[size_t(la)];
-                    snprintf(nm, sizeof(nm), "out_proj (%s)", vn[v]);
-                    rep(nm, L.out_p, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_dn_out, L.out_p, b_x, false); })); }
+            const int sv = qmv_var; const bool sf = w16_fused;
+            qmv_var = 0;
+            rep("lm_head (lama)", lm_head, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_xn, lm_head, b_logits, false); }));
+            if (ld >= 0) { const auto& L = layers[size_t(ld)];
+                rep("ffn down (lama)", L.down, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_dense_h, L.down, b_x, false); })); }
+            qmv_var = sv;
+            w16_fused = true;
+            if (ld >= 0) { const auto& L = layers[size_t(ld)];
+                rep("ffn gate+up (w16)", L.gate, &L.up, timeit([&](id<MTLComputeCommandEncoder> e) { enc_swiglu(e, 1, b_xn, L.gate, L.up, b_dense_h); })); }
+            if (la >= 0) { const auto& L = layers[size_t(la)];
+                QTensor all = L.in_qkv; all.N = L.in_qkv.N + L.in_z.N + L.in_a.N + L.in_b.N;
+                rep("deltanet in_proj(w16)", all, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_dn_inproj(e, 1, la); })); }
+            for (int l = 0; l < n_layers; ++l) if (layers[size_t(l)].type == 1) {
+                const auto& L = layers[size_t(l)];
+                QTensor all = L.q; all.N = L.q.N + L.k.N + L.v.N;
+                rep("attn q+k+v (w16)", all, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_full_qkv(e, 1, l); }));
+                break;
             }
+            const int qv[3] = {0, 1, 1}; const bool fv[3] = {false, false, true};
+            const char* vn[3] = {"lama", "w16", "w16+fusi"};
             std::vector<int32_t> seq[3]; double tps[3] = {0, 0, 0};
             for (int v = 0; v < 3; ++v) {
-                qmv_var = v; reset_states();
+                qmv_var = qv[v]; w16_fused = fv[v]; reset_states();
                 int32_t t = 9707;
                 auto ta = std::chrono::high_resolution_clock::now();
                 for (int i = 0; i < 128; ++i) { run_step_m(&t, 1, i, &t, true, RepRowsParams{}); seq[v].push_back(t); }
                 tps[v] = 128000.0 / std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
             }
-            printf("   decode A/B varian qmv:");
+            printf("   decode A/B w16:");
             for (int v = 0; v < 3; ++v) {
                 int same = 0; while (same < 128 && seq[v][size_t(same)] == seq[0][size_t(same)]) same++;
                 printf(" %s %.2f tok/s (identik %d/128)%s", vn[v], tps[v], same, v < 2 ? " |" : "\n");
             }
-            qmv_var = sv;
+            qmv_var = sv; w16_fused = sf; reset_states();
         }
 
-        // 1.7.0.dev19: split-K A/B (proyeksi down) + decode 128 token: greedy identik berapa
+        // split-K (sejak 1.7.2 hanya cadangan untuk bentuk yang tidak lolos w16_ok); decode A/B-nya dibuang
         if (pso_qmv4sk && ld >= 0 && layers[size_t(ld)].down.bits == 4) {
-            const int saved = splitk_min;
+            const int saved = splitk_min, sv = qmv_var;
             const auto& L = layers[size_t(ld)];
-            splitk_min = 1;
+            splitk_min = 1; qmv_var = 0;
             rep("ffn down (split-K)", L.down, nullptr, timeit([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, 1, b_dense_h, L.down, b_x, false); }));
-            const int modes[2] = {0, 8192};
-            std::vector<int32_t> seq[2]; double tps[2] = {0, 0};
-            for (int v = 0; v < 2; ++v) {
-                splitk_min = modes[v]; reset_states();
-                int32_t t = 9707;
-                auto ta = std::chrono::high_resolution_clock::now();
-                for (int i = 0; i < 128; ++i) { run_step_m(&t, 1, i, &t, true, RepRowsParams{}); seq[v].push_back(t); }
-                tps[v] = 128000.0 / std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
-            }
-            int same = 0; while (same < 128 && seq[1][size_t(same)] == seq[0][size_t(same)]) same++;
-            printf("   decode A/B: biasa %.2f tok/s | split-K (K>=8192) %.2f tok/s (%+.1f%%, identik %d/128)\n",
-                   tps[0], tps[1], 100.0 * (tps[1] / tps[0] - 1.0), same);
-            splitk_min = saved;
+            splitk_min = saved; qmv_var = sv;
         }
         reset_states();
     }
