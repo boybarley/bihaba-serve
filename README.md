@@ -153,6 +153,20 @@ python3 scripts/uji_semua.py                  # every new build → one table, P
 ```
 The rules every contributor (human or AI) follows are in `docs/CATATAN_TEKNIS.md` §0.
 
+## What's new in v1.7.2
+Same M1 Max (64 GB), compared with v1.7.1 and with mlx-lm 0.32.2. All 5 test classes pass `scripts/uji_semua.py`, and answers are identical to the v1.7.1 baseline in every class.
+
+| Model | Metric | v1.7.1 | **v1.7.2** | mlx-lm 0.32.2 |
+|---|---|---|---|---|
+| Qwythos-9B (4-bit) | Prefill / decode | 285 / 52 | **286 / 56** | 184 / 55.4 |
+| Qwen3.8-27B (4-bit) | Prefill / decode | 81 / 18 | **81 / 18.9** | 78.4 / 18.6 |
+
+bihaba now leads mlx-lm in all 8 prefill/decode cells measured (1.7B, 9B, 27B, MoE). The dense-decode lead is small (about 1–2%), which is within run-to-run variance.
+
+- **Wider weight reads in 4-bit decode matvec.** Each lane now reads 16 bytes of weights per row per step instead of 8, with 2 rows per simdgroup. This applies to every class and keeps greedy output identical. On 27B, lm_head drops from 2462 to 2218 µs and the down projection from 183 to 166 µs. Measured bandwidth rises from about 290 to about 320 GB/s. Disable with `BIHABA_QMV_VAR=0`.
+- **The same wider reads in the fused M=1 projections** (gate+up, DeltaNet in_proj, attention q/k/v), for dense models only. On 27B, gate+up drops from 346 to 325 µs and q+k+v from 157 to 128 µs. MoE keeps the previous kernels: it gained no speed and its answers shifted. Force on or off with `BIHABA_W16_FUSED=1/0`.
+- Split-K is now only a fallback for shapes the wide-read kernel cannot take (K not a multiple of 32, unaligned weights, quantization group size under 32).
+
 ## What's new in v1.7.1
 Same M1 Max (64 GB), compared with v1.7.0 and with mlx-lm 0.32.2. All 5 test classes pass `scripts/uji_semua.py`.
 

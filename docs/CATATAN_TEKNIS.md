@@ -578,3 +578,18 @@ Kebijakan B tidak dipakai karena syarat 1 (ada angka naik) tidak terpenuhi untuk
 ### 16.4 1.7.2.dev4: fusi w16 default per kelas
 `w16_fused = !is_moe`. Dense (9B, 27B) memakai fusi w16; MoE tetap kernel m1 lama (jawaban identik acuan).
 `BIHABA_W16_FUSED=0/1` memaksa untuk semua kelas. qmv w16 (dev2) tetap aktif di semua kelas (sudah LULUS).
+
+## 17. Rilis v1.7.2 (2026-11-29)
+Isi = 1.7.2.dev4 (qmv w16 semua kelas, fusi w16 khusus dense). Jawaban identik acuan v1.7.1 di 5 kelas, jadi acuan
+jawaban tidak perlu diganti; acuan kecepatan disimpan ulang (`--simpan-acuan`), acuan v1.7.1 diarsipkan.
+8/8 sel unggul atas mlx-lm 0.32.2, tetapi decode dense hanya +1–2% (dalam batas variasi antar-run).
+
+### 17.1 Saran luar yang dinilai dan TIDAK diambil (dicatat agar tidak diulang)
+- Load vektor di `attn_split_impl`: jalur ini mati secara default (`attn_split_min = 1<<30`), tidak berpengaruh
+  pada angka; ditinjau lagi kalau jalur konteks panjang dihidupkan.
+- `float(s.x)+float(s.y)` di `qmv_m_impl<4>`: `s` sendiri sudah hasil fma half, jadi risiko overflow tidak hilang;
+  mengubah bit jalur M=2..3 tanpa masalah nyata yang pernah terlihat (belum pernah ada Inf/NaN).
+- `exp` → `exp2(x·LOG2E)`: dengan fast-math Metal `exp` sudah diturunkan ke exp2; dipanggil sekali per baris
+  keluaran (bukan per elemen K) → tidak ada untung kecepatan, hanya mengubah bit.
+- Aliasing threadgroup `Cg_s/Cu_s` ke `Ws` + audit register `swiglu_gemm`: bit-identik, mungkin menaikkan
+  occupancy prefill. Kandidat percobaan prefill berikutnya (belum diukur).
