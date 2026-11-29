@@ -557,3 +557,16 @@ w16 r2 juga mengalahkan split-K untuk down (166 vs 183 µs), jadi split-K tingga
   `q35_qkv_proj_4b_m1w`. Opt-in `BIHABA_W16_FUSED=1` sampai diukur.
 - Microbench: baris "(lama)" sebagai pembanding, "(w16)" untuk kernel fusi, decode A/B lama | w16 | w16+fusi.
   Decode A/B split-K dibuang (sudah tidak relevan).
+
+Hasil 1.7.2.dev2 (M1 Max):
+
+| | gate+up | in_proj | q+k+v | decode lama → w16 → w16+fusi |
+|---|---|---|---|---|
+| 27B | 346 → **325 µs** | 182 → **149** | 157 → **128** | 16.64 → 18.07 → **18.91** (identik 128/128) |
+| 9B | 199 → **175** | 111 → **91** | 92 → **75** | 52.67 → 54.02 → **56.07** (identik 128/128) |
+
+Semua matvec 4-bit M=1 sekarang ~310–320 GB/s. Decode dense kini di atas mlx-lm 0.32.2 (27B 18.6, 9B 55.4).
+uji_semua dengan w16 default: LULUS SEMUA, jawaban identik di 5 kelas.
+
+### 16.3 1.7.2.dev3: proyeksi fusi w16 jadi default
+`w16_fused = true`; `BIHABA_W16_FUSED=0` → kernel m1 lama. Syarat `w16_ok` sama dengan qmv.

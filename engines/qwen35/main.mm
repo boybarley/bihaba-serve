@@ -428,9 +428,9 @@ struct Qwen35Engine {
     // 1.7.2: qmv 4-bit M=1 baca 16 byte/lane (1 = default sejak 1.7.2.dev2; env BIHABA_QMV_VAR=0 → kernel lama)
     id<MTLComputePipelineState> pso_qmv_w16[2] = {nil, nil}, pso_qmv_w16_add[2] = {nil, nil};
     int qmv_var = 1;
-    // 1.7.2.dev2: proyeksi fusi M=1 (gate+up, in_proj DeltaNet, q/k/v) versi w16 — opt-in env BIHABA_W16_FUSED=1
+    // 1.7.2: proyeksi fusi M=1 (gate+up, in_proj DeltaNet, q/k/v) versi w16 — default sejak 1.7.2.dev3; env BIHABA_W16_FUSED=0 → kernel lama
     id<MTLComputePipelineState> pso_sw1w = nil, pso_dn_in4_m1w = nil, pso_full_qkv4_m1w = nil;
-    bool w16_fused = false;
+    bool w16_fused = true;
     static bool w16_ok(const QTensor& t) { return t.bits == 4 && (t.K % 32) == 0 && (t.w % 16) == 0 && t.gs_shift >= 5; }
     int splitk_min = 8192;
     id<MTLComputePipelineState> pso_qmvm[9], pso_qmvm_add[9], pso_sw[9];
