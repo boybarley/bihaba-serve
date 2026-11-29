@@ -668,3 +668,19 @@ Kini di atas mlx-lm (294). Tekanan register 16 akumulator per simdgroup ternyata
 - transformer: kernel yang sama disalin (`qmm_{4,6}b_gemm64`, `dense_swiglu_{4,6}b_gemm64`), default aktif, untuk 0.3B (4-bit)
   dan 1.7B (6-bit). Bit lain (2/3/8) tetap kernel lama sampai ada model uji.
 - Belum: kernel fusi in_proj DeltaNet / q+k+v (mmaP) versi tile 64 — ±20% waktu GEMM 9B.
+
+## 19. Rilis v1.7.3 (2026-11-29)
+Isi: GEMM tile 64 (dev5/dev6), chunk 512 transformer (dev4), alat ukur prefill (dev3), banding_mlx (dev1), README baru.
+uji_semua di stabil: LULUS, jawaban identik acuan v1.7.2 di 5 kelas.
+
+Adu adil `banding_mlx.py` (3 ronde berselang-seling, median):
+
+| Model | Decode bihaba / MLX | Prefill bihaba / MLX |
+|---|---|---|
+| 1.7B | **142.2** / 134.1 (+6.1%) | **1383** / 1316 (+5.1%) |
+| 9B | 56.0 / 56.2 (seri, rentang bertumpuk) | **308** / 292.6 (+5.3%) |
+| 27B | **18.9** / 18.5 (+2.2%) | **88** / 83.1 (+5.9%) |
+| MoE top-8 | **88.0** / 71.2 (+23.5%) | 521 / **557** (−6.4%) |
+
+6/8 sel unggul, 1 seri, 1 kalah. Target berikutnya: prefill MoE (kernel expert t16), decode 9B, kernel fusi
+in_proj/q+k+v versi tile 64.

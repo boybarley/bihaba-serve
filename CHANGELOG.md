@@ -1,12 +1,20 @@
 # Changelog
 
-## Unreleased (main)
-- **Prefill chunk 512 for the transformer engine** (Qwen3 / Llama / Mistral; previously 128). 1.7B prefill 1143 → 1266 tok/s, 0.3B 4432 → 5378 tok/s. Greedy output is identical (`Prefill check 32/32`).
+## v1.7.3
+All 5 test classes pass `scripts/uji_semua.py`, and answers are identical to the v1.7.2 baseline in every class.
+
+| Model | Metric | v1.7.2 | **v1.7.3** | mlx-lm 0.32.2 (alternating, same session) |
+|---|---|---|---|---|
+| Bihaba-AI-1.7B (6-bit) | Prefill / decode | 1143 / 140 | **1383 / 142** | 1316 / 134 |
+| Qwythos-9B (4-bit) | Prefill / decode | 286 / 56 | **308 / 56** | 293 / 56.2 |
+| Qwen3.8-27B (4-bit) | Prefill / decode | 81 / 18.9 | **88 / 18.9** | 83.1 / 18.5 |
+| 35B-A3B MoE, native top-8 | Prefill / decode | 512 / 87.9 | **521 / 88.0** | 557 / 71.2 |
+
+- **Prefill GEMM with 64-token tiles.** Each threadgroup now covers 64 tokens × 64 features, with 32×32 per simdgroup. That means 8 threadgroup loads per 16 MMAs instead of 6 per 8, and each dequantized weight tile is reused by 64 tokens instead of 32. For SwiGLU, the gate and up weight tiles load in one phase, so each K step needs 2 barriers instead of 4. The 9B gate+up GEMM goes from 4.34 to 4.70 TFLOPS. Output is bit-identical: the last-token logits of a 512-token prefill match exactly (0/248320 differ). It applies to 4-bit in both engines and to 6-bit in the transformer engine. Disable with `BIHABA_GEMM64=0`.
+- **Prefill chunk 512 for the transformer engine** (Qwen3 / Llama / Mistral; previously 128). 1.7B prefill 1143 → 1266 tok/s before the GEMM change, and 0.3B 4432 → 5378 tok/s. Greedy output is identical (`Prefill check 32/32`).
 - `scripts/banding_mlx.py`: alternating head-to-head with mlx-lm (same session, same 512/128 sizes, median and range).
 - `BIHABA_BENCH_KERNELS=2` + `scripts/bench_mlx_kernels.py --m 512`: per-tensor prefill GEMM comparison with MLX.
-
-Release notes for bihaba-serve, newest first. Measurements are on an Apple M1 Max (64 GB) unless stated otherwise.
-The current head-to-head comparison with mlx-lm is in the README; engineering notes (including experiments that did not win) are in `docs/CATATAN_TEKNIS.md`.
+- New README layout; release notes moved to this file.
 
 ## v1.7.2
 Same M1 Max (64 GB). All 5 test classes pass `scripts/uji_semua.py`, and answers are identical to the v1.7.1 baseline in every class.
