@@ -616,3 +616,26 @@ Target berikutnya: prefill (GEMM berkuantisasi M=512).
 - Transformer `MAX_P` 128 → 512 (buffer saja; default chunk tetap 128). Ukur `bench --prefill-chunk 256/512` untuk 1.7B
   (selisih prefill terbesar vs MLX: −13.8%).
 - Dicek dengan powermetrics: MLX memakai GPU ~31–36 W, ANE 0 mW → selisih prefill murni kernel.
+
+### 18.2 Hasil 1.7.3.dev3
+1.7B prefill: chunk 128 = 1142, 256 = 1240, **512 = 1266 tok/s** (+10.9%), prefill check 32/32 identik di semua chunk.
+MLX 1325 → sisa −4.5%.
+
+Microbench prefill 9B (M=512, µs):
+
+| Tensor | bihaba | MLX |
+|---|---|---|
+| ffn gate+up | **23751** (4.34 TFLOPS) | 24147 (2 × qmm) |
+| ffn down | **12015** | 12241 |
+| dn in_proj (4) | **11956** | 12538 |
+| dn out_proj | **3997** | 4166 |
+| attn q+k+v | **9863** | 10473 |
+| attn o_proj | **4000** | 4160 |
+
+GEMM bihaba sudah setara/sedikit lebih cepat di SEMUA tensor. Kedua mesin mentok ~4.3 TFLOPS (~41% puncak fp16
+M1 Max). Jadi selisih prefill 9B (−2.6%) ada di bagian NON-GEMM (rekurensi DeltaNet, conv1d, attention prefill,
+norm, barrier). Perkiraan kasar: GEMM ≈ 1640 ms dari 1790 ms bihaba; MLX non-GEMM jauh lebih kecil.
+Lompatan sebenarnya (melampaui KEDUA mesin) ada di plafon 4.3 TFLOPS GEMM itu sendiri.
+
+### 18.3 1.7.3.dev4: chunk prefill 512 untuk transformer
+`default_prefill_chunk` → 512 untuk semua kelas (fungsi tetap per kelas).

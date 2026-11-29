@@ -95,8 +95,11 @@ class StopFilter:
 
 def default_prefill_chunk(info) -> int:
     """Chunk prefill default per kelas. qwen35 (dense & MoE) 512: MoE 350 → 401 tok/s (1.7.0.dev15),
-    dense 9B 275 → 285, 27B 78 → 81 (1.7.0.dev19). Engine transformer 128 (MAX_P-nya 512 sejak 1.7.3.dev3, belum diukur)."""
-    return 512 if getattr(info, "engine", "") == "qwen35" else 128
+    dense 9B 275 → 285, 27B 78 → 81 (1.7.0.dev19). Transformer 512 sejak 1.7.3.dev4: 1.7B 1142 → 1266 tok/s
+    (chunk 128 → 512, prefill check 32/32 identik). Tetap per kelas agar tiap kelas bisa disetel sendiri."""
+    if getattr(info, "engine", "") == "qwen35":
+        return 512
+    return 512
 
 def ckpt_point(ids: list[int], header: list[int]) -> int | None:
     """Posisi tepat SETELAH header asisten terakhir (<|im_start|>assistant\n): di titik ini riwayat kanonik
