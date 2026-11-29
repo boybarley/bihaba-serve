@@ -698,3 +698,14 @@ sama dengan t16 kita. MLX total 919 ms → selisih ±63 ms ada di luar expert (b
 Ubin 16 token × 64 fitur per TG (64 thread), tiap simdgroup 16 × 32. swiglu 10 load per 16 MMA (t16 6 per 8), down 6 per 8
 (t16 4 per 4), X dimuat sekali untuk 64 fitur. BK, urutan kk, posisi blok 8×8 sama dengan t16 → diharapkan bit-identik
 dengan t16. Syarat gs ≥ 32. A/B: `BIHABA_BENCH_KERNELS=2` baris "prefill 512 A/B moe_wide".
+
+Hasil 1.7.4.dev2: `moe_wide` bit-identik tetapi **lebih lambat: 983 → 1077 ms (−8.7%)**. NEGATIF, kode dibuang.
+Dugaan: TG separuh lebih sedikit dengan ubin token kecil (rata-rata 16 token/expert) → okupansi turun, dan tiap thread
+mendekuantisasi 8 word berurutan per langkah K (latensi baca). MLX memilih 16×32 dengan alasan yang sama.
+(Catatan: di prefill M > MAX_M, in_proj/q+k+v sudah lewat `enc_qmv` per tensor → sudah memakai g64 sejak dev6.)
+
+### 20.3 1.7.4.dev3: jadwal ulang shared expert (opt-in `BIHABA_MOE_OVERLAP=1`)
+Barrier+drain MoE 10% (≈99 ms) vs dense 3%: banyak gelombang dengan ekor sempit (moe_group = 1 threadgroup, topk M×32
+thread, ekor ubin expert). Shared expert (swiglu + down, independen dari routing sampai combine) dipindah:
+swiglu → gelombang moe_group, down → gelombang expert swiglu. Kernel, data dan jumlah barrier sama → bit-identik.
+A/B: baris "prefill 512 A/B moe_overlap".
