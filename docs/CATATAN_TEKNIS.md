@@ -713,3 +713,15 @@ A/B: baris "prefill 512 A/B moe_overlap".
 Hasil 1.7.4.dev3: moe_overlap 981 → **960 ms (522 → 533 tok/s, +2.2%)**, logit 0/248320 berbeda (bit-identik).
 ### 20.4 1.7.4.dev4: moe_overlap default (`BIHABA_MOE_OVERLAP=0` → jadwal lama)
 Sisa selisih MoE top-8 vs MLX ±4% (533 vs 557). Berikutnya: ukur biaya barrier per titik di lapisan MoE.
+
+### 20.5 Proyeksi MoE bihaba vs MLX (M=512, µs per tensor)
+in_proj 5684 vs 6477, out_proj 1945 vs 2188, q+k+v 4317 vs 4819, o_proj 1945 vs 2156 → bihaba LEBIH CEPAT
+(±38 ms untuk 30 lapisan DeltaNet + 10 attention). Total tetap lebih lambat ±42 ms → ±80 ms "tersembunyi" di luar GEMM.
+
+### 20.6 1.7.4.dev5: prefill DeltaNet paralel (opt-in `BIHABA_DN_SCAN=1`)
+Kernel lama `deltanet_recurrent_prefill`: grid = lin_vh threadgroup (±32 untuk seluruh GPU!), tiap simdgroup 16 baris
+state berurutan per token + 5 barrier per token → paralelisme sangat rendah. mlx-lm `gated_delta_kernel`: satu simdgroup
+per baris state (grid 32 × Dv × Hv). Baru: `deltanet_pf_prep` (q/k ternormalisasi + decay/beta), `deltanet_pf_scan`
+(4 baris per simdgroup, 4 simdgroup per TG → ±1024 simdgroup), `deltanet_pf_gate` (RMSNorm × silu(z)).
+Rumus per elemen disalin persis (jumlah parsial norm per 32 elemen sama urutannya) → diharapkan bit-identik.
+Berlaku untuk semua model qwen35 (dense 9B/27B juga punya lapisan DeltaNet). Buffer tambahan float ±(2·kh·128 + vh·128)·MAX_P.

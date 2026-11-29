@@ -1774,6 +1774,112 @@ kernel void deltanet_recurrent_prefill(
     for (int j = 0; j < 16; ++j) if (j < nrows) S_head[(int(sg) + 8 * j) * stride4 + lane] = sv[j];
 }
 
+// ─── 1.7.4.dev5: prefill DeltaNet paralel (pola gated_delta MLX), opt-in BIHABA_DN_SCAN=1 ───
+// Kernel lama: lin_vh threadgroup (±32 untuk seluruh GPU), tiap simdgroup 16 baris state berurutan per token, 5 barrier/token.
+// Baru, 3 kernel, rumus per elemen DISALIN dari deltanet_recurrent_prefill → diharapkan bit-identik:
+//  1) dn_prep  : grid (n_kh, M), TG 128 — q/k ternormalisasi (float) + decay/beta per (token, head v).
+//  2) dn_scan  : TG 128 = 4 simdgroup, tiap simdgroup DN_R baris state (k_hd = 128 → float4 per lane), loop token.
+//  3) dn_gate  : grid (n_vh, M), TG 128 — RMSNorm keluaran per head × silu(z).
+constant constexpr int DN_R = 4;
+
+kernel void deltanet_pf_prep(
+    device const half* qkv [[buffer(0)]], device const half* a_buf [[buffer(1)]], device const half* b_buf [[buffer(2)]],
+    device const float* A_log [[buffer(3)]], device const float* dt_bias [[buffer(4)]],
+    device float* qn [[buffer(5)]], device float* kn [[buffer(6)]], device float* dec [[buffer(7)]], device float* bet [[buffer(8)]],
+    constant DeltaNetParams& p [[buffer(9)]],
+    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float sm_ss[4];
+    const int hk = int(tgp.x), m = int(tgp.y);
+    if (hk >= p.n_kh || m >= p.M) return;
+    const int k_dim = p.n_kh * p.k_hd, v_dim = p.n_vh * p.v_hd, qkv_stride = 2 * k_dim + v_dim;
+    const device half* q_ptr = qkv + m * qkv_stride + hk * p.k_hd;
+    const device half* k_ptr = qkv + m * qkv_stride + k_dim + hk * p.k_hd;
+    const float qv_t = (int(tid) < p.k_hd) ? float(q_ptr[tid]) : 0.0f;
+    const float kv_t = (int(tid) < p.k_hd) ? float(k_ptr[tid]) : 0.0f;
+    const float q_ss = simd_sum(qv_t * qv_t), k_ss = simd_sum(kv_t * kv_t);
+    if (lane == 0) sm_ss[sg] = q_ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float q_inv = rsqrt(sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3] + 1e-6f) * rsqrt(float(p.k_hd));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) sm_ss[sg] = k_ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float k_inv = rsqrt(sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3] + 1e-6f);
+    if (int(tid) < p.k_hd) {
+        const ulong o = (ulong(m) * ulong(p.n_kh) + ulong(hk)) * ulong(p.k_hd) + tid;
+        qn[o] = qv_t * q_inv; kn[o] = kv_t * k_inv;
+    }
+    const int rep = p.n_vh / p.n_kh;
+    if (int(tid) < rep) {
+        const int hv = hk * rep + int(tid);
+        const float sp_in = float(a_buf[m * p.n_vh + hv]) + dt_bias[hv];
+        const float sp    = (sp_in > 20.0f) ? sp_in : log(1.0f + exp(sp_in));
+        dec[m * p.n_vh + hv] = exp(-exp(A_log[hv]) * sp);
+        bet[m * p.n_vh + hv] = 1.0f / (1.0f + exp(-float(b_buf[m * p.n_vh + hv])));
+    }
+}
+
+kernel void deltanet_pf_scan(
+    device const half* qkv [[buffer(0)]], device const float* qn [[buffer(1)]], device const float* kn [[buffer(2)]],
+    device const float* dec [[buffer(3)]], device const float* bet [[buffer(4)]],
+    device float* S_state [[buffer(5)]], device float* yraw [[buffer(6)]], constant DeltaNetParams& p [[buffer(7)]],
+    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int gr0 = (int(tg_x) * 4 + int(sg)) * DN_R;          // baris global pertama (hv * v_hd + vi)
+    if (gr0 >= p.n_vh * p.v_hd) return;
+    const int hv = gr0 / p.v_hd, vi0 = gr0 - hv * p.v_hd;
+    const int rep = p.n_vh / p.n_kh, hk = hv / rep;
+    const int k_dim = p.n_kh * p.k_hd, v_dim = p.n_vh * p.v_hd, qkv_stride = 2 * k_dim + v_dim;
+    device float4* S_head = (device float4*)(S_state + ulong(hv) * ulong(p.v_hd * p.k_hd));
+    const int stride4 = p.k_hd >> 2;
+    float4 sv[DN_R];
+    #pragma unroll
+    for (int r = 0; r < DN_R; ++r) sv[r] = S_head[(vi0 + r) * stride4 + int(lane)];
+    for (int m = 0; m < p.M; ++m) {
+        const ulong qo = (ulong(m) * ulong(p.n_kh) + ulong(hk)) * ulong(p.k_hd);
+        const float4 q_vec = ((const device float4*)(qn + qo))[lane];
+        const float4 k_vec = ((const device float4*)(kn + qo))[lane];
+        const float decay = dec[m * p.n_vh + hv], beta = bet[m * p.n_vh + hv];
+        const device half* v_ptr = qkv + m * qkv_stride + 2 * k_dim + hv * p.v_hd;
+        #pragma unroll
+        for (int r = 0; r < DN_R; ++r) {
+            const int vi = vi0 + r;
+            float4 s = sv[r] * decay;
+            const float v_pred = simd_sum(dot(s, k_vec));
+            const float delta  = beta * (float(v_ptr[vi]) - v_pred);
+            s = fma(float4(delta), k_vec, s);
+            sv[r] = s;
+            const float yv = simd_sum(dot(s, q_vec));
+            if (lane == 0) yraw[ulong(m) * ulong(v_dim) + ulong(hv * p.v_hd + vi)] = yv;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < DN_R; ++r) S_head[(vi0 + r) * stride4 + int(lane)] = sv[r];
+}
+
+kernel void deltanet_pf_gate(
+    device const float* yraw [[buffer(0)]], device const half* z_buf [[buffer(1)]], device const half* norm_w [[buffer(2)]],
+    device half* out [[buffer(3)]], constant DeltaNetParams& p [[buffer(4)]],
+    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float sm_ss[4];
+    const int hv = int(tgp.x), m = int(tgp.y);
+    if (hv >= p.n_vh || m >= p.M) return;
+    const int v_dim = p.n_vh * p.v_hd;
+    const int o_idx = m * v_dim + hv * p.v_hd + int(tid);
+    const float yv_t = (int(tid) < p.v_hd) ? yraw[o_idx] : 0.0f;
+    const float y_ss = simd_sum(yv_t * yv_t);
+    if (lane == 0) sm_ss[sg] = y_ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float y_inv = rsqrt((sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3]) / float(p.v_hd) + p.eps);
+    if (int(tid) < p.v_hd) {
+        const float zv = float(z_buf[o_idx]);
+        out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * (zv / (1.0f + exp(-zv))));
+    }
+}
+
 kernel void deltanet_commit_conv1d(
     device half* conv_state [[buffer(0)]], device const half* raw_hist [[buffer(1)]],
     constant Conv1dParams& p [[buffer(2)]], uint gid [[thread_position_in_grid]])

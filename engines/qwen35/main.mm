@@ -422,6 +422,10 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_qmm4_mmaP=nil, pso_qmm4_mmaP_add=nil, pso_qmm2_mmaP=nil, pso_qmm2_mmaP_add=nil;
     id<MTLComputePipelineState> pso_sw4_mmaP=nil, pso_sw2_mmaP=nil, pso_dn_in4_mmaP=nil, pso_full_qkv4_mmaP=nil;
     id<MTLComputePipelineState> pso_conv1d_prefill=nil, pso_dn_prefill=nil;
+    // 1.7.4.dev5: prefill DeltaNet paralel (prep → scan → gate), opt-in BIHABA_DN_SCAN=1
+    id<MTLComputePipelineState> pso_dn_pf_prep=nil, pso_dn_pf_scan=nil, pso_dn_pf_gate=nil;
+    id<MTLBuffer> b_dn_qn=nil, b_dn_kn=nil, b_dn_dec=nil, b_dn_bet=nil, b_dn_y=nil;
+    bool dn_scan = false;
     id<MTLComputePipelineState> pso_qmv1[9], pso_qmv1_add[9];
     // split-K untuk qmv 4-bit M=1 dengan K >= splitk_min (default 8192 sejak 1.7.1.dev2; env BIHABA_SPLITK=0 → mati)
     id<MTLComputePipelineState> pso_qmv4sk = nil, pso_qmv4sk_add = nil;
@@ -1037,6 +1041,10 @@ struct Qwen35Engine {
         pso_full_qkv4_mmaP= make_pso(dev, lib, "q35_qkv_proj_4b_mmaP",    false, bf);
         pso_conv1d_prefill= make_pso(dev, lib, "deltanet_conv1d_silu_prefill", false, bf);
         pso_dn_prefill    = make_pso(dev, lib, "deltanet_recurrent_prefill",   false, bf);
+        pso_dn_pf_prep    = make_pso(dev, lib, "deltanet_pf_prep", false, bf);
+        pso_dn_pf_scan    = make_pso(dev, lib, "deltanet_pf_scan", false, bf);
+        pso_dn_pf_gate    = make_pso(dev, lib, "deltanet_pf_gate", false, bf);
+        if (const char* dv = getenv("BIHABA_DN_SCAN")) dn_scan = atoi(dv) != 0;
         pso_argmax        = make_pso(dev, lib, "argmax_full",             false, bf);
         pso_bw            = make_pso(dev, lib, "bw_probe",                false, bf);
         pso_attn_split    = make_pso(dev, lib, "attn_split_256",          false, bf);
@@ -1132,6 +1140,13 @@ struct Qwen35Engine {
         b_a         = mkbuf(MAX_P * lin_vh * 2);
         b_b         = mkbuf(MAX_P * lin_vh * 2);
         b_dn_out    = mkbuf(MAX_P * val_lin_dim * 2);
+        if (lin_vh > 0) {
+            b_dn_qn  = mkbuf(size_t(MAX_P) * lin_kh * lin_khd * 4);
+            b_dn_kn  = mkbuf(size_t(MAX_P) * lin_kh * lin_khd * 4);
+            b_dn_dec = mkbuf(size_t(MAX_P) * lin_vh * 4);
+            b_dn_bet = mkbuf(size_t(MAX_P) * lin_vh * 4);
+            b_dn_y   = mkbuf(size_t(MAX_P) * val_lin_dim * 4);
+        }
         b_q_raw     = mkbuf(MAX_P * 2 * q_full_dim * 2);
         b_q         = mkbuf(MAX_P * q_full_dim * 2);
         b_gate      = mkbuf(MAX_P * q_full_dim * 2);
@@ -1553,7 +1568,28 @@ struct Qwen35Engine {
             bar(e);
 
             DeltaNetParams dp{M, lin_kh, lin_vh, lin_khd, lin_vhd, rms_eps};
-            if (M == 1 || prefill) {
+            const bool scan = dn_scan && prefill && M > 1 && pso_dn_pf_scan && b_dn_y && lin_khd == 128 && lin_vhd <= 128
+                              && (lin_vhd % 4) == 0 && lin_kh > 0 && (lin_vh % lin_kh) == 0 && (lin_vh / lin_kh) <= 128;
+            if (scan) {
+                set_pso(e, pso_dn_pf_prep);
+                [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:b_a offset:0 atIndex:1]; [e setBuffer:b_b offset:0 atIndex:2];
+                [e setBuffer:L.A_log.buf offset:L.A_log.off atIndex:3]; [e setBuffer:L.dt_bias.buf offset:L.dt_bias.off atIndex:4];
+                [e setBuffer:b_dn_qn offset:0 atIndex:5]; [e setBuffer:b_dn_kn offset:0 atIndex:6];
+                [e setBuffer:b_dn_dec offset:0 atIndex:7]; [e setBuffer:b_dn_bet offset:0 atIndex:8]; [e setBytes:&dp length:sizeof(dp) atIndex:9];
+                [e dispatchThreadgroups:MTLSizeMake(lin_kh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                bar(e);
+                set_pso(e, pso_dn_pf_scan);
+                [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:b_dn_qn offset:0 atIndex:1]; [e setBuffer:b_dn_kn offset:0 atIndex:2];
+                [e setBuffer:b_dn_dec offset:0 atIndex:3]; [e setBuffer:b_dn_bet offset:0 atIndex:4];
+                [e setBuffer:dn_states[l] offset:0 atIndex:5]; [e setBuffer:b_dn_y offset:0 atIndex:6]; [e setBytes:&dp length:sizeof(dp) atIndex:7];
+                [e dispatchThreadgroups:MTLSizeMake((lin_vh * lin_vhd + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                bar(e);
+                set_pso(e, pso_dn_pf_gate);
+                [e setBuffer:b_dn_y offset:0 atIndex:0]; [e setBuffer:b_z offset:0 atIndex:1];
+                [e setBuffer:L.dn_norm.buf offset:L.dn_norm.off atIndex:2]; [e setBuffer:b_dn_out offset:0 atIndex:3];
+                [e setBytes:&dp length:sizeof(dp) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(lin_vh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (M == 1 || prefill) {
                 set_pso(e, (M == 1 ? pso_dn_m1 : pso_dn_prefill));
                 [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:b_z offset:0 atIndex:1];
                 [e setBuffer:b_a offset:0 atIndex:2];   [e setBuffer:b_b offset:0 atIndex:3];
@@ -1993,6 +2029,7 @@ struct Qwen35Engine {
                        diff == 0 ? " (bit-identik)" : "");
             };
             if (is_moe && moe_group == 2) ab_prefill("moe_overlap", moe_overlap);
+            if (pso_dn_pf_scan && lin_vh > 0) ab_prefill("dn_scan", dn_scan);
             // 1.7.3.dev5: GEMM tile 64 token — per tensor + prefill penuh A/B (logit token terakhir dibandingkan bit per bit)
             if (pso_mm64[0]) {
                 const bool sg64 = gemm64;
