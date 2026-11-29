@@ -725,3 +725,7 @@ per baris state (grid 32 × Dv × Hv). Baru: `deltanet_pf_prep` (q/k ternormalis
 (4 baris per simdgroup, 4 simdgroup per TG → ±1024 simdgroup), `deltanet_pf_gate` (RMSNorm × silu(z)).
 Rumus per elemen disalin persis (jumlah parsial norm per 32 elemen sama urutannya) → diharapkan bit-identik.
 Berlaku untuk semua model qwen35 (dense 9B/27B juga punya lapisan DeltaNet). Buffer tambahan float ±(2·kh·128 + vh·128)·MAX_P.
+
+Hasil 1.7.4.dev5 (prefill 512): MoE top-8 960 → **915 ms (533 → 559 tok/s, +4.9%)**; 9B 1668 → **1625 ms (307 → 315,
++2.7%)**; logit 0/248320 berbeda di keduanya (bit-identik).
+### 20.7 1.7.4.dev6: dn_scan default (`BIHABA_DN_SCAN=0` → kernel lama)

@@ -422,10 +422,11 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_qmm4_mmaP=nil, pso_qmm4_mmaP_add=nil, pso_qmm2_mmaP=nil, pso_qmm2_mmaP_add=nil;
     id<MTLComputePipelineState> pso_sw4_mmaP=nil, pso_sw2_mmaP=nil, pso_dn_in4_mmaP=nil, pso_full_qkv4_mmaP=nil;
     id<MTLComputePipelineState> pso_conv1d_prefill=nil, pso_dn_prefill=nil;
-    // 1.7.4.dev5: prefill DeltaNet paralel (prep → scan → gate), opt-in BIHABA_DN_SCAN=1
+    // 1.7.4: prefill DeltaNet paralel (prep → scan → gate), default sejak 1.7.4.dev6 (MoE +4.9%, 9B +2.7%, bit-identik);
+    // env BIHABA_DN_SCAN=0 → kernel lama deltanet_recurrent_prefill
     id<MTLComputePipelineState> pso_dn_pf_prep=nil, pso_dn_pf_scan=nil, pso_dn_pf_gate=nil;
     id<MTLBuffer> b_dn_qn=nil, b_dn_kn=nil, b_dn_dec=nil, b_dn_bet=nil, b_dn_y=nil;
-    bool dn_scan = false;
+    bool dn_scan = true;
     id<MTLComputePipelineState> pso_qmv1[9], pso_qmv1_add[9];
     // split-K untuk qmv 4-bit M=1 dengan K >= splitk_min (default 8192 sejak 1.7.1.dev2; env BIHABA_SPLITK=0 → mati)
     id<MTLComputePipelineState> pso_qmv4sk = nil, pso_qmv4sk_add = nil;
