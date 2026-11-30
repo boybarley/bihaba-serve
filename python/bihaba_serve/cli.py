@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import __version__
 from .align import align_model_dir
-from .daemon import EngineDaemon, ModelPool, default_prefill_chunk, find_engine_binary
+from .daemon import EngineDaemon, ModelPool, default_prefill_chunk, engine_env, find_engine_binary
 from .detector import detect_model, scan_models_dir
 from .server import run_server
 
@@ -179,7 +179,7 @@ def main() -> None:
             cmd += ["--top-k", str(args.top_k)]
         if args.max_seq:
             cmd += ["--max-seq", str(args.max_seq)]
-        sys.exit(subprocess.call(cmd))
+        sys.exit(subprocess.call(cmd, env=engine_env(bin_path)))
 
     if args.cmd == "bake":
         info = detect_model(args.model)

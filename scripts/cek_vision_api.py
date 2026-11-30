@@ -68,7 +68,11 @@ def main() -> int:
         print(f"2. generasi: {'✓ identik dengan mlx-vlm' if g else '≠ berbeda'} | prompt {s1.get('prompt_tokens')} token | "
               f"ViT {s1.get('vit_ms', 0):.0f} ms | prefill {s1.get('prefill_ms', 0):.0f} ms | {s1.get('tps', 0):.1f} tok/s")
         if not g:
-            print("   bihaba :", t1[:200].replace("\n", " ")); print("   mlx-vlm:", ref["greedy_text"][:200].replace("\n", " "))
+            a_, b_ = t1.strip(), ref["greedy_text"].strip()
+            k = next((i for i, (x, y) in enumerate(zip(a_, b_)) if x != y), min(len(a_), len(b_)))
+            print(f"   sama {k} karakter pertama; sesudahnya:")
+            print("   bihaba :", a_[max(0, k - 40):k + 260].replace("\n", " "))
+            print("   mlx-vlm:", b_[max(0, k - 40):k + 260].replace("\n", " "))
         t2, s2 = run(d, msgs)
         c = t2 == t1 and s2.get("vit_ms", 1) < 1.0
         ok &= c

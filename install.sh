@@ -45,7 +45,8 @@ cp "${REPO_DIR}/build/transformer_kernels.metal" "${SHARE_DIR}/transformer_kerne
 cat <<EOF > "${BIN_DIR}/bihaba-serve"
 #!/usr/bin/env bash
 export BIHABA_SERVE_HOME="${REPO_DIR}"
-export BIHABA_SHADER_DIR="${SHARE_DIR}"
+# shader mengikuti binary yang dipilih (daemon.engine_env); variabel ini hanya cadangan
+export BIHABA_SHADER_DIR="${REPO_DIR}/build"
 export PYTHONPATH="${REPO_DIR}/python\${PYTHONPATH:+:\$PYTHONPATH}"
 exec "${PY_BIN}" -m bihaba_serve.cli "\$@"
 EOF

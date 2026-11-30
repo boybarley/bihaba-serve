@@ -617,6 +617,19 @@ class TestVision(unittest.TestCase):
         txt = [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]
         self.assertEqual(format_messages(txt, vision=True), format_messages(txt, vision=False))
 
+    def test_engine_env_uses_binary_dir_for_shaders(self):
+        import bihaba_serve.daemon as dm
+        old = os.environ.get("BIHABA_SHADER_DIR")
+        os.environ["BIHABA_SHADER_DIR"] = "/salinan/lama/share"
+        try:
+            env = dm.engine_env(Path("/repo/build/bihaba-qwen35"))
+            self.assertEqual(env["BIHABA_SHADER_DIR"], str(Path("/repo/build").resolve()))
+        finally:
+            if old is None:
+                os.environ.pop("BIHABA_SHADER_DIR", None)
+            else:
+                os.environ["BIHABA_SHADER_DIR"] = old
+
     def test_collect_and_materialize(self):
         import bihaba_serve.daemon as dm
         url = "data:image/png;base64," + self.PNG_1x1

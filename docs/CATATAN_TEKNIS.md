@@ -858,3 +858,12 @@ system; server bihaba tidak (perilaku lama, juga untuk teks) — dibiarkan, dica
 Tombol "＋ gambar" (muncul hanya bila model aktif `vision` di /v1/models), tempel (⌘V) dan seret-lepas. Gambar diperkecil
 di browser (sisi terpanjang ≤ 1024 px, JPEG 0.92) → token gambar & waktu ViT terkendali. Pesan pengguna menyimpan `images`
 (data URL) di memori; localStorage hanya menyimpan jumlahnya (`nimg`, kuota ±5 MB). /v1/models: field `vision`.
+
+### 25.7 1.7.6.dev11: BUG installer — binary & shader tidak cocok (sejak lama, ketahuan saat uji Web Console)
+Wrapper `bihaba-serve` (install.sh) menyetel BIHABA_SHADER_DIR ke salinan shader di ~/.local/share (dibuat saat instal),
+sedangkan `find_engine_binary` memilih binary dari build/ repo (selalu baru setelah make). Setelah kernel baru
+(mis. deltanet_pf_prep, v1.7.4) → "Function … was not found in the library", engine gagal start. uji_semua tidak
+menangkap karena menyetel BIHABA_SHADER_DIR sendiri. Perbaikan: `daemon.engine_env(bin_path)` — shader SELALU dari folder
+binary yang dipakai (daemon & bench); wrapper baru menunjuk build/ repo. Wrapper lama ikut benar tanpa instal ulang.
+MoE & 27B vision: templat identik, ViT/cache/reset lolos; generasi berbeda dari mlx-vlm → sedang diperiksa (dev11 skrip
+menampilkan titik beda).

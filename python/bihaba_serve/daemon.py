@@ -179,6 +179,15 @@ def find_engine_binary(engine_name: str, repo_root: Path) -> Path:
     )
 
 
+def engine_env(bin_path: Path) -> dict:
+    """Shader SELALU dari folder binary yang dipakai. Wrapper install.sh lama menyetel BIHABA_SHADER_DIR ke salinan di
+    ~/.local/share (dibuat saat instal), sedangkan binary dipilih dari build/ repo (selalu baru setelah make) →
+    setelah ada kernel baru, binary & shader tidak cocok ("Function … was not found in the library")."""
+    env = dict(os.environ)
+    env["BIHABA_SHADER_DIR"] = str(Path(bin_path).resolve().parent)
+    return env
+
+
 class EngineDaemon:
     def __init__(
         self,
@@ -217,7 +226,8 @@ class EngineDaemon:
         if load_state:
             cmd += ["--state", str(Path(load_state).expanduser().resolve())]
 
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
+                                     env=engine_env(bin_path))
         ready_line = self.proc.stdout.readline()
         if not ready_line or '"ready":true' not in ready_line:
             self.close()
