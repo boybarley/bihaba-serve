@@ -807,3 +807,15 @@ uji_semua memakai konteks pendek (< 2048) → tidak terpengaruh; jawaban chat ko
 ### 25.2 1.7.6.dev6: V1 preprocessing di engine (`engines/qwen35/vision.h`)
 ImageIO/CoreGraphics (tanpa dependensi), smart_resize kelipatan 32, (v − 127.5)/127.5, patchify urutan blok merge.
 Mode uji: `bihaba-qwen35 <model> --vision-pre <gambar> <out.f32>`; bandingkan: `scripts/cek_vision.py`.
+
+V1 hasil: grid [1, 28, 28], pixel_values [784, 1536], maks |Δ| 1.19e-7 (1 ulp float32; 22% identik bit — beda urutan
+rescale/normalize), 26 ms.
+
+### 25.3 1.7.6.dev7: V2 vision tower di Metal (`VisionTower` di vision.h + `vision.metal`)
+Terpisah dari engine teks (pemuat bobot & kernel sendiri; dimuat hanya bila dipakai). Bobot bf16 → fp16, masukan MMA
+half, akumulasi float, residual float32 (lebih presisi dari acuan bf16 mlx-vlm → bandingkan dengan kemiripan kosinus).
+Kernel: `vis_gemm` (ubin 32×64, BK 32, batas M/N/K nol; epilog bias / GELU-tanh / GELU-erf / residual / skala),
+`vis_layernorm`, `vis_rope_split` (RoPE 2D + transpos V), `vis_softmax`. Atensi: per kepala S = QKᵀ·72^-0.5 → softmax →
+P·V (O ditulis langsung berselang kepala ke [N, 1152]). Embedding posisi bilinear + cos/sin RoPE dihitung di CPU.
+Uji: `bihaba-qwen35 <model> --vision-vit <gambar> <out.f32>` lalu `cek_vision.py out.f32 vit_out.f32 --cos 0.999`.
+Versi pertama mengutamakan kebenaran; optimasi (atensi fused, GEMM g64) setelah cocok.

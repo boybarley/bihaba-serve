@@ -2605,6 +2605,25 @@ int main(int argc, char** argv) {
                 prefill_chunk = std::min(int(Qwen35Engine::MAX_P), std::max(1, atoi(argv[++i])));
         }
         if (req_max_seq < 64) { fprintf(stderr, "--max-seq minimal 64\n"); return 1; }
+        // 1.7.6.dev7 — vision V2: preprocessing + vision tower (tanpa memuat model teks)
+        //   bihaba-qwen35 <model_dir> --vision-vit <gambar> <keluaran.f32>   → embedding gambar [N/4, out_hidden]
+        for (int i = 2; i + 2 < argc; ++i) if (strcmp(argv[i], "--vision-vit") == 0) {
+            VisionPreCfg vc; vision_read_cfg(model_path, vc);
+            VisionPreOut vo; std::string err;
+            if (!vision_preprocess(argv[i + 1], vc, vo, err)) { fprintf(stderr, "vision: %s\n", err.c_str()); return 1; }
+            VisionTower vt;
+            if (!vt.load(model_path, MTLCreateSystemDefaultDevice())) { fprintf(stderr, "vision: %s\n", vt.err.c_str()); return 1; }
+            std::vector<float> emb; double gms = 0.0;
+            auto t0 = std::chrono::high_resolution_clock::now();
+            if (!vt.run(vo, emb, &gms)) { fprintf(stderr, "vision: %s\n", vt.err.c_str()); return 1; }
+            const double wms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+            FILE* f = fopen(argv[i + 2], "wb");
+            if (!f) { fprintf(stderr, "vision: tidak bisa menulis %s\n", argv[i + 2]); return 1; }
+            fwrite(emb.data(), sizeof(float), emb.size(), f); fclose(f);
+            printf("▸ vision-vit: grid [%d, %d, %d] → embedding [%zu, %d] | muat bobot %.0f ms | ViT GPU %.1f ms (total %.1f ms)\n",
+                   vo.grid_t, vo.grid_h, vo.grid_w, emb.size() / size_t(vt.out_hidden), vt.out_hidden, vt.load_ms, gms, wms);
+            return 0;
+        }
         // 1.7.6.dev6 — vision V1: preprocessing saja (tanpa memuat model), untuk dicek terhadap acuan mlx-vlm
         //   bihaba-qwen35 <model_dir> --vision-pre <gambar> <keluaran.f32>
         for (int i = 2; i + 2 < argc; ++i) if (strcmp(argv[i], "--vision-pre") == 0) {

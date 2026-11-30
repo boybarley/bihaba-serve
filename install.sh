@@ -38,6 +38,7 @@ make all
 mkdir -p "${BIN_DIR}" "${SHARE_DIR}"
 cp "${REPO_DIR}/build/bihaba-qwen35" "${SHARE_DIR}/bihaba-qwen35"
 cp "${REPO_DIR}/build/qwen35_kernels.metal" "${SHARE_DIR}/qwen35_kernels.metal"
+if [ -f "${REPO_DIR}/build/qwen35_vision.metal" ]; then cp "${REPO_DIR}/build/qwen35_vision.metal" "${SHARE_DIR}/qwen35_vision.metal"; fi
 cp "${REPO_DIR}/build/bihaba-transformer" "${SHARE_DIR}/bihaba-transformer"
 cp "${REPO_DIR}/build/transformer_kernels.metal" "${SHARE_DIR}/transformer_kernels.metal"
 

@@ -16,6 +16,7 @@ qwen35: $(BUILD_DIR)
 	@echo "▸ Compiling bihaba-qwen35 (Qwen3.5 Dense & 256-Expert MoE)..."
 	$(CXX) $(CXXFLAGS) engines/qwen35/main.mm $(FRAMEWORKS) -o $(BUILD_DIR)/bihaba-qwen35
 	@cp engines/qwen35/kernels.metal $(BUILD_DIR)/qwen35_kernels.metal
+	@cp engines/qwen35/vision.metal $(BUILD_DIR)/qwen35_vision.metal
 	@echo "✓ Built $(BUILD_DIR)/bihaba-qwen35"
 
 transformer: $(BUILD_DIR)
