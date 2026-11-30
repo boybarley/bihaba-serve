@@ -984,3 +984,12 @@ ViT 860→809 ms (1024×768) dan 211→198 ms (448²); identik bit 100%. mlx-vlm
 - `vis_gemm128` (128×64) default; `BIHABA_VIS_G128=0` → vis_gemm64.
 - `BIHABA_VIS_GN=128` (uji): `vis_gemm128n128` — 16 simdgroup 4×4, 512 thread, threadgroup 20 KB; ubin token juga
   dipakai 128 fitur. Kalau PSO tidak sanggup 512 thread/TG, otomatis kembali ke vis_gemm64 (dengan pesan).
+
+Hasil dev21 (9B, 1024×768): **Negatif:** ubin 128×128 / 16 simdgroup / 512 thread lebih lambat — qkv 4.36 TF, fc1 3.87,
+fc2 4.12, proj 3.94; ViT 861 vs 815 ms (448²: 216 vs 202). Instansiasi dibuang. Default 128×64 LULUS SEMUA.
+Noise antar-run ±1–2% (128×64: 809 ms di dev20, 815 ms di dev21).
+
+### 25.18 1.7.6.dev22 (uji): atensi blok kunci 64 (`BIHABA_VIS_FKB=64`)
+
+`vis_flash_r64`: seperti vis_flash_r, blok kunci 64 (8 fragmen S/P bernama), threadgroup 20 KB → barrier, muat K/V
+dan reduksi softmax per kunci separuh. Np kini dibulatkan ke 64 (baris bantalan nol); grid query tetap ⌈N/32⌉.

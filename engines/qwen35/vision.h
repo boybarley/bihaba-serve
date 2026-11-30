@@ -155,7 +155,7 @@ struct VisionTower {
     bool freg = true;               // atensi: softmax di register (vis_flash_r); BIHABA_VIS_FREG=0 → vis_flash
     id<MTLComputePipelineState> pso_g128[4] = {nil, nil, nil, nil};
     bool g128 = true;               // GEMM ubin 128 token (default sejak dev21); BIHABA_VIS_G128=0 → vis_gemm64
-    int gn = 64;                    // lebar ubin fitur ubin-128: 64 (vis_gemm128) / 128 (vis_gemm128n128, uji); BIHABA_VIS_GN
+    int fkb = 32;                   // blok kunci atensi register: 32 (vis_flash_r) / 64 (vis_flash_r64, uji); BIHABA_VIS_FKB
     int gpf = 1;                    // GEMM: prefetch register ubin K berikutnya (default sejak dev19); BIHABA_VIS_GPF=0 → tanpa
     bool prof = false;              // BIHABA_VIS_PROF=1: waktu GPU per jenis operasi (tiap operasi command buffer sendiri)
     struct Blk { id<MTLBuffer> qkv_w, qkv_b, proj_w, proj_b, fc1_w, fc1_b, fc2_w, fc2_b, n1_w, n1_b, n2_w, n2_b; };
@@ -309,23 +309,24 @@ struct VisionTower {
                     if (!pso_g64[ep]) fast = false;
                 }
                 if (const char* g = getenv("BIHABA_VIS_G128")) g128 = atoi(g) != 0;
-                if (const char* g = getenv("BIHABA_VIS_GN")) gn = atoi(g) == 128 ? 128 : 64;
                 for (int ep = 0; ep < 4 && g128; ++ep) {
                     MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
                     [fc setConstantValue:&ep type:MTLDataTypeInt atIndex:0];
                     [fc setConstantValue:&gpf type:MTLDataTypeInt atIndex:1];
-                    id<MTLFunction> f = [lib newFunctionWithName:(gn == 128 ? @"vis_gemm128n128" : @"vis_gemm128") constantValues:fc error:&e];
+                    id<MTLFunction> f = [lib newFunctionWithName:@"vis_gemm128" constantValues:fc error:&e];
                     pso_g128[ep] = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
                     if (!pso_g128[ep]) g128 = false;
-                    else if (int([pso_g128[ep] maxTotalThreadsPerThreadgroup]) < gn * 4) {   // register terlalu banyak untuk 512 thread
-                        fprintf(stderr, "vision: ubin GEMM 128×%d hanya %d thread/TG — memakai vis_gemm64\n", gn,
+                    else if (int([pso_g128[ep] maxTotalThreadsPerThreadgroup]) < 256) {   // register terlalu banyak untuk 256 thread
+                        fprintf(stderr, "vision: ubin GEMM 128 hanya %d thread/TG — memakai vis_gemm64\n",
                                 int([pso_g128[ep] maxTotalThreadsPerThreadgroup]));
                         g128 = false;
                     }
                 }
                 pso_rope_f = mk(@"vis_rope_split_f");
                 if (const char* q = getenv("BIHABA_VIS_FREG")) freg = atoi(q) != 0;
-                pso_flash = mk([NSString stringWithFormat:(freg ? @"vis_flash_r_%d" : @"vis_flash_%d"), hid / heads]);   // 64 / 72 / 80
+                if (const char* q = getenv("BIHABA_VIS_FKB")) fkb = atoi(q) == 64 ? 64 : 32;
+                pso_flash = mk([NSString stringWithFormat:(!freg ? @"vis_flash_%d" : fkb == 64 ? @"vis_flash_r64_%d" : @"vis_flash_r_%d"),
+                                hid / heads]);   // 64 / 72 / 80
                 if (!pso_rope_f || !pso_flash) fast = false;
                 if (!fast) fprintf(stderr, "vision: jalur cepat tidak tersedia (head_dim %d) — memakai jalur V2\n", hid / heads);
             }
@@ -384,8 +385,8 @@ struct VisionTower {
             [e setBuffer:C offset:coff atIndex:4];
             [e setBytes:&p length:sizeof(p) atIndex:5];
             [e setBytes:&vec length:sizeof(vec) atIndex:6];
-            if (g128) [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + gn - 1) / gn), NSUInteger((M + 127) / 128), 1)
-                                threadsPerThreadgroup:MTLSizeMake(NSUInteger(gn * 4), 1, 1)];
+            if (g128) [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 63) / 64), NSUInteger((M + 127) / 128), 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             else      [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 63) / 64), NSUInteger((M + 63) / 64), 1)
                                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
@@ -417,7 +418,7 @@ struct VisionTower {
         auto hbuf = [&](size_t n) { return [dev newBufferWithLength:std::max<size_t>(n * 2, 16) options:MTLResourceStorageModeShared]; };
         id<MTLBuffer> b_pix = hbuf(size_t(N) * Dp), b_hidden = fbuf(size_t(N) * H), b_ln = hbuf(size_t(N) * H);
         // jalur cepat: Q/K/V [heads, Np, hd] dengan Np = N dibulatkan ke 32, bantalan nol; tanpa S/P N×N
-        const int Np = fast ? (N + 31) / 32 * 32 : N;
+        const int Np = fast ? (N + 63) / 64 * 64 : N;   // kelipatan 64: blok kunci 64 membaca baris bantalan (nol)
         id<MTLBuffer> b_qkv = fbuf(size_t(N) * 3 * H), b_Q = hbuf(size_t(Np) * H), b_K = hbuf(size_t(Np) * H), b_Vt = hbuf(size_t(Np) * H);
         if (fast) { memset([b_Q contents], 0, [b_Q length]); memset([b_K contents], 0, [b_K length]); memset([b_Vt contents], 0, [b_Vt length]); }
         id<MTLBuffer> b_S = fast ? nil : fbuf(size_t(N) * N), b_P = fast ? nil : hbuf(size_t(N) * N);
@@ -494,7 +495,7 @@ struct VisionTower {
                 [e setComputePipelineState:pso_flash];
                 [e setBuffer:b_Q offset:0 atIndex:0]; [e setBuffer:b_K offset:0 atIndex:1]; [e setBuffer:b_Vt offset:0 atIndex:2];
                 [e setBuffer:b_O offset:0 atIndex:3]; [e setBytes:&ap length:sizeof(ap) atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake(NSUInteger(Np / 32), NSUInteger(heads), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 31) / 32), NSUInteger(heads), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
             for (int h = 0; h < heads && !fast; ++h) {
                 const size_t qo = size_t(h) * N * hd * 2;   // byte offset Q/K/Vt kepala h
@@ -523,7 +524,7 @@ struct VisionTower {
             const double n = N, h = H, i = I, f[9] = {2 * n * h * Dp, 0, 2 * n * 3 * h * h * depth, 0, 4.0 * n * n * h * depth,
                                                      2 * n * h * h * depth, 2 * n * i * h * depth, 2 * n * i * h * depth,
                                                      2.0 * NM * MH * (MH + out_hidden)};
-            fprintf(stderr, "▸ profil ViT (N=%d, cepat %d, freg %d, gpf %d, g128 %d gn %d, jumlah %.1f ms GPU):", N, int(fast), int(freg), gpf, int(g128), gn, tot);
+            fprintf(stderr, "▸ profil ViT (N=%d, cepat %d, freg %d, gpf %d, g128 %d, fkb %d, jumlah %.1f ms GPU):", N, int(fast), int(freg), gpf, int(g128), fkb, tot);
             for (int c = 0; c < 9; ++c) {
                 fprintf(stderr, " %s %.1f", pnames[c], pms[c]);
                 if (f[c] > 0 && pms[c] > 0) fprintf(stderr, " (%.2f TF)", f[c] / (pms[c] * 1e9));
