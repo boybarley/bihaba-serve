@@ -31,6 +31,7 @@ def main() -> int:
         print("✗ engine gagal:\n" + "\n".join(out.splitlines()[-20:]))
         return 1
     print(info)
+    print(line.replace("▸ vision-gen ids:", "▸ token bihaba:"))   # dipakai uji_semua sebagai acuan regresi bihaba sendiri
     toks = [int(x) for x in line.split(":", 1)[1].split()]
     from tokenizers import Tokenizer
     tk = Tokenizer.from_file(str(mdir / "tokenizer.json"))

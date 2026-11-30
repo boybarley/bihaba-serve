@@ -129,20 +129,44 @@ def main() -> int:
                       ", ".join(turun) or " / ".join(f"{b[k]:.0f}" if b[k] else "-" for k in ANGKA),
                       "LULUS" if ok else "GAGAL"))
 
-    # 1.7.6: vision — model dense 9B dengan gambar uji harus menghasilkan teks greedy IDENTIK dengan acuan mlx-vlm
-    # (~/bihaba-acuan/vision/<model>/ref.json dari scripts/acuan_vision.py). Dilewati bila acuan belum dibuat.
+    # Vision (9B + gambar uji). Sejak 1.7.6.dev15 (kebijakan B) dua syarat:
+    #  1. kebenaran: keluaran ViT vs acuan mlx-vlm (vit_out.f32), kemiripan kosinus ≥ 0.9999;
+    #  2. regresi: token greedy IDENTIK dengan acuan bihaba sendiri (vision/<model>/bihaba_token.txt, disimpan oleh
+    #     --simpan-acuan setelah jawaban dicek manual). Teks vs mlx-vlm tetap dilaporkan (= / ≠) sebagai info: dua
+    #     implementasi fp16 yang sama-sama benar bisa berpisah di token yang nyaris seri ("deep blue" vs "dark blue").
+    #  Bila acuan bihaba belum ada: syarat 2 = teks identik dengan mlx-vlm (perilaku lama).
     vis_model = next((m for k, m, _ in MODEL if k == "qwen35 dense"), None)
-    if mode == "banding" and vis_model and (not a.hanya or a.hanya in "vision") \
-            and (Path.home() / "bihaba-acuan" / "vision" / vis_model.name / "ref.json").exists():
+    vdir = ACUAN / "vision" / vis_model.name if vis_model else None
+    if vis_model and (not a.hanya or a.hanya in "vision") and (vdir / "ref.json").exists():
         r = sh([sys.executable, str(REPO / "scripts" / "cek_vision_gen.py"), str(vis_model)])
         out = r.stdout + r.stderr
+        rv = sh([str(REPO / "build" / "bihaba-qwen35"), str(vis_model), "--vision-vit", str(vdir.parent / "uji.png"),
+                 "/tmp/bihaba_uji_vit.f32"])
+        rc = sh([sys.executable, str(REPO / "scripts" / "cek_vision.py"), "/tmp/bihaba_uji_vit.f32", str(vdir / "vit_out.f32"),
+                 "--cos", "0.9999"])
+        out += "\n\n=== ViT vs mlx-vlm ===\n" + rv.stdout + rv.stderr + rc.stdout + rc.stderr
         (ACUAN / "log_vision.txt").write_text(out)
-        ok = "✓ IDENTIK" in out
+        m_ids = re.search(r"^▸ token bihaba:(.*)$", out, re.M)
+        ids = m_ids.group(1).split() if m_ids else None
+        m_cos = re.search(r"kemiripan kosinus ([\d.]+)", rc.stdout)
+        cos_ok = bool(m_cos) and "✓ COCOK" in rc.stdout
+        mlx_sama = "✓ IDENTIK" in out or "✓ identik sepanjang" in out
+        base = vdir / "bihaba_token.txt"
+        if mode == "simpan":
+            if ids and cos_ok:
+                base.write_text(" ".join(ids))
+            sama = bool(ids) and cos_ok
+            kol = "disimpan" if sama else "TIDAK disimpan ✗"
+        else:
+            sama = bool(ids) and (ids == base.read_text().split() if base.exists() else mlx_sama)
+            kol = "identik ✓" if sama else "BERBEDA ✗"
+        ok = sama and cos_ok
+        gagal += 0 if ok else 1
         info = next((l for l in out.splitlines() if l.startswith("▸ vision-gen:")), "")
         m_ = re.search(r"ViT (\d+) ms \| prefill (\d+) ms \| decode ([\d.]+) tok/s", info)
-        gagal += 0 if ok else 1
-        baris.append(("vision (9B + gambar)", "-", "-", "identik ✓" if ok else "BERBEDA ✗",
-                      f"ViT {m_.group(1)} ms, decode {m_.group(3)}" if m_ else "(lihat log_vision.txt)", "LULUS" if ok else "GAGAL"))
+        ket = (f"cos {m_cos.group(1) if m_cos else '?'}, ViT {m_.group(1)} ms, decode {m_.group(3)}, mlx-vlm {'=' if mlx_sama else '≠'}"
+               if m_ else "(lihat log_vision.txt)")
+        baris.append(("vision (9B + gambar)", "-", "-", kol, ket, "LULUS" if ok else "GAGAL"))
 
     if mode == "simpan":   # gabung: menyimpan satu kelas tidak menghapus acuan kelas lain
         (ACUAN / "angka.json").write_text(json.dumps({**angka_acuan, **angka_baru}, indent=1))

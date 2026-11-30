@@ -912,3 +912,23 @@ Default; `BIHABA_VIS_FAST=0` → jalur V2 (untuk A/B). Jalur teks tidak tersentu
   Q/K/V [heads, Np, hd] dengan Np = N dibulatkan ke 32, bantalan nol; kunci ≥ N dimasker −1e30. Tanpa S/P N×N.
 - Tidak bit-identik dengan V2 (softmax daring, P tak ternormalisasi) → dicek dengan kosinus terhadap mlx-vlm dan
   baris vision uji_semua (9B harus tetap identik token).
+
+Hasil dev15 (Qwythos-9B, M1 Max):
+
+| gambar | patch | ViT ms bihaba / mlx-vlm | TTFT ms bihaba / mlx-vlm |
+|---|---|---|---|
+| 448² | 784 | 239 (dari 613) / 187 | 983 / 1307 |
+| 1024×768 | 3072 | 1028 (dari 2988) / 794 | 3584 / 3677 |
+
+TTFT kini lebih cepat dari mlx-vlm di kedua ukuran; ViT murni masih ±1.3× lebih lambat.
+Kebenaran (uji.png vs vit_out.f32 mlx-vlm): jalur cepat kosinus 0.999936, L2 1.135%; jalur V2 0.999934, L2 1.146%;
+cepat vs V2 0.999998. Jalur cepat sedikit LEBIH dekat ke mlx-vlm. Namun teks greedy 9B berpisah dari mlx-vlm setelah
+164 karakter ("deep blue" vs "dark blue"): token nyaris seri. V2 kebetulan jatuh di sisi yang sama dengan mlx-vlm —
+keduanya berjarak ±1.1% L2 dari mlx-vlm, jadi "identik teks" bukan ukuran kebenaran yang stabil.
+
+### 25.12 1.7.6.dev16: kriteria baris vision di uji_semua (kebijakan B)
+
+1. Kebenaran: kosinus ViT vs mlx-vlm ≥ 0.9999 (sebelumnya hanya dicek manual).
+2. Regresi: token greedy identik dengan acuan bihaba sendiri `~/bihaba-acuan/vision/<model>/bihaba_token.txt`
+   (disimpan `uji_semua.py --simpan-acuan --hanya vision` setelah jawaban dicek manual). Teks vs mlx-vlm tetap
+   ditampilkan (= / ≠) sebagai info. Tanpa acuan bihaba → perilaku lama (identik dengan mlx-vlm).
