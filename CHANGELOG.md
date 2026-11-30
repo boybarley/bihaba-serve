@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.7.4
+All 5 test classes pass `scripts/uji_semua.py`, and answers are identical to the v1.7.3 baseline in every class.
+
+| Model | Metric | v1.7.3 | **v1.7.4** | mlx-lm 0.32.2 (alternating, same session) |
+|---|---|---|---|---|
+| 35B-A3B MoE, native top-8 | Prefill / decode | 521 / 88.0 | **560 / 87.9** | 556 / 71.7 |
+| 35B-A3B MoE, `--top-k 4` (test suite) | Prefill | 655 | **718** | – |
+| Qwythos-9B (4-bit) | Prefill / decode | 308 / 56.0 | **316 / 55.9** | 293 / 55.8 |
+| Qwen3.8-27B (4-bit) | Prefill / decode | 88 / 18.9 | **92 / 18.9** | 83.8 / 18.6 |
+
+- **Parallel DeltaNet prefill.** The old recurrence kernel ran one threadgroup per value head (about 32 for the whole GPU). One simdgroup stepped 16 state rows in sequence for every token, with 5 barriers per token. It is now split into three kernels:
+  1. `deltanet_pf_prep`: normalized q/k plus decay and beta;
+  2. `deltanet_pf_scan`: 4 state rows per simdgroup, about 1024 simdgroups in parallel, following mlx-lm's `gated_delta` layout;
+  3. `deltanet_pf_gate`: RMSNorm × silu(z).
+
+  The per-element math is copied exactly, so output is bit-identical. MoE prefill rose 4.9% and 9B 2.7%. Disable with `BIHABA_DN_SCAN=0`.
+- **Shared expert overlaps the routed-expert waves** in MoE prefill. The shared SwiGLU now runs alongside the single-threadgroup grouping kernel, and the shared down projection alongside the expert SwiGLU. Same kernels and same barriers, so output is bit-identical. MoE prefill rose 2.2%. Disable with `BIHABA_MOE_OVERLAP=0`.
+- `scripts/bench_mlx_moe.py`: MoE prefill microbenchmark of mlx-lm's SwitchGLU path (sort + `gather_qmm`) on the real expert tensors. It showed the expert kernels were already at parity with MLX. A wider 16×64 expert tile was tried and was 8.7% slower, so it was not kept.
+
 ## v1.7.3
 All 5 test classes pass `scripts/uji_semua.py`, and answers are identical to the v1.7.2 baseline in every class.
 

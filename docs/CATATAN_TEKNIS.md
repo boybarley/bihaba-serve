@@ -729,3 +729,9 @@ Berlaku untuk semua model qwen35 (dense 9B/27B juga punya lapisan DeltaNet). Buf
 Hasil 1.7.4.dev5 (prefill 512): MoE top-8 960 → **915 ms (533 → 559 tok/s, +4.9%)**; 9B 1668 → **1625 ms (307 → 315,
 +2.7%)**; logit 0/248320 berbeda di keduanya (bit-identik).
 ### 20.7 1.7.4.dev6: dn_scan default (`BIHABA_DN_SCAN=0` → kernel lama)
+
+## 21. Rilis v1.7.4 (2026-11-30)
+Isi: moe_overlap (dev4), dn_scan (dev6), bench_mlx_moe (dev1). uji_semua stabil LULUS, jawaban identik acuan v1.7.3.
+Adu adil `banding_mlx.py` (3 ronde, median): 1.7B decode +5.6% / prefill +4.3%; 9B decode seri (55.9 vs 55.8, rentang
+bersentuhan) / prefill +7.8%; 27B decode +1.5% / prefill +9.7%; MoE top-8 decode +22.7% / prefill +0.6% (560 vs 556,
+rentang tidak bertumpuk). → 7/8 unggul, 1 seri. Sisa: decode 9B.
