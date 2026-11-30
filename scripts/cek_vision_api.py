@@ -77,13 +77,18 @@ def main() -> int:
         c = t2 == t1 and s2.get("vit_ms", 1) < 1.0
         ok &= c
         print(f"3. giliran ulang, gambar sama: {'✓' if c else '✗'} ViT {s2.get('vit_ms', 0):.1f} ms (cache), jawaban {'sama' if t2 == t1 else 'BEDA'}")
-        # 3b. giliran lanjutan percakapan bergambar (riwayat + pertanyaan baru) → state dipakai ulang, prefill kecil
-        conv = msgs + [{"role": "assistant", "content": t2}, {"role": "user", "content": "Ada berapa bentuk geometris?"}]
+        # 3b. giliran lanjutan seperti Web Console (mode non-thinking → cache sesi Python aktif; DeltaNet tidak bisa mundur,
+        #     jadi state hanya dipakai ulang bila SELURUH giliran lalu menjadi awalan prompt baru).
+        d.enable_thinking = False
+        d._sess = None
+        ta, sa = run(d, msgs, n=48)
+        conv = msgs + [{"role": "assistant", "content": ta}, {"role": "user", "content": "Ada berapa bentuk geometris?"}]
         t4, s4 = run(d, conv, n=32)
         reuse = bool(s4.get("vis_reuse")) and s4.get("reused", 0) > 200
         ok &= t4 is not None and reuse
-        print(f"3b. giliran lanjutan: {'✓' if reuse else '✗'} dipakai ulang {s4.get('reused', 0)} dari {s4.get('prompt_tokens')} token | "
-              f"prefill {s4.get('prefill_ms', 0):.0f} ms | sesi Python {'kena' if s4.get('session_hit') else 'tidak'}")
+        print(f"3b. giliran lanjutan (non-thinking): {'✓' if reuse else '✗'} dipakai ulang {s4.get('reused', 0)} dari "
+              f"{s4.get('prompt_tokens')} token | prefill {s4.get('prefill_ms', 0):.0f} ms (giliran 1: {sa.get('prefill_ms', 0):.0f} ms) | "
+              f"sesi Python {'kena' if s4.get('session_hit') else 'tidak'} | jawab: {(t4 or '')[:60]!r}")
         t3, s3 = run(d, [{"role": "user", "content": "Sebutkan tiga warna primer."}], n=32)
         ok &= t3 is not None
         print(f"4. teks saja sesudah gambar: {'✓' if t3 else '✗'} {(t3 or s3.get('error', ''))[:100]!r}")
