@@ -993,3 +993,10 @@ Noise antar-run ±1–2% (128×64: 809 ms di dev20, 815 ms di dev21).
 
 `vis_flash_r64`: seperti vis_flash_r, blok kunci 64 (8 fragmen S/P bernama), threadgroup 20 KB → barrier, muat K/V
 dan reduksi softmax per kunci separuh. Np kini dibulatkan ke 64 (baris bantalan nol); grid query tetap ⌈N/32⌉.
+
+Hasil dev22 (9B, 6 putaran bergantian): **Negatif:** blok kunci 64 lebih lambat — atensi 258 ms (4.55 TF) vs 213 ms;
+ViT 1024×768 851–879 vs 809–831 ms, 448² 202–211 vs 197–205 ms (kosinus 0.999938). Dugaan: 16 fragmen S/P + 18 akumulator
+O per lane menekan register / okupansi, dan TG memori 20 KB. Kode dibuang di dev23; blok 32 tetap.
+
+### 25.19 1.7.6.dev23: bersih-bersih — vis_flash_r64 dibuang, Np kembali kelipatan 32
+Jalur default ViT final: vis_gemm128 (128×64, prefetch, epilog register) + vis_flash_r (blok kunci 32, softmax register).
