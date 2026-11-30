@@ -20,7 +20,7 @@
 
 **bihaba-serve** is an inference runtime written in Objective-C++ and Apple Metal (the custom **Taalas-Metal** compute runtime), created by **Boy Barley** from **Bihaba — Team Pasai Aceh**.
 
-It runs quantized **Qwen3.5 dense and 256-expert MoE, Qwen3, Qwen2.5 and Llama** models straight from standard `.safetensors` folders through zero-copy `mmap()`. There is no format conversion, no extra disk copy, and no PyTorch, MLX runtime, FastAPI or Conda: the server is Python's standard library plus `tokenizers`.
+It runs quantized **Qwen3.5 dense and 256-expert MoE (with image input), Qwen3, Qwen2.5 and Llama** models straight from standard `.safetensors` folders through zero-copy `mmap()`. There is no format conversion, no extra disk copy, and no PyTorch, MLX runtime, FastAPI or Conda: the server is Python's standard library plus `tokenizers`.
 
 ## Benchmarks (Apple M1 Max, 64 GB)
 
@@ -40,6 +40,20 @@ Measured with [`scripts/banding_mlx.py`](scripts/banding_mlx.py): both engines i
 
 bihaba leads all 8 cells on the median. In 7 of them the ranges do not overlap. For 27B decode, one of the three bihaba rounds measured 18.0, so that range overlaps mlx-lm's. Both engines run on the GPU only (checked with `powermetrics`: GPU about 31–36 W, Neural Engine 0 mW during mlx-lm runs), so every difference is kernel work.
 
+### Vision: head-to-head with mlx-vlm
+Qwythos-9B with an image, measured with [`scripts/banding_vision.py`](scripts/banding_vision.py): the same image and question in both engines, 3 rounds with a 20 s cooldown. Values are medians, with the min–max range.
+
+| Image (patches) | Metric | bihaba v1.8.0 | mlx-vlm | Difference |
+|---|---|---|---|---|
+| 1024×768 (3072) | Time to first token | **3404 ms** (3397–3418) | 3756 ms (3729–3759) | **−9.4%** |
+| | Vision encoder | 812 ms (808–819) | **795 ms** (794–800) | +2.1% |
+| | Decode | 54 tok/s | 55 tok/s | −2% |
+| 448×448 (784) | Time to first token | **950 ms** (947–966) | 1325 ms (1322–1325) | **−28%** |
+| | Vision encoder | 202 ms (202–205) | **189 ms** (188–190) | +6.9% |
+| | Decode | 55 tok/s | 57 tok/s | −3% |
+
+Time to first token (encoder plus prompt prefill) is what a user waits for, and bihaba leads there. The vision encoder alone is still 2–7% behind. The encoder's image embedding matches mlx-vlm with cosine similarity 0.99994, and the test suite checks it on every build.
+
 ### Full test suite (`scripts/uji_semua.py`)
 Every build is gated by this suite: greedy output, prefill correctness and chat answers must match the saved baseline, and no speed number may drop by more than 5%.
 
@@ -50,6 +64,7 @@ Every build is gated by this suite: greedy output, prefill correctness and chat 
 | Qwen3.5 dense | Qwythos-9B (4-bit) | 57 | 316 | 136 |
 | Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`) | 107 | 719 | 251 |
 | Qwen3.5 dense, large | Qwen3.8-27B (4-bit) | 19 | 91 | 45 |
+| Vision | Qwythos-9B + test image | 57 | ViT 205 ms | – |
 
 ¹ `bench` uses a synthetic repeating prompt, the best case for n-gram drafting. On real chat and code the speedup is typically 1.2–2× (81–97 tok/s against 46 tok/s greedy was measured on real 9B Web Console replies), and about 1× on free-form prose. Speculation is lossless: the output is identical to greedy.
 
@@ -59,6 +74,7 @@ Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in th
 
 - **Hand-tuned Metal kernels.** Hardware MMA (`simdgroup_half8x8`) GEMM for prefill with 64-token tiles (about 4.7 TFLOPS on M1 Max), 16-byte wide-read 4-bit decode matvec (about 320 GB/s on M1 Max), fused SwiGLU and projection kernels, register-only 32-lane SIMD top-k routing, grouped MoE expert kernels, and native BF16/FP16 affine dequantization (2/3/4/6/8-bit).
 - **Zero-copy `.safetensors` `mmap()`.** Point at any MLX-format model folder: no GGUF conversion and 0 GB extra disk. `bihaba-serve align` pads headers to 64 bytes in place for a cold start of about 270 ms.
+- **Image input (Qwen3.5 vision).** The Qwen3-VL vision encoder runs natively in Metal, with no Python image stack. Images are decoded with ImageIO, and the encoder uses 128×64-token FP16 GEMM tiles and a fused attention kernel that does softmax in registers, so there is no N×N score matrix. Image embeddings and multimodal RoPE (MRoPE) go into the decoder. Follow-up turns in an image conversation reuse the GPU state instead of re-reading the whole history. Images are sent as OpenAI `image_url` data URLs, or attached in the Web Console (button, paste or drag-and-drop).
 - **Lossless speculative decoding.** N-gram drafting with up to 7 draft tokens. For Qwen3.5, the FP32 DeltaNet state is read once, draft tokens are stepped in GPU registers, and only accepted tokens are committed (`=greedy 128/128`).
 - **Baked prefix state (`.tstate`).** Shared system prompts are snapshotted in GPU RAM, and can be baked to disk (`bihaba-serve bake`, `POST /v1/state/bake`). On the 35B-A3B MoE, multi-user TTFT drops from about 1.3 s to about 62 ms.
 - **Exact sampling.** GPU top-64 with CPU fallback, plus `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed` and `stop`, all compatible with lossless speculation.
@@ -72,7 +88,9 @@ Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in th
 | `engines/qwen35/` | `qwen3_5`, `qwen3_5_moe` (DeltaNet + full attention `hd=256`, partial RoPE / YaRN) | Qwen3.5 0.8B, 9B, 27B, 35B-A3B MoE; Qwen3.6 / 3.8 MLX fine-tunes | MLX affine `.safetensors`: 2/3/4/8-bit, `gs=32/64`, BF16/FP16 |
 | `engines/transformer/` | `qwen2`, `qwen3`, `llama`, `mistral` | Qwen2.5 0.5B/1.5B, Qwen3 1.7B, Llama-3.2 1B, MNN-Pocket 0.3B | MLX affine `.safetensors`: 2/3/4/6/8-bit, `gs=32/64`, BF16/FP16 |
 
-Not supported yet: GGUF containers and vision towers.
+Vision: Qwen3.5 models that ship a `vision_config` and `vision_tower.*` weights (tested on Qwythos-9B, Qwen3.8-27B and the 35B-A3B MoE). Single images are supported; video input and remote `http(s)` image URLs are not.
+
+Not supported yet: GGUF containers.
 
 ## Quick start
 
@@ -122,6 +140,16 @@ bihaba-serve serve --model ~/models/Bihaba-bagus-pakai --top-k 4 --host 0.0.0.0 
 
 When the server uses `--api-key`, enter the key in the Connection panel.
 
+**Images over the API.** Send a base64 data URL in an OpenAI-style content part (the server never downloads remote URLs):
+```zsh
+IMG=$(base64 -i photo.jpg)
+curl -s http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,'"$IMG"'"}},
+    {"type": "text", "text": "Describe this image."}]}]}'
+```
+`/v1/models` reports `"vision": true` for models that accept images.
+
 ## Testing every build
 
 ```zsh
@@ -129,6 +157,7 @@ python3 -m unittest discover -s tests          # offline tests: no GPU or model 
 python3 scripts/uji_semua.py --simpan-acuan    # once, on the version you trust
 python3 scripts/uji_semua.py                   # every new build: one table, PASS/FAIL against the baseline
 python3 scripts/banding_mlx.py                 # optional: alternating head-to-head with mlx-lm
+python3 scripts/banding_vision.py <model>      # optional: vision head-to-head with mlx-vlm
 ```
 
 The rules every contributor (human or AI) follows are in [`docs/CATATAN_TEKNIS.md`](docs/CATATAN_TEKNIS.md) §0. That file also records every experiment that did not win, so they are not retried.
@@ -155,12 +184,12 @@ The engines talk to the Python control plane through a single NDJSON stdin/stdou
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.8.0:** image input for Qwen3.5 dense and MoE models. A native Metal vision encoder beats mlx-vlm on time to first token (−28% at 448², −9% at 1024×768). Image conversations reuse state on follow-up turns. Dense decode uses split attention from 2048 tokens of context (9B +8% at 4k, +12% at 8k). Fixed an installer bug that paired a new binary with old shaders.
 - **v1.7.5:** the host now spin-waits on each command buffer instead of sleeping, which removes the wake-up latency between tokens. Decode rises 3–7% in every class (1.7B 140 → 150, MoE 100 → 107 tok/s) and output is bit-identical. bihaba now leads mlx-lm in all 8 cells.
 - **v1.7.4:** parallel DeltaNet prefill (about 1024 simdgroups instead of 32 threadgroups) and shared-expert overlap. MoE top-4 prefill 655 → 718 tok/s, and 9B/27B prefill up 3%. Output is bit-identical. bihaba now leads mlx-lm in 7 of 8 cells.
 - **v1.7.3:** prefill GEMM with 64-token tiles (dense prefill +7–9%, bit-identical), prefill chunk 512 for the transformer engine (1.7B prefill 1143 → 1383 tok/s); bihaba now leads mlx-lm prefill on 1.7B, 9B and 27B.
 - **v1.7.2:** 16-byte wide-read 4-bit decode matvec and fused dense projections (27B decode about +5%, 9B about +7%, identical output); corrected head-to-head with mlx-lm.
 - **v1.7.1:** MoE expert MMA prefill kernel (top-8 prefill 402 → 512 tok/s), prefill chunk 512 for every Qwen3.5 model.
-- **v1.7:** scalar-accumulator SwiGLU decode kernel, grouped MoE prefill, per-message checkpoints, Qwen3.8-27B test class.
 
 ## Uninstall
 

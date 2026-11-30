@@ -1000,3 +1000,14 @@ O per lane menekan register / okupansi, dan TG memori 20 KB. Kode dibuang di dev
 
 ### 25.19 1.7.6.dev23: bersih-bersih — vis_flash_r64 dibuang, Np kembali kelipatan 32
 Jalur default ViT final: vis_gemm128 (128×64, prefetch, epilog register) + vis_flash_r (blok kunci 32, softmax register).
+
+## 26. Rilis v1.8.0 (2026-11-30)
+Isi: vision Qwen3.5 (dev3–dev23: preprocessing, ViT Metal, MRoPE, API/Web Console, reuse giliran lanjutan, jalur cepat
+ViT), attention split dense ≥ 2048 (dev5, kebijakan B), perbaikan installer (dev11), baris vision uji_semua (dev16).
+uji_semua dev23 LULUS SEMUA (5 kelas identik acuan v1.7.5 + vision cos 0.999937).
+banding_vision (3 ronde, median, 9B): 448² TTFT 950/1325 ms (−28%), ViT 202/189 (+6.9%), decode 55/57;
+1024×768 TTFT 3404/3756 ms (−9.4%), ViT 812/795 (+2.1%), decode 54/55. Sisa: ViT murni 2–7% di belakang mlx-vlm,
+decode bergambar 1 tok/s di belakang (decode teks tetap unggul).
+Berikutnya (dari audit eksternal, disaring): (1) prefill attention teks flash kausal (hd 256), (2) cache sesi LRU
+multi-percakapan, (3) CI ringan di runner macOS (kompilasi shader + tes offline). Ditolak: .metallib prakompilasi —
+angka "cold" (±240 ms) sudah termasuk kompilasi shader (t0 di main.mm sebelum newLibraryWithSource).

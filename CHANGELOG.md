@@ -1,5 +1,46 @@
 # Changelog
 
+## v1.8.0
+All 5 text classes pass `scripts/uji_semua.py` with answers identical to the v1.7.5 baseline, plus the new vision row.
+
+### Image input (Qwen3.5 vision)
+The Qwen3-VL vision encoder runs natively: 27 ViT blocks (hidden 1152, 16 heads × 72), a learned 48×48 position embedding (bilinearly interpolated), 2D RoPE, and a 2×2 patch merger into the decoder width. Images are decoded with ImageIO/CoreGraphics, with no Python image libraries.
+- **Preprocessing** follows mlx-vlm: smart resize to multiples of 32, normalization, 2×2 merge-block patch order and temporal duplication. Pixel values match mlx-vlm.
+- **Decoder:** image embeddings are injected into the token stream, with interleaved multimodal RoPE (sections [11, 11, 10]). Text-only prompts are unchanged and bit-identical.
+- **API and Web Console:** OpenAI `image_url` parts with base64 data URLs. Remote URLs are rejected, so the server never downloads anything. Images are cached by content hash, so the same image is never encoded twice. The Web Console has an attach button, paste and drag-and-drop, with images downscaled in the browser to ≤1024 px. `/v1/models` reports `vision`.
+- **Follow-up turns** in an image conversation reuse the GPU state when every image is identical and in the same position. One reported case went from 9.3 s TTFT per turn to a normal tail prefill (test: 346 of 367 tokens reused, 1017 → 156 ms).
+- **Encoder kernels:**
+  - `vis_gemm128`: 128 tokens × 64 features per threadgroup, 8 simdgroups, register prefetch of the next K tile, and an epilogue written straight from registers.
+  - `vis_flash_r`: fused non-causal attention with online softmax done on the fragment registers. There is no N×N score matrix; the old path needed 37 MB at 3072 patches and tens of GB at the maximum image size.
+  - Encoder speedup at 1024×768: 2988 → 812 ms.
+
+  Measured with `scripts/banding_vision.py` (Qwythos-9B, 3 rounds, medians):
+
+  | Image | TTFT bihaba / mlx-vlm | Vision encoder bihaba / mlx-vlm | Decode |
+  |---|---|---|---|
+  | 448×448 (784 patches) | **950** / 1325 ms (−28%) | 202 / **189** ms | 55 / 57 tok/s |
+  | 1024×768 (3072 patches) | **3404** / 3756 ms (−9.4%) | 812 / **795** ms | 54 / 55 tok/s |
+
+- **Correctness:**
+  - 9B image embedding vs mlx-vlm: cosine 0.99994, L2 error 1.1%.
+  - 27B: cosine 0.99999; MoE: cosine 0.9998. Both were measured on the first encoder path; on 9B the fast path moved the cosine by only 0.000003.
+  - The greedy text agrees with mlx-vlm for the first 164 characters, then splits at a near-tied token ("deep blue" vs "dark blue"). Both are FP16-vs-BF16 implementations about 1.1% apart, so exact text match is not a stable test.
+- **The vision row in `uji_semua.py`** therefore checks two things: (1) encoder output against mlx-vlm, cosine ≥ 0.9999; (2) greedy tokens identical to bihaba's own reviewed baseline (`--simpan-acuan --hanya vision`).
+- **Tried and dropped** (slower, kept in the engineering notes): 16 query rows per simdgroup in attention (464 vs 213 ms), a 128×128 GEMM tile with 16 simdgroups (861 vs 815 ms), and a 64-key attention block (258 vs 213 ms).
+
+### Other changes
+- **Split attention for dense decode from 2048 tokens of context:**
+
+  | Model | 4k | 8k |
+  |---|---|---|
+  | 9B | 50.4 → 54.5 (+8%) | 46.5 → 52.1 (+12%) |
+  | 27B | 17.5 → 18.5 (+5%) | 16.4 → 17.9 (+9%) |
+
+  Split attention is not bit-identical (the softmax summation order differs): 64/64 tokens were identical in the sweep, with max |Δlogit| ≤ 0.39. It is off for MoE, where small attention differences changed top-8 routing. Disable with `BIHABA_ATTN_SPLIT=0`.
+- **Installer fix:** the `bihaba-serve` wrapper pointed `BIHABA_SHADER_DIR` at a stale shader copy while the engine binary came from `build/`. After a kernel was added, the engine failed with "Function … was not found". Shaders now always come from the engine binary's own folder.
+- `scripts/banding_vision.py` (vision head-to-head), `scripts/cek_vision*.py` and `scripts/acuan_vision.py` (mlx-vlm reference).
+- `BIHABA_VIS_PROF=1` prints the encoder's GPU time per operation with effective TFLOPS. `BIHABA_VIS_FAST=0`, `BIHABA_VIS_FREG=0`, `BIHABA_VIS_GPF=0` and `BIHABA_VIS_G128=0` select older kernels for A/B testing.
+
 ## v1.7.5
 All 5 test classes pass `scripts/uji_semua.py`, and answers are identical to the v1.7.4 baseline in every class.
 
