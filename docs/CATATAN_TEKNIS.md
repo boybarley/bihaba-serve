@@ -882,3 +882,8 @@ Perbaikan: engine menyimpan path (= sha1 isi) tiap span gambar; state lama dipak
 posisi yang sama (`vis_reuse` di balasan done), selain itu reset. Python: kunci sesi memuat hash tiap gambar → giliran lanjutan
 mengirim id persis giliran lalu + ekor (seperti chat teks); templat ekor ikut merender placeholder gambar.
 `cek_vision_api.py` langkah 3b: giliran lanjutan harus dipakai ulang (> 200 token).
+
+dev13 hasil: uji_semua LULUS 5 kelas + baris vision. cek_vision_api 3b pertama gagal (0 token dipakai ulang) karena skrip
+memakai mode thinking (cache sesi Python sengaja mati di thinking; DeltaNet tidak bisa mundur → tanpa id persis tidak ada
+reuse). 3b kini diuji dalam mode non-thinking seperti Web Console.
+### 25.10 1.7.6.dev14: `scripts/banding_vision.py` — adu vision dengan mlx-vlm (ViT, TTFT, decode; 448² dan 1024×768)
