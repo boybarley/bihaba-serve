@@ -867,3 +867,10 @@ menangkap karena menyetel BIHABA_SHADER_DIR sendiri. Perbaikan: `daemon.engine_e
 binary yang dipakai (daemon & bench); wrapper baru menunjuk build/ repo. Wrapper lama ikut benar tanpa instal ulang.
 MoE & 27B vision: templat identik, ViT/cache/reset lolos; generasi berbeda dari mlx-vlm → sedang diperiksa (dev11 skrip
 menampilkan titik beda).
+
+Hasil MoE & 27B: kosinus ViT 0.999777 (MoE, galat 2.1%) dan 0.999986 (27B, 0.53%); teks greedy sama 17 / 97 karakter
+pertama lalu berbelok ke kalimat setara yang tetap benar (27B bihaba malah menyebut "red circle, blue rectangle, yellow
+triangle"). Kesimpulan: seri numerik fp16 (bihaba) vs bf16 (mlx-vlm) yang diperbesar routing MoE / 64 lapisan, bukan bug.
+9B identik penuh → dipakai sebagai penjaga regresi.
+### 25.8 1.7.6.dev12: baris "vision (9B + gambar)" di uji_semua
+Bila acuan ~/bihaba-acuan/vision/<9B>/ref.json ada: `cek_vision_gen.py` harus "✓ IDENTIK", selain itu build GAGAL.

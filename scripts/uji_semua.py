@@ -129,6 +129,21 @@ def main() -> int:
                       ", ".join(turun) or " / ".join(f"{b[k]:.0f}" if b[k] else "-" for k in ANGKA),
                       "LULUS" if ok else "GAGAL"))
 
+    # 1.7.6: vision — model dense 9B dengan gambar uji harus menghasilkan teks greedy IDENTIK dengan acuan mlx-vlm
+    # (~/bihaba-acuan/vision/<model>/ref.json dari scripts/acuan_vision.py). Dilewati bila acuan belum dibuat.
+    vis_model = next((m for k, m, _ in MODEL if k == "qwen35 dense"), None)
+    if mode == "banding" and vis_model and (not a.hanya or a.hanya in "vision") \
+            and (Path.home() / "bihaba-acuan" / "vision" / vis_model.name / "ref.json").exists():
+        r = sh([sys.executable, str(REPO / "scripts" / "cek_vision_gen.py"), str(vis_model)])
+        out = r.stdout + r.stderr
+        (ACUAN / "log_vision.txt").write_text(out)
+        ok = "✓ IDENTIK" in out
+        info = next((l for l in out.splitlines() if l.startswith("▸ vision-gen:")), "")
+        m_ = re.search(r"ViT (\d+) ms \| prefill (\d+) ms \| decode ([\d.]+) tok/s", info)
+        gagal += 0 if ok else 1
+        baris.append(("vision (9B + gambar)", "-", "-", "identik ✓" if ok else "BERBEDA ✗",
+                      f"ViT {m_.group(1)} ms, decode {m_.group(3)}" if m_ else "(lihat log_vision.txt)", "LULUS" if ok else "GAGAL"))
+
     if mode == "simpan":   # gabung: menyimpan satu kelas tidak menghapus acuan kelas lain
         (ACUAN / "angka.json").write_text(json.dumps({**angka_acuan, **angka_baru}, indent=1))
     print("\n{:<22} {:>9} {:>8} {:>18}  {:<34} {}".format("Kelas", "Prefill", "Greedy", "Jawaban", "decode/prefill/spek (tok/s)", "Hasil"))
