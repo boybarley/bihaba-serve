@@ -152,7 +152,8 @@ struct VisionTower {
     // 1.7.6.dev15 jalur cepat: GEMM ubin 64 + atensi gabungan (BIHABA_VIS_FAST=0 → jalur V2)
     id<MTLComputePipelineState> pso_g64[4] = {nil, nil, nil, nil}, pso_rope_f = nil, pso_flash = nil;
     bool fast = true;
-    int fq = 8;                     // baris query per simdgroup di atensi gabungan: 8 (vis_flash) / 16 (vis_flash16), BIHABA_VIS_FQ
+    bool freg = true;               // atensi: softmax di register (vis_flash_r); BIHABA_VIS_FREG=0 → vis_flash
+    int gpf = 0;                    // GEMM: prefetch register ubin K berikutnya; BIHABA_VIS_GPF=1 (uji)
     bool prof = false;              // BIHABA_VIS_PROF=1: waktu GPU per jenis operasi (tiap operasi command buffer sendiri)
     struct Blk { id<MTLBuffer> qkv_w, qkv_b, proj_w, proj_b, fc1_w, fc1_b, fc2_w, fc2_b, n1_w, n1_b, n2_w, n2_b; };
     std::vector<Blk> blk;
@@ -295,16 +296,18 @@ struct VisionTower {
             if (const char* fe = getenv("BIHABA_VIS_FAST")) fast = atoi(fe) != 0;
             if (const char* pe = getenv("BIHABA_VIS_PROF")) prof = atoi(pe) != 0;
             if (fast) {
+                if (const char* g = getenv("BIHABA_VIS_GPF")) gpf = atoi(g) != 0 ? 1 : 0;
                 for (int ep = 0; ep < 4 && fast; ++ep) {
                     MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
                     [fc setConstantValue:&ep type:MTLDataTypeInt atIndex:0];
+                    [fc setConstantValue:&gpf type:MTLDataTypeInt atIndex:1];
                     id<MTLFunction> f = [lib newFunctionWithName:@"vis_gemm64" constantValues:fc error:&e];
                     pso_g64[ep] = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
                     if (!pso_g64[ep]) fast = false;
                 }
                 pso_rope_f = mk(@"vis_rope_split_f");
-                if (const char* q = getenv("BIHABA_VIS_FQ")) fq = atoi(q) == 16 ? 16 : 8;
-                pso_flash = mk([NSString stringWithFormat:(fq == 16 ? @"vis_flash16_%d" : @"vis_flash_%d"), hid / heads]);   // 64 / 72 / 80
+                if (const char* q = getenv("BIHABA_VIS_FREG")) freg = atoi(q) != 0;
+                pso_flash = mk([NSString stringWithFormat:(freg ? @"vis_flash_r_%d" : @"vis_flash_%d"), hid / heads]);   // 64 / 72 / 80
                 if (!pso_rope_f || !pso_flash) fast = false;
                 if (!fast) fprintf(stderr, "vision: jalur cepat tidak tersedia (head_dim %d) — memakai jalur V2\n", hid / heads);
             }
@@ -394,7 +397,7 @@ struct VisionTower {
         auto hbuf = [&](size_t n) { return [dev newBufferWithLength:std::max<size_t>(n * 2, 16) options:MTLResourceStorageModeShared]; };
         id<MTLBuffer> b_pix = hbuf(size_t(N) * Dp), b_hidden = fbuf(size_t(N) * H), b_ln = hbuf(size_t(N) * H);
         // jalur cepat: Q/K/V [heads, Np, hd] dengan Np = N dibulatkan ke 32, bantalan nol; tanpa S/P N×N
-        const int Np = fast ? (N + 63) / 64 * 64 : N;   // kelipatan 64: cukup untuk TG 32 (fq 8) maupun 64 (fq 16)
+        const int Np = fast ? (N + 31) / 32 * 32 : N;
         id<MTLBuffer> b_qkv = fbuf(size_t(N) * 3 * H), b_Q = hbuf(size_t(Np) * H), b_K = hbuf(size_t(Np) * H), b_Vt = hbuf(size_t(Np) * H);
         if (fast) { memset([b_Q contents], 0, [b_Q length]); memset([b_K contents], 0, [b_K length]); memset([b_Vt contents], 0, [b_Vt length]); }
         id<MTLBuffer> b_S = fast ? nil : fbuf(size_t(N) * N), b_P = fast ? nil : hbuf(size_t(N) * N);
@@ -471,7 +474,7 @@ struct VisionTower {
                 [e setComputePipelineState:pso_flash];
                 [e setBuffer:b_Q offset:0 atIndex:0]; [e setBuffer:b_K offset:0 atIndex:1]; [e setBuffer:b_Vt offset:0 atIndex:2];
                 [e setBuffer:b_O offset:0 atIndex:3]; [e setBytes:&ap length:sizeof(ap) atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake(NSUInteger(Np / (fq * 4)), NSUInteger(heads), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake(NSUInteger(Np / 32), NSUInteger(heads), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
             for (int h = 0; h < heads && !fast; ++h) {
                 const size_t qo = size_t(h) * N * hd * 2;   // byte offset Q/K/Vt kepala h
@@ -500,7 +503,7 @@ struct VisionTower {
             const double n = N, h = H, i = I, f[9] = {2 * n * h * Dp, 0, 2 * n * 3 * h * h * depth, 0, 4.0 * n * n * h * depth,
                                                      2 * n * h * h * depth, 2 * n * i * h * depth, 2 * n * i * h * depth,
                                                      2.0 * NM * MH * (MH + out_hidden)};
-            fprintf(stderr, "▸ profil ViT (N=%d, fq=%d, jumlah %.1f ms GPU):", N, fast ? fq : 0, tot);
+            fprintf(stderr, "▸ profil ViT (N=%d, cepat %d, freg %d, gpf %d, jumlah %.1f ms GPU):", N, int(fast), int(freg), gpf, tot);
             for (int c = 0; c < 9; ++c) {
                 fprintf(stderr, " %s %.1f", pnames[c], pms[c]);
                 if (f[c] > 0 && pms[c] > 0) fprintf(stderr, " (%.2f TF)", f[c] / (pms[c] * 1e9));

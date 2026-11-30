@@ -940,3 +940,17 @@ keduanya berjarak ±1.1% L2 dari mlx-vlm, jadi "identik teks" bukan ukuran keben
 - `BIHABA_VIS_FQ=16`: `vis_flash16` — 16 baris query per simdgroup (TG 64 query); fragmen Kᵀ/V dari threadgroup
   dipakai dua kelompok baris → load per MMA separuh. Softmax 2 lane per baris. Np kini dibulatkan ke 64.
   Default tetap 8 sampai diukur.
+
+Hasil profil dev17 (9B, 1024×768, N = 3072, fq 8): atensi 322.5 ms (3.64 TF) | fc1 242.6 (3.39) | fc2 209.9 (3.92) |
+qkv 172.1 (3.84) | proj 57.8 (3.81) | patch+LN+rope+merger ±31 → 1029 ms. mlx-vlm 794 ms ≈ 4.65 TF rata-rata.
+**Negatif:** `BIHABA_VIS_FQ=16` lebih lambat — atensi 464 ms (2.53 TF), total 1172 ms (dugaan: register tumpah;
+36 float akumulator O + 18 fragmen Q + 8 fragmen S per lane). Kosinus tetap 0.999936. Kode vis_flash16 dibuang.
+
+### 25.14 1.7.6.dev18 (uji): softmax atensi di register + prefetch GEMM
+
+- `vis_flash_r` (default; `BIHABA_VIS_FREG=0` → `vis_flash`): softmax langsung pada elemen register fragmen S
+  (tata letak fragmen 8×8 sama dengan steel/attn MLX: baris (q&4)+((l/2)%4), kolom (q&2)·2+(l%2)·2, q = l/4;
+  reduksi baris = shuffle xor 1 dan 8). Fragmen S dan O sebuah lane sebaris → α dan 1/l dikalikan langsung.
+  Hilang per blok kunci: simpan/baca S dan P lewat threadgroup, 9 MMA diagonal, 3 simdgroup_barrier.
+- `BIHABA_VIS_GPF=1` (uji, default 0): vis_gemm64 memuat ubin K berikutnya ke register (8+8 half4 per thread)
+  selama MMA ubin saat ini — muatan device tumpang tindih dengan komputasi. Urutan akumulasi tidak berubah.
