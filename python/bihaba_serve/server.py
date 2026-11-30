@@ -117,7 +117,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             if self.path == "/v1/models":
                 data = [
                     {"id": name, "object": "model", "owned_by": "bihaba-serve",
-                     "engine": info.engine, "arch": info.model_type}
+                     "engine": info.engine, "arch": info.model_type, "vision": bool(getattr(info, "vision", False))}
                     for name, info in pool.catalog.items()
                 ]
                 self._send_json(200, {"object": "list", "data": data})

@@ -848,3 +848,13 @@ uji_semua LULUS 5 kelas identik (perubahan RoPE tidak bocor ke jalur teks). Pref
   URL http(s) ditolak, path lokal hanya bila `allow_local_images`. Dengan gambar: tanpa cache sesi & checkpoint.
 - vision.metal masuk lint (tanpa INFINITY; −1e30f).
 - Uji: `scripts/cek_vision_api.py <model>` (templat == acuan, greedy == acuan, cache ViT, teks sesudah gambar).
+
+V4 hasil (9B, `cek_vision_api.py`): templat identik 102 token (dengan system prompt default dari templat model),
+generasi identik mlx-vlm (prompt 297 token, ViT 618 ms, prefill 1.1 s, 54.8 tok/s), giliran ulang ViT 0.0 ms (cache),
+teks sesudah gambar normal. Catatan: templat model Qwythos menyisipkan system prompt default bila klien tidak mengirim
+system; server bihaba tidak (perilaku lama, juga untuk teks) — dibiarkan, dicatat.
+
+### 25.6 1.7.6.dev10: V5 — Web Console
+Tombol "＋ gambar" (muncul hanya bila model aktif `vision` di /v1/models), tempel (⌘V) dan seret-lepas. Gambar diperkecil
+di browser (sisi terpanjang ≤ 1024 px, JPEG 0.92) → token gambar & waktu ViT terkendali. Pesan pengguna menyimpan `images`
+(data URL) di memori; localStorage hanya menyimpan jumlahnya (`nimg`, kuota ±5 MB). /v1/models: field `vision`.

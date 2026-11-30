@@ -103,6 +103,18 @@ details.think .tb{white-space:pre-wrap;font-size:13px;margin-top:6px}
 .box textarea{width:100%;resize:none;border:0;background:none;outline:none;max-height:240px;min-height:24px}
 .box .row{display:flex;align-items:center;gap:8px;margin-top:6px}
 .hint{font:11px var(--mono);color:var(--mute)}
+.attach{background:none;border:1px solid var(--line2);border-radius:9px;padding:6px 10px;color:var(--dim)}
+.attach:hover{border-color:var(--amber);color:var(--ink)}
+.attach[hidden]{display:none}
+.thumbs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+.thumbs:empty{display:none}
+.thumb{position:relative;width:64px;height:64px;border-radius:8px;overflow:hidden;border:1px solid var(--line2)}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb button{position:absolute;top:2px;right:2px;background:#000a;color:#fff;border:0;border-radius:6px;width:20px;height:20px;line-height:18px;padding:0}
+.box.drag{border-color:var(--amber);border-style:dashed}
+.msg-imgs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.msg-imgs img{max-width:220px;max-height:220px;border-radius:8px;border:1px solid var(--line2)}
+.img-gone{font:11px var(--mono);color:var(--mute);margin-bottom:6px}
 .send{margin-left:auto;background:var(--amber);color:#1a1200;border:0;border-radius:9px;padding:7px 16px;font-weight:700}
 .send:disabled{opacity:.4;cursor:default}
 .send.stop{background:var(--red);color:#fff}
@@ -163,9 +175,12 @@ canvas{width:100%;height:56px;display:block}
   <main class="main">
     <div class="log" id="log" aria-live="polite"></div>
     <div class="composer">
-      <div class="box">
+      <div class="box" id="box">
+        <div class="thumbs" id="thumbs"></div>
         <textarea id="input" rows="1" placeholder="Tulis pesan… (Enter kirim, Shift+Enter baris baru)" aria-label="Pesan"></textarea>
         <div class="row">
+          <button class="attach" id="attach" title="Lampirkan gambar (atau tempel / seret ke sini)" aria-label="Lampirkan gambar" hidden>＋ gambar</button>
+          <input type="file" id="imgFile" accept="image/*" multiple hidden>
           <span class="hint" id="hint">⌘K percakapan baru · Esc hentikan</span>
           <button class="send" id="send" disabled>Kirim</button>
         </div>
@@ -312,7 +327,11 @@ let health = null, controller = null, busy = false;
 const conn = () => ({ base: ($("base").value || "").replace(/\/$/, ""), key: $("key").value });
 
 function current() { return chats.find((c) => c.id === currentId); }
-function saveChats() { store.set("chats", chats.slice(0, 200)); store.set("current", currentId); }
+// Gambar (data URL) tidak disimpan ke localStorage (kuota ±5 MB): hanya jumlahnya (nimg), gambar hidup di memori sesi ini.
+function saveChats() {
+  const slim = chats.slice(0, 200).map((c) => ({ ...c, messages: c.messages.map((m) => m.images ? (({ images, ...rest }) => ({ ...rest, nimg: images.length }))(m) : m) }));
+  store.set("chats", slim); store.set("current", currentId);
+}
 function newChat() {
   const c = { id: uid(), title: "Percakapan baru", messages: [], created: Date.now() };
   chats.unshift(c); currentId = c.id; saveChats(); renderSide(); renderLog(); $("input").focus();
@@ -358,10 +377,12 @@ async function loadModels() {
   try {
     const j = await api("/v1/models");
     sel.innerHTML = "";
-    for (const m of j.data || []) sel.add(new Option(`${m.id}  · ${m.arch || m.engine || ""}`, m.id));
+    modelVision = {};
+    for (const m of j.data || []) { modelVision[m.id] = !!m.vision; sel.add(new Option(`${m.id}  · ${m.arch || m.engine || ""}${m.vision ? " · 👁" : ""}`, m.id)); }
     if (!sel.options.length && health?.active_model) sel.add(new Option(health.active_model, health.active_model));
     if (health?.active_model) sel.value = health.active_model;
     if ((j.data || []).length <= 1) sel.title = "Jalankan server dengan --models-dir ~/models untuk memilih banyak model";
+    updateAttach();
   } catch (e) {
     sel.innerHTML = ""; sel.add(new Option(health?.active_model || "(tidak bisa memuat daftar)", health?.active_model || ""));
     if (/401/.test(e.message) || /API key/i.test(e.message)) toast("Server meminta API key — isi di panel Koneksi");
@@ -414,7 +435,16 @@ function msgEl(m, idx) {
   el.dataset.idx = idx;
   if (m.role === "user") {
     el.innerHTML = `<div class="av">KAU</div><div class="body"><div class="bubble"></div><div class="actions"><button data-act="edit">sunting</button><button data-act="copy">salin</button></div></div>`;
-    el.querySelector(".bubble").textContent = m.content;
+    const bub = el.querySelector(".bubble");
+    if (m.images?.length) {
+      const g = document.createElement("div"); g.className = "msg-imgs";
+      for (const u of m.images) { const im = document.createElement("img"); im.src = u; im.alt = "gambar"; g.appendChild(im); }
+      bub.appendChild(g);
+    } else if (m.nimg) {
+      const g = document.createElement("div"); g.className = "img-gone"; g.textContent = `[${m.nimg} gambar — tidak disimpan setelah halaman dimuat ulang]`;
+      bub.appendChild(g);
+    }
+    bub.appendChild(document.createTextNode(m.content));
   } else {
     el.innerHTML = `<div class="av">AI</div><div class="body"><div class="bubble">${botHtml(m, false)}</div>${statChips(m.stats, m.ttft)}<div class="actions"><button data-act="copy">salin</button><button data-act="regen">ulang</button></div></div>`;
   }
@@ -489,14 +519,21 @@ function setBusy(b) {
   busy = b;
   const s = $("send");
   s.textContent = b ? "Stop" : "Kirim"; s.classList.toggle("stop", b);
-  s.disabled = !b && !$("input").value.trim();
+  s.disabled = !b && !$("input").value.trim() && !pendingImgs.length;
   setStatus(b ? "busy" : (health ? "ok" : "err"), b ? "menghasilkan…" : (health ? "terhubung" : "server tidak terjangkau"));
 }
 function buildMessages(c) {
   const out = [];
   const sys = $("system").value.trim();
   if (sys) out.push({ role: "system", content: sys });
-  for (const m of c.messages) if (!m.error && m.content) out.push({ role: m.role, content: m.role === "assistant" ? splitThink(m.content).answer.trim() : m.content });
+  for (const m of c.messages) {
+    if (m.error || (!m.content && !m.images?.length)) continue;
+    if (m.role === "user" && m.images?.length) {
+      out.push({ role: "user", content: [...m.images.map((u) => ({ type: "image_url", image_url: { url: u } })), { type: "text", text: m.content || "" }] });
+    } else if (m.content) {
+      out.push({ role: m.role, content: m.role === "assistant" ? splitThink(m.content).answer.trim() : m.content });
+    }
+  }
   return out;
 }
 async function generate() {
@@ -545,26 +582,78 @@ async function generate() {
   } finally {
     if (raf) cancelAnimationFrame(raf);
     bot.stats = stats; bot.ttft = ttft;
-    if (c.title === "Percakapan baru") { const u = c.messages.find((m) => m.role === "user"); if (u) c.title = u.content.slice(0, 48); }
+    if (c.title === "Percakapan baru") { const u = c.messages.find((m) => m.role === "user"); if (u) c.title = (u.content || "🖼 gambar").slice(0, 48); }
     saveChats(); setBusy(false); controller = null;
     el.replaceWith(msgEl(bot, c.messages.length - 1));
     log.scrollTop = log.scrollHeight;
     renderSide(); updateTelemetry(stats, ttft); refreshHealth();
   }
 }
+let pendingImgs = [];   // data URL gambar yang akan dikirim bersama pesan berikutnya
+let modelVision = {};  // id model → mendukung gambar
+function renderThumbs() {
+  const t = $("thumbs"); t.innerHTML = "";
+  pendingImgs.forEach((u, i) => {
+    const d = document.createElement("div"); d.className = "thumb";
+    d.innerHTML = `<img alt="lampiran"><button title="hapus" aria-label="hapus gambar">×</button>`;
+    d.querySelector("img").src = u;
+    d.querySelector("button").onclick = () => { pendingImgs.splice(i, 1); renderThumbs(); autosize(); };
+    t.appendChild(d);
+  });
+}
+// Perkecil di browser (sisi terpanjang ≤ 1024 px, JPEG) → token gambar & waktu ViT terkendali, unggahan kecil.
+function addImageFile(f) {
+  if (!f || !f.type.startsWith("image/")) return;
+  if ($("attach").hidden) { toast("Model aktif tidak mendukung gambar"); return; }
+  const rd = new FileReader();
+  rd.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const MAX = 1024, sc = Math.min(1, MAX / Math.max(img.width, img.height));
+      const cv = document.createElement("canvas");
+      cv.width = Math.max(1, Math.round(img.width * sc)); cv.height = Math.max(1, Math.round(img.height * sc));
+      cv.getContext("2d").drawImage(img, 0, 0, cv.width, cv.height);
+      pendingImgs.push(cv.toDataURL("image/jpeg", 0.92)); renderThumbs(); autosize();
+    };
+    img.onerror = () => toast("Gambar tidak bisa dibaca");
+    img.src = rd.result;
+  };
+  rd.readAsDataURL(f);
+}
+function updateAttach() {
+  const id = $("model").value || health?.active_model;
+  const ok = !!modelVision[id];
+  $("attach").hidden = !ok;
+  if (!ok && pendingImgs.length) { pendingImgs = []; renderThumbs(); }
+}
 function send() {
   if (busy) { controller?.abort(); return; }
-  const text = $("input").value.trim(); if (!text) return;
+  const text = $("input").value.trim(); if (!text && !pendingImgs.length) return;
   if (!current()) newChat();
-  current().messages.push({ role: "user", content: text });
+  const m = { role: "user", content: text };
+  if (pendingImgs.length) { m.images = pendingImgs; pendingImgs = []; renderThumbs(); }
+  current().messages.push(m);
   $("input").value = ""; autosize(); generate();
 }
 
 // ───────────────────────── events ─────────────────────────
-function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(240, t.scrollHeight) + "px"; $("send").disabled = !busy && !t.value.trim(); }
+function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(240, t.scrollHeight) + "px"; $("send").disabled = !busy && !t.value.trim() && !pendingImgs.length; }
 $("input").addEventListener("input", autosize);
 $("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
 $("send").onclick = send;
+$("attach").onclick = () => $("imgFile").click();
+$("imgFile").onchange = (e) => { for (const f of e.target.files) addImageFile(f); e.target.value = ""; };
+$("input").addEventListener("paste", (e) => {
+  const fs = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith("image/"));
+  if (fs.length && !$("attach").hidden) { e.preventDefault(); fs.forEach(addImageFile); }
+});
+$("box").addEventListener("dragover", (e) => { if (!$("attach").hidden) { e.preventDefault(); $("box").classList.add("drag"); } });
+$("box").addEventListener("dragleave", () => $("box").classList.remove("drag"));
+$("box").addEventListener("drop", (e) => {
+  $("box").classList.remove("drag");
+  const fs = [...(e.dataTransfer?.files || [])].filter((f) => f.type.startsWith("image/"));
+  if (fs.length) { e.preventDefault(); fs.forEach(addImageFile); }
+});
 $("newChat").onclick = () => { if (!busy) newChat(); };
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); if (!busy) newChat(); }
@@ -578,7 +667,7 @@ $("log").addEventListener("click", async (e) => {
   const c = current(), idx = Number(msg.dataset.idx), m = c.messages[idx];
   if (b.dataset.act === "copy") { await navigator.clipboard.writeText(m.role === "assistant" ? splitThink(m.content).answer.trim() : m.content); toast("Disalin"); }
   if (b.dataset.act === "regen") { c.messages = c.messages.slice(0, idx); saveChats(); generate(); }
-  if (b.dataset.act === "edit") { $("input").value = m.content; c.messages = c.messages.slice(0, idx); saveChats(); renderLog(); autosize(); $("input").focus(); }
+  if (b.dataset.act === "edit") { $("input").value = m.content; pendingImgs = m.images ? [...m.images] : []; renderThumbs(); c.messages = c.messages.slice(0, idx); saveChats(); renderLog(); autosize(); $("input").focus(); }
 });
 $("model").onchange = async () => {
   const v = $("model").value; if (!v || busy) return;
@@ -588,6 +677,7 @@ $("model").onchange = async () => {
     await api("/v1/chat/completions", { model: v, messages: [{ role: "user", content: "hi" }], max_tokens: 1, temperature: 0 });
     toast("Model aktif: " + v);
   } catch (e) { toast("Gagal ganti model: " + e.message); }
+  updateAttach();
   refreshHealth();
 };
 $("bake").onclick = async () => {
@@ -624,7 +714,7 @@ $("importFile").onchange = async (e) => {
     if (!Array.isArray(data)) throw new Error("format salah");
     const ok = data.filter((c) => c && typeof c.id === "string" && Array.isArray(c.messages))
       .map((c) => ({ id: c.id, title: String(c.title || "Impor"), created: c.created || Date.now(),
-        messages: c.messages.filter((m) => m && (m.role === "user" || m.role === "assistant")).map((m) => ({ role: m.role, content: String(m.content || "") })) }));
+        messages: c.messages.filter((m) => m && (m.role === "user" || m.role === "assistant")).map((m) => ({ role: m.role, content: String(m.content || ""), ...(m.nimg ? { nimg: Number(m.nimg) || 0 } : {}) })) }));
     const ids = new Set(chats.map((c) => c.id));
     chats = [...ok.filter((c) => !ids.has(c.id)), ...chats]; saveChats(); renderSide(); toast(`${ok.length} percakapan diimpor`);
   } catch (err) { toast("Impor gagal: " + err.message); }
