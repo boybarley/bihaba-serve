@@ -1011,3 +1011,9 @@ decode bergambar 1 tok/s di belakang (decode teks tetap unggul).
 Berikutnya (dari audit eksternal, disaring): (1) prefill attention teks flash kausal (hd 256), (2) cache sesi LRU
 multi-percakapan, (3) CI ringan di runner macOS (kompilasi shader + tes offline). Ditolak: .metallib prakompilasi —
 angka "cold" (±240 ms) sudah termasuk kompilasi shader (t0 di main.mm sebelum newLibraryWithSource).
+
+## 27. Prefill attention teks (1.8.1.dev1–)
+### 27.1 1.8.1.dev1: alat ukur — atribusi prefill setelah riwayat panjang
+`BIHABA_BENCH_PREFILL=1 BIHABA_BENCH_PFCTX=0,2048,4096,8192 bihaba-serve bench --max-seq 8704 …`: per konteks C, riwayat
+C token diprefill dulu (tidak diukur), lalu 512 token berikutnya diatribusi per kelompok kernel (kelompok dikosongkan →
+selisih waktu), plus waktu ekor 64 token dan porsi attention-nya. Dasar keputusan sebelum menulis kernel flash kausal.

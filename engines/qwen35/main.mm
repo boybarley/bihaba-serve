@@ -2209,37 +2209,64 @@ struct Qwen35Engine {
     }
 
     // ─── 1.7.0.dev12: atribusi waktu PREFILL per kelompok kernel (512 token, chunk = prefill_chunk) ───
+    // BIHABA_BENCH_PREFILL=1: atribusi prefill 512 token per kelompok kernel (kelompok dikosongkan → selisih waktu).
+    // 1.8.1.dev1: BIHABA_BENCH_PFCTX="0,2048,4096,8192" → 512 token itu diprefill SETELAH riwayat C token (tidak diukur),
+    // seperti ekor percakapan panjang; plus waktu ekor 64 token. Butuh --max-seq ≥ C + 512.
     void bench_prefill_attr() {
+        std::vector<int> ctxs = {0};
+        if (const char* cv = getenv("BIHABA_BENCH_PFCTX")) {
+            ctxs.clear();
+            for (const char* q = cv; *q; ) { ctxs.push_back(atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
+        }
+        const int vmax = std::min(vocab, 150000);
         std::vector<int32_t> pp(512);
-        for (size_t i = 0; i < pp.size(); ++i) pp[i] = int32_t((i * 7919u + 13u) % uint32_t(std::min(vocab, 150000)));
-        auto run = [&](int mode) {
-            double best = 1e30;
-            for (int it = 0; it < 2; ++it) {
-                reset_states(); ovh_mode = mode;
+        for (size_t i = 0; i < pp.size(); ++i) pp[i] = int32_t((i * 7919u + 13u) % uint32_t(vmax));
+        std::vector<int32_t> tail64(pp.begin(), pp.begin() + 64);
+        for (const int C : ctxs) {
+            if (C + 512 > max_seq) { printf("▸ Atribusi prefill: konteks %d dilewati (max_seq %d; pakai --max-seq %d)\n", C, max_seq, C + 512); continue; }
+            std::vector<int32_t> hist(size_t(std::max(C, 0)));
+            for (size_t i = 0; i < hist.size(); ++i) hist[i] = int32_t((i * 104729u + 7u) % uint32_t(vmax));
+            // riwayat C token (tidak diukur, jalur produksi), lalu bagian yang diukur dengan mode instrumen
+            auto prep = [&](int& pos) {
+                reset_states(); pos = 0; int32_t o = 0;
+                if (C > 0) prefill_range(hist, 0, hist.size(), pos, false, false, &o, nullptr, nullptr);
+            };
+            auto run = [&](int mode, const std::vector<int32_t>& seg) {
+                double best = 1e30;
+                for (int it = 0; it < 2; ++it) {
+                    int pos = 0; int32_t o = 0;
+                    prep(pos);
+                    ovh_mode = mode;
+                    const auto a = std::chrono::high_resolution_clock::now();
+                    prefill_range(seg, 0, seg.size(), pos, true, false, &o, nullptr, nullptr);
+                    best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - a).count());
+                    ovh_mode = 0;
+                }
+                reset_states();
+                return best;
+            };
+            long ng[G_N] = {0};
+            {   for (int g = 0; g < G_N; ++g) n_disp_grp[g] = 0;
                 int pos = 0; int32_t o = 0;
-                const auto a = std::chrono::high_resolution_clock::now();
+                prep(pos);
+                ovh_count = true;
                 prefill_range(pp, 0, pp.size(), pos, true, false, &o, nullptr, nullptr);
-                best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - a).count());
-                ovh_mode = 0;
+                ovh_count = false;
+                for (int g = 0; g < G_N; ++g) ng[g] = n_disp_grp[g];
+                reset_states(); }
+            const double a = run(0, pp), e = run(3, pp);
+            printf("▸ Atribusi prefill [%s] (512 tok setelah konteks %d, chunk %d): total %.1f ms = %.0f tok/s | tanpa barrier %.1f ms (barrier+drain %.0f%%)\n",
+                   is_moe ? "qwen35 MoE" : "qwen35 dense", C, prefill_chunk, a, 512000.0 / a, e, 100.0 * (a - e) / a);
+            for (int g = 0; g < G_N; ++g) {
+                if (ng[g] == 0) continue;
+                ovh_grp = g; const double f = run(4, pp); ovh_grp = -1;
+                printf("       %-13s %5ld disp : %8.1f ms (%3.0f%%)\n", G_NAMES[g], ng[g], a - f, 100.0 * (a - f) / a);
             }
-            reset_states();
-            return best;
-        };
-        long ng[G_N] = {0};
-        {   for (int g = 0; g < G_N; ++g) n_disp_grp[g] = 0;
-            reset_states(); ovh_count = true;
-            int pos = 0; int32_t o = 0;
-            prefill_range(pp, 0, pp.size(), pos, true, false, &o, nullptr, nullptr);
-            ovh_count = false;
-            for (int g = 0; g < G_N; ++g) ng[g] = n_disp_grp[g];
-            reset_states(); }
-        const double a = run(0), e = run(3);
-        printf("▸ Atribusi prefill [%s] (512 tok, chunk %d): total %.1f ms = %.0f tok/s | tanpa barrier %.1f ms (barrier+drain %.0f%%)\n",
-               is_moe ? "qwen35 MoE" : "qwen35 dense", prefill_chunk, a, 512000.0 / a, e, 100.0 * (a - e) / a);
-        for (int g = 0; g < G_N; ++g) {
-            if (ng[g] == 0) continue;
-            ovh_grp = g; const double f = run(4); ovh_grp = -1;
-            printf("       %-13s %5ld disp : %8.1f ms (%3.0f%%)\n", G_NAMES[g], ng[g], a - f, 100.0 * (a - f) / a);
+            if (C > 0) {
+                const double t = run(0, tail64);
+                ovh_grp = G_ATTN; const double ta = run(4, tail64); ovh_grp = -1;
+                printf("       ekor 64 token setelah %d: %.1f ms (attention %.1f ms = %.0f%%)\n", C, t, t - ta, 100.0 * (t - ta) / t);
+            }
         }
     }
 
