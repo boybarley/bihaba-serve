@@ -477,10 +477,6 @@ struct Qwen35Engine {
     id<MTLBuffer> b_logits=nil, b_out_tok=nil, b_top64_ids=nil, b_top64_vals=nil, b_top64_flag=nil;
 
     std::vector<id<MTLBuffer>> conv_states, dn_states, k_caches, v_caches;
-    // 1.7.6.dev1: buffer kedua state konvolusi (ping-pong) untuk conv1d yang digabung ke rekurensi M=1 (BIHABA_DN_FUSE=1)
-    std::vector<id<MTLBuffer>> conv_alt;
-    id<MTLComputePipelineState> pso_dn_m1_conv = nil;
-    bool dn_fuse = false;
     std::vector<id<MTLBuffer>> conv_hist, dn_hist_k, dn_hist_d, dn_hist_dec;
 
     int pending_dn_commit = 0;
@@ -1099,8 +1095,6 @@ struct Qwen35Engine {
         pso_conv1d_m1     = make_pso(dev, lib, "deltanet_conv1d_silu_m1", false, bf);
         pso_conv1d_spec   = make_pso(dev, lib, "deltanet_conv1d_silu_spec",false,bf);
         pso_dn_m1         = make_pso(dev, lib, "deltanet_recurrent_m1",   false, bf);
-        pso_dn_m1_conv    = make_pso(dev, lib, "deltanet_recurrent_m1_conv", false, bf);
-        if (const char* fv = getenv("BIHABA_DN_FUSE")) dn_fuse = atoi(fv) != 0;
         pso_dn_spec       = make_pso(dev, lib, "deltanet_recurrent_spec", false, bf);
         pso_commit_conv   = make_pso(dev, lib, "deltanet_commit_conv1d",  false, bf);
         pso_commit_dn     = make_pso(dev, lib, "deltanet_commit_state",   false, bf);
@@ -1190,7 +1184,7 @@ struct Qwen35Engine {
         b_part_ml    = mkbuf(size_t(MAX_M) * n_heads * ATTN_MAX_BLK * 2 * sizeof(float));
         b_part_o     = mkbuf(size_t(MAX_M) * n_heads * ATTN_MAX_BLK * head_dim * sizeof(float));
 
-        conv_states.resize(n_layers, nil); dn_states.resize(n_layers, nil); conv_alt.resize(n_layers, nil);
+        conv_states.resize(n_layers, nil); dn_states.resize(n_layers, nil);
         k_caches.resize(n_layers, nil);    v_caches.resize(n_layers, nil);
         conv_hist.resize(n_layers, nil);   dn_hist_k.resize(n_layers, nil);
         dn_hist_d.resize(n_layers, nil);   dn_hist_dec.resize(n_layers, nil);
@@ -1198,7 +1192,6 @@ struct Qwen35Engine {
         for (int i = 0; i < n_layers; ++i) {
             if (layers[i].type == 0) {
                 conv_states[i] = mkbuf(size_t(conv_k - 1) * size_t(qkv_lin_dim) * 2);
-                conv_alt[i]    = mkbuf(size_t(conv_k - 1) * size_t(qkv_lin_dim) * 2);
                 dn_states[i]   = mkbuf(size_t(lin_vh) * size_t(lin_vhd) * size_t(lin_khd) * sizeof(float));
                 conv_hist[i]   = mkbuf(size_t(MAX_M) * size_t(qkv_lin_dim) * 2);
                 dn_hist_k[i]   = mkbuf(size_t(MAX_M) * size_t(lin_vh) * size_t(lin_khd) * sizeof(float));
@@ -1560,25 +1553,6 @@ struct Qwen35Engine {
             bar(e);
 
             Conv1dParams cp{M, qkv_lin_dim, conv_k};
-            const bool fuse = dn_fuse && M == 1 && pso_dn_m1_conv && conv_alt[l] && conv_k == 4 && lin_khd <= 128 && lin_vhd <= 128
-                              && lin_kh > 0 && (lin_vh % lin_kh) == 0;
-            if (fuse) {
-                DeltaNetParams dp{M, lin_kh, lin_vh, lin_khd, lin_vhd, rms_eps};
-                const int C = qkv_lin_dim;
-                set_pso(e, pso_dn_m1_conv);
-                [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:b_z offset:0 atIndex:1];
-                [e setBuffer:b_a offset:0 atIndex:2];   [e setBuffer:b_b offset:0 atIndex:3];
-                [e setBuffer:L.A_log.buf offset:L.A_log.off atIndex:4]; [e setBuffer:L.dt_bias.buf offset:L.dt_bias.off atIndex:5];
-                [e setBuffer:L.dn_norm.buf offset:L.dn_norm.off atIndex:6]; [e setBuffer:dn_states[l] offset:0 atIndex:7];
-                [e setBuffer:b_dn_out offset:0 atIndex:8]; [e setBytes:&dp length:sizeof(dp) atIndex:9];
-                [e setBuffer:conv_states[l] offset:0 atIndex:10]; [e setBuffer:conv_alt[l] offset:0 atIndex:11];
-                [e setBuffer:L.conv_w.buf offset:L.conv_w.off atIndex:12]; [e setBytes:&C length:sizeof(C) atIndex:13];
-                [e dispatchThreadgroups:MTLSizeMake(lin_vh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                std::swap(conv_states[l], conv_alt[l]);   // urutan eksekusi GPU = urutan encode → state terbaru kini di conv_states[l]
-                bar(e);
-                enc_qmv(e, M, b_dn_out, L.out_p, b_x, true);
-                bar(e);
-            } else {
             if (prefill && M > 1) {
                 set_pso(e, pso_conv1d_prefill);
                 [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:conv_states[l] offset:0 atIndex:1];
@@ -1644,7 +1618,6 @@ struct Qwen35Engine {
 
             enc_qmv(e, M, b_dn_out, L.out_p, b_x, true);
             bar(e);
-            }
         } else {
             enc_full_qkv(e, M, l);
             bar(e);
@@ -1973,13 +1946,13 @@ struct Qwen35Engine {
             printf("       %-13s %4ld disp : %7.3f ms (%3.0f%%) | %.2f us/disp\n", G_NAMES[g], ng[g], ms,
                    a.gpu > 0 ? 100.0 * ms / a.gpu : 0.0, 1e3 * ms / double(ng[g]));
         }
-        // A/B decode 128 token untuk satu flag (token dibandingkan, terbaik dari 2 ronde)
-        auto ab_decode = [&](const char* nm, bool& flag) {
-            const bool saved = flag;
+        // 1.7.5: A/B decode 128 token — tidur (waitUntilCompleted) vs spin (token dibandingkan)
+        {
+            const bool ss = spin_wait;
             std::vector<int32_t> seq[2]; double tps[2] = {0, 0};
             for (int rnd = 0; rnd < 2; ++rnd)
             for (int v = 0; v < 2; ++v) {
-                flag = (v == 1); reset_states();
+                spin_wait = (v == 1); reset_states();
                 int32_t t = 9707; std::vector<int32_t> sq;
                 for (int i = 0; i < 4; ++i) run_step_m(&t, 1, i, &t, true, rp);
                 reset_states(); t = 9707;
@@ -1989,12 +1962,10 @@ struct Qwen35Engine {
                 seq[v] = sq;
             }
             int same = 0; while (same < 128 && seq[1][size_t(same)] == seq[0][size_t(same)]) same++;
-            printf("   decode A/B %s (128 tok, terbaik dari 2): mati %.2f | nyala %.2f tok/s (%+.1f%%, identik %d/128)\n",
-                   nm, tps[0], tps[1], 100.0 * (tps[1] / tps[0] - 1.0), same);
-            flag = saved; reset_states();
-        };
-        ab_decode("spin", spin_wait);
-        if (pso_dn_m1_conv) ab_decode("dn_fuse", dn_fuse);
+            printf("   decode A/B tunggu (128 tok, terbaik dari 2): tidur %.2f | spin %.2f tok/s (%+.1f%%, identik %d/128)\n",
+                   tps[0], tps[1], 100.0 * (tps[1] / tps[0] - 1.0), same);
+            spin_wait = ss; reset_states();
+        }
     }
 
     // ─── 1.7.0.dev5: microbench kernel M=1 pada tensor ASLI model (bandingkan dengan scripts/bench_mlx_kernels.py) ───

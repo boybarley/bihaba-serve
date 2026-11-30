@@ -755,11 +755,3 @@ Isi: spin-wait default (dev2). uji_semua stabil LULUS, jawaban identik acuan v1.
 Adu adil (3 ronde, median, bihaba vs MLX): 1.7B decode 149.2/133.7 (+11.6%), prefill 1385/1316 (+5.2%);
 9B 57.3/56.1 (+2.2%), 316/291.9 (+8.3%); 27B 19.0/18.4 (+3.1%, satu ronde bihaba 18.0 → rentang bertumpuk),
 91/82.8 (+9.9%); MoE top-8 94.0/71.0 (+32.5%), 561/548 (+2.5%). → 8/8 unggul menurut median, 7/8 tanpa tumpang rentang.
-
-## 24. Memperlebar jarak decode (1.7.6.dev1–)
-### 24.1 1.7.6.dev1: conv1d digabung ke rekurensi DeltaNet M=1 (opt-in `BIHABA_DN_FUSE=1`)
-Tiap TG (head v) menghitung konvolusi kanal miliknya (q,k head hk + v head hv) → 1 dispatch + 1 barrier per lapisan
-DeltaNet hilang (9B: 24 barrier/token × ±10 µs). Kanal q/k dipakai bersama `rep` TG → state konvolusi ping-pong:
-baca `conv_states[l]`, tulis `conv_alt[l]` (q/k hanya oleh TG hv % rep == 0), host menukar pointer setelah encode.
-Semua salinan/snapshot state memakai isi buffer setelah GPU selesai → aman. Hasil konvolusi dibulatkan ke half
-seperti kernel lama → diharapkan bit-identik. A/B: `BIHABA_BENCH_OVERHEAD=1` baris "decode A/B dn_fuse".
