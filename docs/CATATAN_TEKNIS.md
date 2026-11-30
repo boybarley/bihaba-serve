@@ -762,3 +762,12 @@ Ide: tiap TG menghitung konvolusi kanal miliknya, state konvolusi ping-pong (bac
 menukar pointer) → 24 dispatch + 24 barrier/token hilang di 9B. Hasil: 57.44 → 57.56 tok/s (+0.2%, identik 128/128).
 Kesimpulan: biaya barrier+drain decode (±2.6 ms/token) didominasi DRAIN kernel matvec besar (ekor gelombang TG),
 bukan barrier di antara kernel kecil. Menghapus barrier kecil tidak sepadan dengan kerumitan ping-pong.
+
+## 25. Vision (1.7.6.dev3–)
+Ketiga model uji membawa vision tower (333 tensor `vision_tower.*`, bf16, tidak dikuantisasi): ViT 27 blok, hidden 1152,
+16 head (head_dim 72), MLP 4304 GELU-tanh, LayerNorm+bias, patch 16, temporal 2, pos-embed dipelajari 2304 (48×48,
+diinterpolasi), merge 2×2 → out_hidden (9B 4096, MoE 2048, 27B 5120), deepstack kosong. Decoder: MRoPE interleaved,
+section [11, 11, 10] di 64 dim rotary; untuk token teks (t = h = w = pos) identik dengan RoPE 1D → jalur teks tetap bit-identik.
+Rencana: (1) decode gambar via ImageIO/CoreGraphics di engine (tanpa dependensi), (2) ViT di Metal (GEMM fp16 non-kuantisasi,
+attention non-kausal hd 72, LayerNorm+bias, GELU-tanh, RoPE 2D), (3) merger + sisip embedding + MRoPE, (4) API image_url +
+Web Console, (5) kelas "vision" di uji_semua. Acuan emas: mlx-vlm (`scripts/acuan_vision.py`, venv terpisah ~/vlm-env).
