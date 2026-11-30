@@ -964,3 +964,14 @@ dengan GPF 0; ViT 870 ms (mlx-vlm 794).
 - `BIHABA_VIS_GPF` default 1 (0 → tanpa prefetch).
 - Epilog vis_gemm64 (bias, GELU, residual) langsung dari elemen register fragmen (tata letak sama dengan vis_flash_r);
   hilang 16× (simpan 8×8 ke threadgroup + 2 simdgroup_barrier) per simdgroup. Nilai akumulator sama → identik bit.
+
+Hasil dev19 (9B): identik bit dengan dev18 GPF 1; qkv 156 (4.23 TF), proj 52 (4.24), fc1 223 (3.69), fc2 191 (4.31),
+atensi 213 (5.52); ViT 864 ms. uji_semua LULUS SEMUA. banding_vision: ViT 209/191 dan 862/794 ms; TTFT 953/1321 dan
+3452/3719 ms (menang 28% / 7%); decode 55/57 dan 54/54.
+Pola: GEMM ber-K pendek (qkv, fc1: K 1152) lebih lambat dari fc2 (K 4304) → biaya tetap per TG terasa.
+
+### 25.16 1.7.6.dev20 (uji): `vis_gemm128` — ubin 128 token × 64 fitur (`BIHABA_VIS_G128=1`)
+
+8 simdgroup 4×2 (masing-masing 32×32 seperti vis_gemm64), 256 thread, BK 32, threadgroup 15 KB, prefetch + epilog
+register. Tiap ubin bobot dipakai 128 token → separuh muatan bobot per FLOP dan separuh jumlah TG. Urutan akumulasi
+per elemen tetap (k naik per 8) → harus identik bit dengan vis_gemm64.
