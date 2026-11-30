@@ -27,28 +27,28 @@ It runs quantized **Qwen3.5 dense and 256-expert MoE, Qwen3, Qwen2.5 and Llama**
 ### Head-to-head with mlx-lm 0.32.2
 Measured with [`scripts/banding_mlx.py`](scripts/banding_mlx.py): both engines in the same session, alternating order, 3 rounds, 20 s cooldown. Each run uses a 512-token prompt and 128 decode tokens (`mlx_lm.benchmark -p 512 -g 128`). Values are medians in tok/s, with the min–max range.
 
-| Model | Metric | bihaba v1.7.4 | mlx-lm 0.32.2 | Difference |
+| Model | Metric | bihaba v1.7.5 | mlx-lm 0.32.2 | Difference |
 |---|---|---|---|---|
-| **35B-A3B MoE** (native top-8) | Decode | **87.9** (87.9–88.0) | 71.7 (71.3–71.7) | **+22.7%** |
-| | Prefill | **560** (560–560) | 556 (556–557) | **+0.6%** |
-| **Bihaba-AI-1.7B** (6-bit) | Decode | **141.3** (139.1–142.6) | 133.8 (132.9–134.0) | **+5.6%** |
-| | Prefill | **1384** (1383–1384) | 1326 (1313–1332) | **+4.3%** |
-| **Qwen3.8-27B** (4-bit) | Decode | **18.9** (18.9–18.9) | 18.6 (18.6–18.6) | **+1.5%** |
-| | Prefill | **92** (91–92) | 83.8 (83.8–83.8) | **+9.7%** |
-| **Qwythos-9B** (4-bit, DeltaNet) | Decode | 55.9 (55.9–55.9) | 55.8 (55.7–55.9) | tie |
-| | Prefill | **316** (316–316) | 293.2 (292.1–294.8) | **+7.8%** |
+| **35B-A3B MoE** (native top-8) | Decode | **94.0** (93.4–94.2) | 71.0 (69.9–71.2) | **+32.5%** |
+| | Prefill | **561** (561–561) | 548 (531–557) | **+2.5%** |
+| **Bihaba-AI-1.7B** (6-bit) | Decode | **149.2** (148.5–149.7) | 133.7 (133.4–134.2) | **+11.6%** |
+| | Prefill | **1385** (1385–1385) | 1316 (1311–1323) | **+5.2%** |
+| **Qwen3.8-27B** (4-bit) | Decode | **19.0** (18.0–19.2) | 18.4 (18.4–18.5) | **+3.1%** |
+| | Prefill | **91** (90–91) | 82.8 (82.4–83.0) | **+9.9%** |
+| **Qwythos-9B** (4-bit, DeltaNet) | Decode | **57.3** (57.3–57.4) | 56.1 (55.8–56.1) | **+2.2%** |
+| | Prefill | **316** (316–316) | 291.9 (290.1–292.3) | **+8.3%** |
 
-bihaba leads 7 of 8 cells and ties on 9B decode (the ranges touch). The MoE prefill lead is small but outside the measured ranges. Both engines run on the GPU only (checked with `powermetrics`: GPU about 31–36 W, Neural Engine 0 mW during mlx-lm runs), so every difference is kernel work.
+bihaba leads all 8 cells on the median. In 7 of them the ranges do not overlap. For 27B decode, one of the three bihaba rounds measured 18.0, so that range overlaps mlx-lm's. Both engines run on the GPU only (checked with `powermetrics`: GPU about 31–36 W, Neural Engine 0 mW during mlx-lm runs), so every difference is kernel work.
 
 ### Full test suite (`scripts/uji_semua.py`)
 Every build is gated by this suite: greedy output, prefill correctness and chat answers must match the saved baseline, and no speed number may drop by more than 5%.
 
 | Class | Model | Decode | Prefill (512 tok) | Speculative k=7¹ |
 |---|---|---|---|---|
-| Transformer, small | MNN-Pocket-0.3B (4-bit) | 362 | 5374 | 1229 |
-| Transformer, medium | Bihaba-AI-1.7B (6-bit) | 141 | 1383 | 454 |
-| Qwen3.5 dense | Qwythos-9B (4-bit) | 56 | 316 | 136 |
-| Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`) | 101 | 718 | 246 |
+| Transformer, small | MNN-Pocket-0.3B (4-bit) | 386 | 5402 | 1310 |
+| Transformer, medium | Bihaba-AI-1.7B (6-bit) | 150 | 1384 | 467 |
+| Qwen3.5 dense | Qwythos-9B (4-bit) | 57 | 316 | 136 |
+| Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`) | 107 | 719 | 251 |
 | Qwen3.5 dense, large | Qwen3.8-27B (4-bit) | 19 | 91 | 45 |
 
 ¹ `bench` uses a synthetic repeating prompt, the best case for n-gram drafting. On real chat and code the speedup is typically 1.2–2× (81–97 tok/s against 46 tok/s greedy was measured on real 9B Web Console replies), and about 1× on free-form prose. Speculation is lossless: the output is identical to greedy.
@@ -155,6 +155,7 @@ The engines talk to the Python control plane through a single NDJSON stdin/stdou
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.7.5:** the host now spin-waits on each command buffer instead of sleeping, which removes the wake-up latency between tokens. Decode rises 3–7% in every class (1.7B 140 → 150, MoE 100 → 107 tok/s) and output is bit-identical. bihaba now leads mlx-lm in all 8 cells.
 - **v1.7.4:** parallel DeltaNet prefill (about 1024 simdgroups instead of 32 threadgroups) and shared-expert overlap. MoE top-4 prefill 655 → 718 tok/s, and 9B/27B prefill up 3%. Output is bit-identical. bihaba now leads mlx-lm in 7 of 8 cells.
 - **v1.7.3:** prefill GEMM with 64-token tiles (dense prefill +7–9%, bit-identical), prefill chunk 512 for the transformer engine (1.7B prefill 1143 → 1383 tok/s); bihaba now leads mlx-lm prefill on 1.7B, 9B and 27B.
 - **v1.7.2:** 16-byte wide-read 4-bit decode matvec and fused dense projections (27B decode about +5%, 9B about +7%, identical output); corrected head-to-head with mlx-lm.

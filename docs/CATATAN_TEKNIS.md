@@ -749,3 +749,9 @@ commit awal+spin 57.60; semua identik 128/128. Commit awal ≈ noise → dibuang
 ### 22.1 1.7.5.dev2: spin-wait default di KEDUA engine (`BIHABA_SPIN_WAIT=0` → waitUntilCompleted)
 Biaya: satu core CPU sibuk (polling + `yield`) selama command buffer berjalan. Wajar untuk server inferensi;
 matikan dengan env di laptop bila daya baterai lebih penting.
+
+## 23. Rilis v1.7.5 (2026-11-30)
+Isi: spin-wait default (dev2). uji_semua stabil LULUS, jawaban identik acuan v1.7.4.
+Adu adil (3 ronde, median, bihaba vs MLX): 1.7B decode 149.2/133.7 (+11.6%), prefill 1385/1316 (+5.2%);
+9B 57.3/56.1 (+2.2%), 316/291.9 (+8.3%); 27B 19.0/18.4 (+3.1%, satu ronde bihaba 18.0 → rentang bertumpuk),
+91/82.8 (+9.9%); MoE top-8 94.0/71.0 (+32.5%), 561/548 (+2.5%). → 8/8 unggul menurut median, 7/8 tanpa tumpang rentang.

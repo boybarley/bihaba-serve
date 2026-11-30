@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.7.5
+All 5 test classes pass `scripts/uji_semua.py`, and answers are identical to the v1.7.4 baseline in every class.
+
+| Model | Decode v1.7.4 | **Decode v1.7.5** | mlx-lm 0.32.2 (alternating, same session) |
+|---|---|---|---|
+| Bihaba-AI-1.7B (6-bit) | 141.3 | **149.2** | 133.7 |
+| Qwythos-9B (4-bit) | 55.9 | **57.3** | 56.1 |
+| Qwen3.8-27B (4-bit) | 18.9 | **19.0** | 18.4 |
+| 35B-A3B MoE, native top-8 | 87.9 | **94.0** | 71.0 |
+
+- **Spin-wait instead of `waitUntilCompleted`.** The host polls the command buffer status (with an ARM `yield`) instead of sleeping until Metal wakes it. Fase 0 on 9B measured a 0.54 ms gap per token between GPU time and wall time. Most of that was wake-up latency, and it is now gone. This applies to both engines. Kernels and their order are unchanged, so output is bit-identical. The cost is one busy CPU core while a command buffer runs; disable with `BIHABA_SPIN_WAIT=0` (for example on battery).
+- An early-commit variant was tried and dropped: it split each token's command buffer in two so the GPU could start while the CPU was still encoding, but gained only 0.1%.
+
 ## v1.7.4
 All 5 test classes pass `scripts/uji_semua.py`, and answers are identical to the v1.7.3 baseline in every class.
 
