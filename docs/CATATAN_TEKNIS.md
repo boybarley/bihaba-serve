@@ -755,3 +755,10 @@ Isi: spin-wait default (dev2). uji_semua stabil LULUS, jawaban identik acuan v1.
 Adu adil (3 ronde, median, bihaba vs MLX): 1.7B decode 149.2/133.7 (+11.6%), prefill 1385/1316 (+5.2%);
 9B 57.3/56.1 (+2.2%), 316/291.9 (+8.3%); 27B 19.0/18.4 (+3.1%, satu ronde bihaba 18.0 → rentang bertumpuk),
 91/82.8 (+9.9%); MoE top-8 94.0/71.0 (+32.5%), 561/548 (+2.5%). → 8/8 unggul menurut median, 7/8 tanpa tumpang rentang.
+
+## 24. Memperlebar jarak decode
+### 24.1 1.7.6.dev1: conv1d digabung ke rekurensi DeltaNet M=1 — NETRAL, dibuang (dev2)
+Ide: tiap TG menghitung konvolusi kanal miliknya, state konvolusi ping-pong (baca lama, tulis buffer kedua, host
+menukar pointer) → 24 dispatch + 24 barrier/token hilang di 9B. Hasil: 57.44 → 57.56 tok/s (+0.2%, identik 128/128).
+Kesimpulan: biaya barrier+drain decode (±2.6 ms/token) didominasi DRAIN kernel matvec besar (ekor gelombang TG),
+bukan barrier di antara kernel kecil. Menghapus barrier kecil tidak sepadan dengan kerumitan ping-pong.
