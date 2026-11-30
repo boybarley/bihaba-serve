@@ -1578,6 +1578,92 @@ kernel void deltanet_recurrent_m1(
     }
 }
 
+// ─── 1.7.6.dev1: decode M=1 — conv1d+SiLU digabung ke rekurensi DeltaNet (opt-in BIHABA_DN_FUSE=1) ───
+// Tiap TG (head v) menghitung sendiri konvolusi kanal yang dibutuhkannya (q,k head hk + v head hv): satu dispatch
+// dan satu barrier per lapisan DeltaNet hilang. State konvolusi dibaca dari cs_old, ditulis ke cs_new (host menukar
+// pointer setelah encode) → tidak ada balapan antar-TG yang berbagi kanal q/k: kanal q/k ditulis hanya oleh TG
+// hv % rep == 0. Hasil konvolusi dibulatkan ke half seperti kernel lama (yang menulis ke qkv) → bit-identik.
+inline float dn_conv_ch(device const half* qkv, device const half* cs_old, device half* cs_new,
+                        device const half* conv_w, int C, int c, bool wr) {
+    const float s0 = float(cs_old[0 * C + c]);
+    const float s1 = float(cs_old[1 * C + c]);
+    const float s2 = float(cs_old[2 * C + c]);
+    const float x  = float(qkv[c]);
+    const float y  = s0 * float(conv_w[c * 4 + 0]) + s1 * float(conv_w[c * 4 + 1])
+                   + s2 * float(conv_w[c * 4 + 2]) + x  * float(conv_w[c * 4 + 3]);
+    if (wr) { cs_new[0 * C + c] = half(s1); cs_new[1 * C + c] = half(s2); cs_new[2 * C + c] = half(x); }
+    return float(half(y / (1.0f + exp(-y))));
+}
+
+kernel void deltanet_recurrent_m1_conv(
+    device const half* qkv [[buffer(0)]], device const half* z_buf [[buffer(1)]],
+    device const half* a_buf [[buffer(2)]], device const half* b_buf [[buffer(3)]],
+    device const float* A_log [[buffer(4)]], device const float* dt_bias [[buffer(5)]],
+    device const half* norm_w [[buffer(6)]], device float* S_state [[buffer(7)]],
+    device half* out [[buffer(8)]], constant DeltaNetParams& p [[buffer(9)]],
+    device const half* cs_old [[buffer(10)]], device half* cs_new [[buffer(11)]], device const half* conv_w [[buffer(12)]],
+    constant int& C [[buffer(13)]],
+    uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int hv = int(tg_x);
+    if (hv >= p.n_vh) return;
+    const int rep = p.n_vh / p.n_kh, hk = hv / rep, k_dim = p.n_kh * p.k_hd;
+    const bool own_qk = (hv % rep) == 0;
+
+    threadgroup float q_s[128], k_s[128], y_s[128], v_s[128], sm_ss[8];
+
+    float qv_t = 0.0f, kv_t = 0.0f;
+    if (int(tid) < p.k_hd) {
+        qv_t = dn_conv_ch(qkv, cs_old, cs_new, conv_w, C, hk * p.k_hd + int(tid), own_qk);
+        kv_t = dn_conv_ch(qkv, cs_old, cs_new, conv_w, C, k_dim + hk * p.k_hd + int(tid), own_qk);
+    }
+    if (int(tid) < p.v_hd) v_s[tid] = dn_conv_ch(qkv, cs_old, cs_new, conv_w, C, 2 * k_dim + hv * p.v_hd + int(tid), true);
+    float q_ss = simd_sum(qv_t * qv_t), k_ss = simd_sum(kv_t * kv_t);
+    if (lane == 0) sm_ss[sg] = q_ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float q_inv = rsqrt(sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3] + 1e-6f) * rsqrt(float(p.k_hd));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) sm_ss[sg] = k_ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float k_inv = rsqrt(sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3] + 1e-6f);
+    if (int(tid) < p.k_hd) { q_s[tid] = qv_t * q_inv; k_s[tid] = kv_t * k_inv; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float sp_in = float(a_buf[hv]) + dt_bias[hv];
+    const float sp    = (sp_in > 20.0f) ? sp_in : log(1.0f + exp(sp_in));
+    const float decay = exp(-exp(A_log[hv]) * sp);
+    const float beta  = 1.0f / (1.0f + exp(-float(b_buf[hv])));
+
+    const int col4 = int(lane) * 4;
+    const float4 q_vec = float4(q_s[col4], q_s[col4+1], q_s[col4+2], q_s[col4+3]);
+    const float4 k_vec = float4(k_s[col4], k_s[col4+1], k_s[col4+2], k_s[col4+3]);
+    device float4* S_head = (device float4*)(S_state + ulong(hv) * ulong(p.v_hd * p.k_hd));
+    const int stride4 = p.k_hd >> 2;
+
+    for (int vi = int(sg); vi < p.v_hd; vi += 8) {
+        device float4* s_row = S_head + vi * stride4;
+        float4 sv = s_row[lane] * decay;
+        const float v_pred = simd_sum(dot(sv, k_vec));
+        const float delta  = beta * (v_s[vi] - v_pred);
+        sv = fma(float4(delta), k_vec, sv);
+        s_row[lane] = sv;
+        const float yv = simd_sum(dot(sv, q_vec));
+        if (lane == 0) y_s[vi] = yv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float yv_t = (int(tid) < p.v_hd) ? y_s[tid] : 0.0f;
+    float y_ss = simd_sum(yv_t * yv_t);
+    if (lane == 0) sm_ss[sg] = y_ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float y_inv = rsqrt((sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3]) / float(p.v_hd) + p.eps);
+    if (int(tid) < p.v_hd) {
+        const float zv = float(z_buf[hv * p.v_hd + int(tid)]);
+        out[hv * p.v_hd + int(tid)] = half((yv_t * y_inv * float(norm_w[tid])) * (zv / (1.0f + exp(-zv))));
+    }
+}
+
 kernel void deltanet_recurrent_spec(
     device const half* qkv [[buffer(0)]], device const half* z_buf [[buffer(1)]],
     device const half* a_buf [[buffer(2)]], device const half* b_buf [[buffer(3)]],
