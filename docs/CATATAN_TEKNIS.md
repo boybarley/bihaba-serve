@@ -735,3 +735,11 @@ Isi: moe_overlap (dev4), dn_scan (dev6), bench_mlx_moe (dev1). uji_semua stabil 
 Adu adil `banding_mlx.py` (3 ronde, median): 1.7B decode +5.6% / prefill +4.3%; 9B decode seri (55.9 vs 55.8, rentang
 bersentuhan) / prefill +7.8%; 27B decode +1.5% / prefill +9.7%; MoE top-8 decode +22.7% / prefill +0.6% (560 vs 556,
 rentang tidak bertumpuk). → 7/8 unggul, 1 seri. Sisa: decode 9B.
+
+## 22. Decode 9B (1.7.5.dev1–)
+Fase 0 di 9B (v1.7.4): GPU 17.227 ms, total 17.765 ms/token; celah total-GPU 0.538 ms (encode CPU 0.160 ms);
+barrier+drain nyata 2.587 ms (15%, 259 barrier × ±10 µs); proyeksi 7.7 ms, swiglu 5.9 ms, lm_head 1.57 ms, deltanet 0.35 ms.
+1.7.5.dev1 (opt-in, bit-identik): `BIHABA_EARLY_COMMIT=1` — command buffer dipecah di tengah lapisan, paruh pertama
+di-commit sebelum paruh kedua di-encode (encode CPU tumpang-tindih dengan GPU, GPU mulai lebih awal);
+`BIHABA_SPIN_WAIT=1` — tunggu dengan polling status (yield) alih-alih waitUntilCompleted (latensi bangun).
+A/B di akhir `BIHABA_BENCH_OVERHEAD=1`.
