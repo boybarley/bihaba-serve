@@ -461,7 +461,8 @@ struct Qwen35Engine {
     // plen = panjang prompt (setelah ekspansi token gambar); pos3 = posisi (t,h,w) tiap token prompt (get_rope_index);
     // token ke-s ≥ plen (hasil generate) memakai s + delta. spans: baris embedding gambar → posisi token pad.
     struct VisSpan { int start, count, row0; };
-    struct VisCtx { bool active = false; int plen = 0, delta = 0; std::vector<int32_t> pos3; std::vector<VisSpan> spans; id<MTLBuffer> emb = nil; };
+    struct VisCtx { bool active = false; int plen = 0, delta = 0; std::vector<int32_t> pos3; std::vector<VisSpan> spans;
+                    std::vector<std::string> paths; id<MTLBuffer> emb = nil; };
     VisCtx vis;
     int mr_hlim = 0, mr_wlim = 0;          // dari mrope_section [t, h, w]: 3·h dan 3·w (dibatasi half_r)
     id<MTLBuffer> b_mpos = nil;            // [MAX_P, 3] int32
@@ -2660,6 +2661,7 @@ static bool vis_prepare(Qwen35Engine& eng, VisionTower& vt, const std::string& m
         const VisEmbCache& ce = *embs[size_t(k++)];
         const int cnt = ce.gh2 * ce.gw2;
         vx.spans.push_back({int(ex.size()), cnt, row});
+        vx.paths.push_back(paths[size_t(k - 1)]);
         for (int j = 0; j < cnt; ++j) { ex.push_back(img_tok); pos3.insert(pos3.end(), {cur, cur + j / ce.gw2, cur + j % ce.gw2}); }
         cur += std::max(ce.gh2, ce.gw2);
         row += cnt;
@@ -3105,6 +3107,7 @@ int main(int argc, char** argv) {
                 if (mt < 1) mt = 1;
                 // ── vision: "images": [path, ...] (satu token pad per gambar di prompt_ids) ──
                 double vit_ms = 0.0;
+                bool vis_compat = false;
                 NSArray* imgs = req[@"images"];
                 const bool has_img = [imgs isKindOfClass:[NSArray class]] && imgs.count > 0;
                 if (has_img) {
@@ -3115,7 +3118,14 @@ int main(int argc, char** argv) {
                     }
                     std::vector<std::string> paths;
                     for (NSString* pth in imgs) if ([pth isKindOfClass:[NSString class]]) paths.push_back([pth UTF8String]);
+                    const Qwen35Engine::VisCtx prev = eng.vis;
                     if (verr.empty() && vtower) vis_prepare(eng, *vtower, model_path, pids, paths, img_tok, verr, &vit_ms);
+                    // State boleh dipakai ulang hanya bila semua gambar di state lama identik (path = hash isi) di posisi sama
+                    // → giliran lanjutan percakapan bergambar tidak mem-prefill ulang seluruh riwayat.
+                    vis_compat = verr.empty() && vis_tainted && prev.active && prev.spans.size() <= eng.vis.spans.size();
+                    for (size_t q = 0; vis_compat && q < prev.spans.size(); ++q)
+                        vis_compat = prev.spans[q].start == eng.vis.spans[q].start && prev.spans[q].count == eng.vis.spans[q].count
+                                     && prev.paths[q] == eng.vis.paths[q];
                     if (!verr.empty()) {
                         NSString* em = [NSString stringWithUTF8String:("vision: " + verr).c_str()];
                         NSData* ej = [NSJSONSerialization dataWithJSONObject:@{@"done": @YES, @"error": em, @"tokens": @0} options:0 error:nil];
@@ -3124,7 +3134,7 @@ int main(int argc, char** argv) {
                         eng.vis = Qwen35Engine::VisCtx{};
                         continue;
                     }
-                    eng.ckpt_clear(); eng.reset_states();          // prefix di cache bisa berisi gambar lain
+                    if (!vis_compat) { eng.ckpt_clear(); eng.reset_states(); }   // gambar lain / percakapan lain → mulai bersih
                     prefix_len = 0;
                     vis_tainted = true;
                 } else if (vis_tainted) {
@@ -3160,9 +3170,9 @@ int main(int argc, char** argv) {
                 SpecStats st = generate_adaptive(eng, pids, prefix_len, mt, sp_k, sc, cost, true);
                 int n_dec = std::max(0, int(st.tokens.size()) - 1);
                 double tps = (st.decode_ms > 0.0) ? (n_dec * 1000.0 / st.decode_ms) : 0.0;
-                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"vit_ms\":%.1f,\"prompt_toks\":%zu}\n",
+                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"vit_ms\":%.1f,\"prompt_toks\":%zu,\"vis_reuse\":%s}\n",
                        n_dec, st.decode_ms, st.prefill_ms, st.reused, eng.ram_snap.pos, tps, double(n_dec) / std::max(st.steps, 1),
-                       eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6, vit_ms, pids.size());
+                       eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6, vit_ms, pids.size(), vis_compat ? "true" : "false");
                 fflush(stdout);
             }
         }

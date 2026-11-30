@@ -874,3 +874,11 @@ triangle"). Kesimpulan: seri numerik fp16 (bihaba) vs bf16 (mlx-vlm) yang diperb
 9B identik penuh → dipakai sebagai penjaga regresi.
 ### 25.8 1.7.6.dev12: baris "vision (9B + gambar)" di uji_semua
 Bila acuan ~/bihaba-acuan/vision/<9B>/ref.json ada: `cek_vision_gen.py` harus "✓ IDENTIK", selain itu build GAGAL.
+
+### 25.9 1.7.6.dev13: giliran lanjutan percakapan bergambar memakai ulang state
+Laporan pengguna (Web Console, 9B): setelah gambar pertama, tiap giliran TTFT 9.3 s — dev9 me-reset engine & mematikan
+cache sesi untuk SETIAP permintaan bergambar → seluruh riwayat (± 768 token gambar foto 1024 px + jawaban) di-prefill ulang.
+Perbaikan: engine menyimpan path (= sha1 isi) tiap span gambar; state lama dipakai ulang bila semua gambarnya identik di
+posisi yang sama (`vis_reuse` di balasan done), selain itu reset. Python: kunci sesi memuat hash tiap gambar → giliran lanjutan
+mengirim id persis giliran lalu + ekor (seperti chat teks); templat ekor ikut merender placeholder gambar.
+`cek_vision_api.py` langkah 3b: giliran lanjutan harus dipakai ulang (> 200 token).

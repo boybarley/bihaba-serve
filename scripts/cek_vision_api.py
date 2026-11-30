@@ -77,6 +77,13 @@ def main() -> int:
         c = t2 == t1 and s2.get("vit_ms", 1) < 1.0
         ok &= c
         print(f"3. giliran ulang, gambar sama: {'✓' if c else '✗'} ViT {s2.get('vit_ms', 0):.1f} ms (cache), jawaban {'sama' if t2 == t1 else 'BEDA'}")
+        # 3b. giliran lanjutan percakapan bergambar (riwayat + pertanyaan baru) → state dipakai ulang, prefill kecil
+        conv = msgs + [{"role": "assistant", "content": t2}, {"role": "user", "content": "Ada berapa bentuk geometris?"}]
+        t4, s4 = run(d, conv, n=32)
+        reuse = bool(s4.get("vis_reuse")) and s4.get("reused", 0) > 200
+        ok &= t4 is not None and reuse
+        print(f"3b. giliran lanjutan: {'✓' if reuse else '✗'} dipakai ulang {s4.get('reused', 0)} dari {s4.get('prompt_tokens')} token | "
+              f"prefill {s4.get('prefill_ms', 0):.0f} ms | sesi Python {'kena' if s4.get('session_hit') else 'tidak'}")
         t3, s3 = run(d, [{"role": "user", "content": "Sebutkan tiga warna primer."}], n=32)
         ok &= t3 is not None
         print(f"4. teks saja sesudah gambar: {'✓' if t3 else '✗'} {(t3 or s3.get('error', ''))[:100]!r}")

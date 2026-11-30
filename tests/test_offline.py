@@ -630,6 +630,15 @@ class TestVision(unittest.TestCase):
             else:
                 os.environ["BIHABA_SHADER_DIR"] = old
 
+    def test_session_key_includes_image_identity(self):
+        import bihaba_serve.daemon as dm
+        a = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                                          {"type": "text", "text": "apa ini?"}]}]
+        b = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}},
+                                          {"type": "text", "text": "apa ini?"}]}]
+        self.assertNotEqual(dm._msg_key(a), dm._msg_key(b))   # teks sama, gambar beda → bukan sesi yang sama
+        self.assertEqual(dm._msg_key(a), dm._msg_key([dict(a[0])]))
+
     def test_collect_and_materialize(self):
         import bihaba_serve.daemon as dm
         url = "data:image/png;base64," + self.PNG_1x1

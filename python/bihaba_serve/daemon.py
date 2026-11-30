@@ -82,6 +82,12 @@ def _msg_key(messages: list[dict]) -> list[tuple[str, str]]:
     for m in messages:
         role = m.get("role", "user")
         text = _flatten_content(m.get("content", ""))
+        try:   # identitas gambar ikut kunci sesi: teks sama + gambar beda ≠ giliran yang sama
+            imgs = collect_image_refs([m])
+        except ValueError:
+            imgs = []
+        if imgs:
+            text += "".join(f"\x00img:{hashlib.sha1(u.encode()).hexdigest()}" for u in imgs)
         out.append((role, _norm_assistant(text) if role == "assistant" else text))
     return out
 
@@ -408,7 +414,7 @@ class EngineDaemon:
         if not (s and len(key) > len(s["key"]) and key[:len(s["key"])] == s["key"]):
             return None
         _, tail = format_messages(messages[len(s["key"]):], template=self.tok.template,
-                                  enable_thinking=self.enable_thinking)
+                                  enable_thinking=self.enable_thinking, vision=s.get("vision", False))
         return s["ids"] + self.tok.encode_raw("\n" + tail), s["prefix_len"]
 
     def stream_tokens(self, messages: list[dict], **kwargs):
@@ -424,7 +430,7 @@ class EngineDaemon:
             return
         if images:
             kwargs["images"] = images
-        use_sess = self.session_cache and chatml and not self.enable_thinking and not images
+        use_sess = self.session_cache and chatml and not self.enable_thinking
         key = _msg_key(messages) if use_sess else []
         hit = self._session_prompt(messages, key) if use_sess else None
         if hit:
@@ -452,7 +458,8 @@ class EngineDaemon:
                 # Engine menyimpan prompt + raw[:-1] (token terakhir belum jadi input). Giliran berikut diawali
                 # <|im_end|> → id sesi = prompt + raw + <|im_end|>, selalu memuat state engine sebagai prefix.
                 self._sess = {"key": key + [("assistant", _norm_assistant("".join(text)))],
-                              "ids": prompt_ids + raw + [self._im_end], "prefix_len": prefix_len}
+                              "ids": prompt_ids + raw + [self._im_end], "prefix_len": prefix_len,
+                              "vision": bool(images) or bool(getattr(self, "info", None) and self.info.vision)}
             if "stats" in ev:
                 ev["stats"]["session_hit"] = bool(hit)
             yield ev
