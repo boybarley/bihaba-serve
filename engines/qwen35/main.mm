@@ -2569,6 +2569,8 @@ static SpecStats generate_adaptive(
     return st;
 }
 
+#include "vision.h"
+
 int main(int argc, char** argv) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     {   // SA_RESTART: read() stdin & write() stdout yang terinterupsi dilanjutkan, bukan gagal EINTR
@@ -2603,6 +2605,22 @@ int main(int argc, char** argv) {
                 prefill_chunk = std::min(int(Qwen35Engine::MAX_P), std::max(1, atoi(argv[++i])));
         }
         if (req_max_seq < 64) { fprintf(stderr, "--max-seq minimal 64\n"); return 1; }
+        // 1.7.6.dev6 — vision V1: preprocessing saja (tanpa memuat model), untuk dicek terhadap acuan mlx-vlm
+        //   bihaba-qwen35 <model_dir> --vision-pre <gambar> <keluaran.f32>
+        for (int i = 2; i + 2 < argc; ++i) if (strcmp(argv[i], "--vision-pre") == 0) {
+            VisionPreCfg vc; vision_read_cfg(model_path, vc);
+            VisionPreOut vo; std::string err;
+            auto t0 = std::chrono::high_resolution_clock::now();
+            if (!vision_preprocess(argv[i + 1], vc, vo, err)) { fprintf(stderr, "vision: %s\n", err.c_str()); return 1; }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+            FILE* f = fopen(argv[i + 2], "wb");
+            if (!f) { fprintf(stderr, "vision: tidak bisa menulis %s\n", argv[i + 2]); return 1; }
+            fwrite(vo.pix.data(), sizeof(float), vo.pix.size(), f); fclose(f);
+            printf("▸ vision-pre: %dx%d → %dx%d | grid_thw [%d, %d, %d] | pixel_values [%zu, %d] | %.1f ms\n",
+                   vo.src_w, vo.src_h, vo.width, vo.height, vo.grid_t, vo.grid_h, vo.grid_w,
+                   vo.pix.size() / size_t(3 * vc.temporal * vc.patch * vc.patch), 3 * vc.temporal * vc.patch * vc.patch, ms);
+            return 0;
+        }
 
         Qwen35Engine eng;
         eng.prefill_chunk = prefill_chunk;

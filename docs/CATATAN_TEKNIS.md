@@ -786,3 +786,24 @@ Hasil sapuan (M1 Max, 64 token decode, lama → split):
 ### 24.3 1.7.6.dev5: split aktif untuk DENSE mulai 2048 (kebijakan B), MoE tetap mati
 MoE gagal syarat 2 (|Δlogit| 2.84 > toleransi 2.0 saat token masih sama): selisih kecil atensi mengubah routing top-8.
 uji_semua memakai konteks pendek (< 2048) → tidak terpengaruh; jawaban chat konteks panjang dense dicek manual (syarat 3).
+
+### 25.1 Detail arsitektur dari mlx-vlm (qwen3_vl/vision.py + qwen3_5)
+- PatchEmbed: Conv3d tanpa padding, kernel = stride = (2, 16, 16), bobot [1152, 2, 16, 16, 3] (NDHWC), bias;
+  masukan patch [C, T, P, P] → moveaxis ke [T, P, P, C] → sama dengan matmul [N, 1536] × [1536, 1152].
+- pos_embed [2304, 1152] = grid 48×48, interpolasi bilinear (linspace 0..47 sebanyak h/w, floor/ceil, 4 bobot),
+  disusun ulang ke urutan blok merge (t, h/m, w/m, m, m).
+- RoPE 2D: VisionRotaryEmbedding(dim = head_dim/2 = 36, theta 10000) → 18 frekuensi; embedding = [freq(baris), freq(kolom)]
+  (36 sudut), cos/sin di-tile 2× (72) lalu rotate_half (pasangan d dengan d+36) pada q dan k.
+- Blok (27): x += proj(attn(LN1(x))) ; x += fc2(gelu_tanh(fc1(LN2(x)))); LayerNorm eps 1e-6 dengan bias;
+  qkv [3456, 1152] + bias → reshape (N, 3, 16, 72); attention penuh (non-kausal) per gambar (cu_seqlens), skala 72^-0.5.
+- Merger: LN(1152) per token → reshape 4 token berurutan (blok 2×2) → [N/4, 4608] → fc1 4608→4608 + GELU (exact, BUKAN tanh)
+  → fc2 4608→out_hidden. deepstack kosong untuk model kita.
+- Decoder: embedding token gambar diganti keluaran merger (urutan sama); posisi MRoPE (t, h, w) per get_rope_index:
+  teks sebelum gambar 0..s-1; token gambar: s + (0, i_h, i_w) (grid merge); teks sesudah lanjut dari max+1.
+  Selector interleaved section [11, 11, 10] atas 32 frekuensi: indeks i memakai posisi h bila i ≡ 1 (mod 3) dan
+  i < min(3·11, 32), posisi w bila i ≡ 2 (mod 3) dan i < 3·10 = 30, selain itu posisi t. (9B memakai yarn factor 4 pada inv_freq + attention_scaling.)
+- Preprocessor: mean = std = 0.5, patch 16, temporal 2, merge 2, shortest_edge 65536 / longest_edge 16777216 (= min/max piksel).
+
+### 25.2 1.7.6.dev6: V1 preprocessing di engine (`engines/qwen35/vision.h`)
+ImageIO/CoreGraphics (tanpa dependensi), smart_resize kelipatan 32, (v − 127.5)/127.5, patchify urutan blok merge.
+Mode uji: `bihaba-qwen35 <model> --vision-pre <gambar> <out.f32>`; bandingkan: `scripts/cek_vision.py`.

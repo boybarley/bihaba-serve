@@ -1,7 +1,7 @@
 # bihaba-serve Makefile — Created by Boy Barley (Bihaba — Team Pasai Aceh)
 CXX        := clang++
 CXXFLAGS   := -O3 -std=c++17 -fobjc-arc
-FRAMEWORKS := -framework Metal -framework Foundation
+FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics
 
 BUILD_DIR  := build
 
