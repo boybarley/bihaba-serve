@@ -153,7 +153,7 @@ struct VisionTower {
     id<MTLComputePipelineState> pso_g64[4] = {nil, nil, nil, nil}, pso_rope_f = nil, pso_flash = nil;
     bool fast = true;
     bool freg = true;               // atensi: softmax di register (vis_flash_r); BIHABA_VIS_FREG=0 → vis_flash
-    int gpf = 0;                    // GEMM: prefetch register ubin K berikutnya; BIHABA_VIS_GPF=1 (uji)
+    int gpf = 1;                    // GEMM: prefetch register ubin K berikutnya (default sejak dev19); BIHABA_VIS_GPF=0 → tanpa
     bool prof = false;              // BIHABA_VIS_PROF=1: waktu GPU per jenis operasi (tiap operasi command buffer sendiri)
     struct Blk { id<MTLBuffer> qkv_w, qkv_b, proj_w, proj_b, fc1_w, fc1_b, fc2_w, fc2_b, n1_w, n1_b, n2_w, n2_b; };
     std::vector<Blk> blk;

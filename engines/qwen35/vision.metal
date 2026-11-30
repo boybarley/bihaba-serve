@@ -238,15 +238,17 @@ inline void v64_load(const device half* src, int ld, int rows, int K, int k0, th
     }
 }
 
-inline void v64_store(simdgroup_float8x8 c, threadgroup float* cb, int mr, int nc, constant VisGemmP& p,
-                      device const half* bias, device float* Cf, device half* Ch, uint lane) {
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_store(c, cb, 8);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+// Epilog langsung dari register (1.7.6.dev19): lane memegang baris fm, kolom fn dan fn + 1 dari fragmen 8×8
+// (tata letak sama dengan vis_flash_r). Tanpa simpan ke threadgroup + simdgroup_barrier per ubin 8×8.
+inline void v64_store_r(simdgroup_float8x8 c, int mr, int nc, constant VisGemmP& p,
+                        device const half* bias, device float* Cf, device half* Ch, int fm, int fn) {
+    const int m = mr + fm;
+    if (m >= p.M) return;
+    #pragma unroll
     for (int q = 0; q < 2; ++q) {
-        const int e = int(lane) * 2 + q, m = mr + (e >> 3), n = nc + (e & 7);
-        if (m < p.M && n < p.N) {
-            const float acc = cb[e];
+        const int n = nc + fn + q;
+        if (n < p.N) {
+            const float acc = c.thread_elements()[q];
             const float b = p.has_bias ? float(bias[n]) : 0.0f;
             const long o = long(m) * p.ldc + n;
             if (EPI == 0)      Cf[o] = acc + b;
@@ -267,7 +269,6 @@ kernel void vis_gemm64(device const half* A [[buffer(0)]], device const half* W 
                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
 {
     threadgroup half As[64 * V64_LD], Ws[64 * V64_LD];
-    threadgroup float Cs[4 * 64];
     const int n0 = int(tgp.x) * 64, m0 = int(tgp.y) * 64;
     const int rowsA = min(64, p.M - m0), rowsW = min(64, p.N - n0);
     const device half* Ab = A + long(m0) * p.lda;
@@ -319,16 +320,17 @@ kernel void vis_gemm64(device const half* A [[buffer(0)]], device const half* W 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (!act) return;
-    threadgroup float* cb = Cs + int(sg) * 64;
+    const int qd = int(lane) / 4;
+    const int fm = (qd & 4) + ((int(lane) / 2) % 4), fn = (qd & 2) * 2 + (int(lane) % 2) * 2;
     const int mr = m0 + sm * 32, nc = n0 + sn * 32;
-    v64_store(c00, cb, mr,      nc, p, bias, Cf, Ch, lane); v64_store(c01, cb, mr,      nc + 8, p, bias, Cf, Ch, lane);
-    v64_store(c02, cb, mr,      nc + 16, p, bias, Cf, Ch, lane); v64_store(c03, cb, mr,      nc + 24, p, bias, Cf, Ch, lane);
-    v64_store(c10, cb, mr + 8,  nc, p, bias, Cf, Ch, lane); v64_store(c11, cb, mr + 8,  nc + 8, p, bias, Cf, Ch, lane);
-    v64_store(c12, cb, mr + 8,  nc + 16, p, bias, Cf, Ch, lane); v64_store(c13, cb, mr + 8,  nc + 24, p, bias, Cf, Ch, lane);
-    v64_store(c20, cb, mr + 16, nc, p, bias, Cf, Ch, lane); v64_store(c21, cb, mr + 16, nc + 8, p, bias, Cf, Ch, lane);
-    v64_store(c22, cb, mr + 16, nc + 16, p, bias, Cf, Ch, lane); v64_store(c23, cb, mr + 16, nc + 24, p, bias, Cf, Ch, lane);
-    v64_store(c30, cb, mr + 24, nc, p, bias, Cf, Ch, lane); v64_store(c31, cb, mr + 24, nc + 8, p, bias, Cf, Ch, lane);
-    v64_store(c32, cb, mr + 24, nc + 16, p, bias, Cf, Ch, lane); v64_store(c33, cb, mr + 24, nc + 24, p, bias, Cf, Ch, lane);
+    v64_store_r(c00, mr,      nc, p, bias, Cf, Ch, fm, fn); v64_store_r(c01, mr,      nc + 8, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c02, mr,      nc + 16, p, bias, Cf, Ch, fm, fn); v64_store_r(c03, mr,      nc + 24, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c10, mr + 8,  nc, p, bias, Cf, Ch, fm, fn); v64_store_r(c11, mr + 8,  nc + 8, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c12, mr + 8,  nc + 16, p, bias, Cf, Ch, fm, fn); v64_store_r(c13, mr + 8,  nc + 24, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c20, mr + 16, nc, p, bias, Cf, Ch, fm, fn); v64_store_r(c21, mr + 16, nc + 8, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c22, mr + 16, nc + 16, p, bias, Cf, Ch, fm, fn); v64_store_r(c23, mr + 16, nc + 24, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c30, mr + 24, nc, p, bias, Cf, Ch, fm, fn); v64_store_r(c31, mr + 24, nc + 8, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c32, mr + 24, nc + 16, p, bias, Cf, Ch, fm, fn); v64_store_r(c33, mr + 24, nc + 24, p, bias, Cf, Ch, fm, fn);
 }
 
 // qkv float [N, 3, H, hd] → Q, K, V half [H, Np, hd] (Np = N dibulatkan ke 32; baris bantalan tetap nol dari host)

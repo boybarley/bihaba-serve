@@ -954,3 +954,13 @@ qkv 172.1 (3.84) | proj 57.8 (3.81) | patch+LN+rope+merger ±31 → 1029 ms. mlx
   Hilang per blok kunci: simpan/baca S dan P lewat threadgroup, 9 MMA diagonal, 3 simdgroup_barrier.
 - `BIHABA_VIS_GPF=1` (uji, default 0): vis_gemm64 memuat ubin K berikutnya ke register (8+8 half4 per thread)
   selama MMA ubin saat ini — muatan device tumpang tindih dengan komputasi. Urutan akumulasi tidak berubah.
+
+Hasil dev18 (9B, 1024×768): `vis_flash_r` atensi 325 → 213 ms (3.61 → 5.52 TF), kosinus 0.999936 → 0.999937, ViT
+1024 → 925 ms. `BIHABA_VIS_GPF=1`: qkv 168→159, proj 57→53, fc1 242→229, fc2 210→191 ms (+6–9%), identik bit 100%
+dengan GPF 0; ViT 870 ms (mlx-vlm 794).
+
+### 25.15 1.7.6.dev19: prefetch GEMM default + epilog GEMM dari register
+
+- `BIHABA_VIS_GPF` default 1 (0 → tanpa prefetch).
+- Epilog vis_gemm64 (bias, GELU, residual) langsung dari elemen register fragmen (tata letak sama dengan vis_flash_r);
+  hilang 16× (simpan 8×8 ke threadgroup + 2 simdgroup_barrier) per simdgroup. Nilai akumulator sama → identik bit.
