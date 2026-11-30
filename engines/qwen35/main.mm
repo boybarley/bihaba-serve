@@ -458,7 +458,10 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa256=nil;
     // 1.7.6.dev8 vision: embedding gambar disisipkan ke b_x, posisi MRoPE (t,h,w) per baris, delta posisi sesudah gambar.
-    struct VisCtx { bool active = false; int start = 0, count = 0, delta = 0; std::vector<int32_t> pos3; id<MTLBuffer> emb = nil; };
+    // plen = panjang prompt (setelah ekspansi token gambar); pos3 = posisi (t,h,w) tiap token prompt (get_rope_index);
+    // token ke-s ≥ plen (hasil generate) memakai s + delta. spans: baris embedding gambar → posisi token pad.
+    struct VisSpan { int start, count, row0; };
+    struct VisCtx { bool active = false; int plen = 0, delta = 0; std::vector<int32_t> pos3; std::vector<VisSpan> spans; id<MTLBuffer> emb = nil; };
     VisCtx vis;
     int mr_hlim = 0, mr_wlim = 0;          // dari mrope_section [t, h, w]: 3·h dan 3·w (dibatasi half_r)
     id<MTLBuffer> b_mpos = nil;            // [MAX_P, 3] int32
@@ -1831,9 +1834,8 @@ struct Qwen35Engine {
             int32_t* mp = (int32_t*)[b_mpos contents];
             for (int m = 0; m < M; ++m) {
                 const int s_ = pos + m;
-                if (s_ < vis.start) { mp[m * 3] = mp[m * 3 + 1] = mp[m * 3 + 2] = s_; }
-                else if (s_ < vis.start + vis.count) {
-                    const size_t k = size_t(s_ - vis.start) * 3;
+                if (s_ < vis.plen) {
+                    const size_t k = size_t(s_) * 3;
                     mp[m * 3] = vis.pos3[k]; mp[m * 3 + 1] = vis.pos3[k + 1]; mp[m * 3 + 2] = vis.pos3[k + 2];
                 } else { mp[m * 3] = mp[m * 3 + 1] = mp[m * 3 + 2] = s_ + vis.delta; }
             }
@@ -1855,13 +1857,18 @@ struct Qwen35Engine {
         [e setBuffer:b_x offset:0 atIndex:4]; [e setBytes:&ep length:sizeof(ep) atIndex:5]; [e setBytes:&ebits length:sizeof(ebits) atIndex:6];
         [e dispatchThreads:MTLSizeMake(dim, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         bar(e);
-        if (vis.active && vis.emb && pos < vis.start + vis.count && pos + M > vis.start) {   // embedding gambar menimpa token pad
-            const int r0 = std::max(pos, vis.start), r1 = std::min(pos + M, vis.start + vis.count);
-            const int ip[4] = {dim, r0 - vis.start, r0 - pos, r1 - r0};
-            set_pso(e, pso_vis_inject);
-            [e setBuffer:vis.emb offset:0 atIndex:0]; [e setBuffer:b_x offset:0 atIndex:1]; [e setBytes:ip length:sizeof(ip) atIndex:2];
-            [e dispatchThreads:MTLSizeMake(NSUInteger(dim), NSUInteger(r1 - r0), 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            bar(e);
+        if (vis.active && vis.emb) {   // embedding gambar menimpa baris token pad yang masuk chunk ini
+            bool any = false;
+            for (const VisSpan& sp : vis.spans) {
+                if (!(pos < sp.start + sp.count && pos + M > sp.start)) continue;
+                const int r0 = std::max(pos, sp.start), r1 = std::min(pos + M, sp.start + sp.count);
+                const int ip[4] = {dim, sp.row0 + (r0 - sp.start), r0 - pos, r1 - r0};
+                set_pso(e, pso_vis_inject);
+                [e setBuffer:vis.emb offset:0 atIndex:0]; [e setBuffer:b_x offset:0 atIndex:1]; [e setBytes:ip length:sizeof(ip) atIndex:2];
+                [e dispatchThreads:MTLSizeMake(NSUInteger(dim), NSUInteger(r1 - r0), 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                any = true;
+            }
+            if (any) bar(e);
         }
 
         for (int l = 0; l < n_layers; ++l) {
@@ -2612,6 +2619,64 @@ static SpecStats generate_adaptive(
 
 #include "vision.h"
 
+// ── vision V4: siapkan konteks gambar untuk satu permintaan ──
+// pids berisi SATU token pad per gambar (urutan = urutan paths). Tiap gambar: preprocess + ViT (cache per path),
+// token pad diekspansi menjadi N/4 token, posisi MRoPE dihitung seperti get_rope_index mlx-vlm, embedding digabung.
+struct VisEmbCache { std::vector<float> emb; int gh2 = 0, gw2 = 0; };
+static std::unordered_map<std::string, VisEmbCache> g_vis_cache;
+static std::vector<std::string> g_vis_cache_order;
+
+static bool vis_prepare(Qwen35Engine& eng, VisionTower& vt, const std::string& model_dir, std::vector<int32_t>& pids,
+                        const std::vector<std::string>& paths, int img_tok, std::string& err, double* vit_ms_out = nullptr) {
+    int n_pad = 0;
+    for (int32_t t : pids) n_pad += (t == img_tok);
+    if (n_pad != int(paths.size())) { err = "jumlah token gambar (" + std::to_string(n_pad) + ") ≠ jumlah gambar (" + std::to_string(paths.size()) + ")"; return false; }
+    VisionPreCfg vc; vision_read_cfg(model_dir, vc);
+    double vit_ms = 0.0;
+    std::vector<const VisEmbCache*> embs;
+    for (const std::string& pth : paths) {
+        auto it = g_vis_cache.find(pth);
+        if (it == g_vis_cache.end()) {
+            VisionPreOut vo;
+            if (!vision_preprocess(pth, vc, vo, err)) return false;
+            VisEmbCache ce; double gms = 0.0;
+            if (!vt.run(vo, ce.emb, &gms)) { err = vt.err; return false; }
+            vit_ms += gms;
+            ce.gh2 = vo.grid_h / vc.merge; ce.gw2 = vo.grid_w / vc.merge;
+            if (g_vis_cache_order.size() >= 8) { g_vis_cache.erase(g_vis_cache_order.front()); g_vis_cache_order.erase(g_vis_cache_order.begin()); }
+            g_vis_cache_order.push_back(pth);
+            it = g_vis_cache.emplace(pth, std::move(ce)).first;
+        }
+        embs.push_back(&it->second);
+    }
+    if (vt.out_hidden != eng.dim) { err = "out_hidden vision ≠ dim model"; return false; }
+    std::vector<int32_t> ex; std::vector<int32_t> pos3;
+    Qwen35Engine::VisCtx vx; vx.active = true;
+    size_t total_rows = 0;
+    for (auto* ce : embs) total_rows += ce->emb.size() / size_t(vt.out_hidden);
+    int cur = 0, k = 0, row = 0;
+    for (int32_t t : pids) {
+        if (t != img_tok) { ex.push_back(t); pos3.insert(pos3.end(), {cur, cur, cur}); cur++; continue; }
+        const VisEmbCache& ce = *embs[size_t(k++)];
+        const int cnt = ce.gh2 * ce.gw2;
+        vx.spans.push_back({int(ex.size()), cnt, row});
+        for (int j = 0; j < cnt; ++j) { ex.push_back(img_tok); pos3.insert(pos3.end(), {cur, cur + j / ce.gw2, cur + j % ce.gw2}); }
+        cur += std::max(ce.gh2, ce.gw2);
+        row += cnt;
+    }
+    vx.plen = int(ex.size());
+    vx.delta = cur - vx.plen;
+    vx.pos3 = std::move(pos3);
+    vx.emb = [eng.dev newBufferWithLength:std::max<size_t>(total_rows * size_t(eng.dim) * 2, 16) options:MTLResourceStorageModeShared];
+    uint16_t* h = (uint16_t*)[vx.emb contents];
+    size_t o = 0;
+    for (auto* ce : embs) for (float v : ce->emb) h[o++] = f32_to_f16_bits(v);
+    eng.vis = std::move(vx);
+    pids.swap(ex);
+    if (vit_ms_out) *vit_ms_out = vit_ms;
+    return true;
+}
+
 int main(int argc, char** argv) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     {   // SA_RESTART: read() stdin & write() stdout yang terinterupsi dilanjutkan, bukan gagal EINTR
@@ -2690,13 +2755,10 @@ int main(int argc, char** argv) {
         //   bihaba-qwen35 <model_dir> --vision-gen <gambar> <ids.txt> [n_token]
         for (int i = 2; i + 2 < argc; ++i) if (strcmp(argv[i], "--vision-gen") == 0) {
             const int ngen = (i + 3 < argc && argv[i + 3][0] != '-') ? atoi(argv[i + 3]) : 48;
-            VisionPreCfg vc; vision_read_cfg(model_path, vc);
-            VisionPreOut vo; std::string err;
-            if (!vision_preprocess(argv[i + 1], vc, vo, err)) { fprintf(stderr, "vision: %s\n", err.c_str()); return 1; }
+            std::string err;
             VisionTower vt;
             if (!vt.load(model_path, eng.dev)) { fprintf(stderr, "vision: %s\n", vt.err.c_str()); return 1; }
-            std::vector<float> emb; double gms = 0.0;
-            if (!vt.run(vo, emb, &gms)) { fprintf(stderr, "vision: %s\n", vt.err.c_str()); return 1; }
+            double gms = 0.0;
             std::vector<int32_t> ids;
             if (FILE* f = fopen(argv[i + 2], "r")) { int v; while (fscanf(f, "%d", &v) == 1) ids.push_back(v); fclose(f); }
             int img_tok = 248056;
@@ -2704,24 +2766,15 @@ int main(int argc, char** argv) {
                 NSDictionary* cj = [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil];
                 if (cj[@"image_token_id"]) img_tok = [cj[@"image_token_id"] intValue];
             }
-            int start = -1, count = 0;
-            for (size_t k = 0; k < ids.size(); ++k) if (ids[k] == img_tok) { if (start < 0) start = int(k); count++; }
-            const int NM = int(emb.size()) / vt.out_hidden, gh2 = vo.grid_h / vc.merge, gw2 = vo.grid_w / vc.merge;
-            if (start < 0 || count != NM || vt.out_hidden != eng.dim) {
-                fprintf(stderr, "vision: token gambar %d (mulai %d) ≠ embedding %d, atau out_hidden %d ≠ dim %d\n",
-                        count, start, NM, vt.out_hidden, eng.dim);
-                return 1;
+            {   // ids acuan sudah berisi N/4 token pad → ciutkan jadi satu, lalu siapkan seperti jalur daemon
+                std::vector<int32_t> c; for (size_t k = 0; k < ids.size(); ++k) if (!(ids[k] == img_tok && k > 0 && ids[k - 1] == img_tok)) c.push_back(ids[k]);
+                ids.swap(c);
             }
-            eng.vis.active = true; eng.vis.start = start; eng.vis.count = count;
-            eng.vis.pos3.resize(size_t(count) * 3);
-            for (int k = 0; k < count; ++k) {
-                eng.vis.pos3[size_t(k) * 3 + 0] = start;
-                eng.vis.pos3[size_t(k) * 3 + 1] = start + k / gw2;
-                eng.vis.pos3[size_t(k) * 3 + 2] = start + k % gw2;
+            g_vis_cache.clear(); g_vis_cache_order.clear();
+            if (!vis_prepare(eng, vt, model_path, ids, {std::string(argv[i + 1])}, img_tok, err, &gms)) {
+                fprintf(stderr, "vision: %s\n", err.c_str()); return 1;
             }
-            eng.vis.delta = (start + std::max(gh2, gw2)) - (start + count);   // posisi teks sesudah gambar = indeks + delta
-            eng.vis.emb = [eng.dev newBufferWithLength:emb.size() * 2 options:MTLResourceStorageModeShared];
-            { uint16_t* h = (uint16_t*)[eng.vis.emb contents]; for (size_t k = 0; k < emb.size(); ++k) h[k] = f32_to_f16_bits(emb[k]); }
+            const int start = eng.vis.spans[0].start, count = eng.vis.spans[0].count;
             eng.reset_states(); eng.ram_snap = StateSnapshot{};
             int pos = 0; int32_t t = 0;
             auto ta = std::chrono::high_resolution_clock::now();
@@ -2982,6 +3035,15 @@ int main(int argc, char** argv) {
                    eng.arch_name.c_str(), eng.model_dir.c_str(), eng.top_k, max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk);
             fflush(stdout);
             std::string line;
+            // vision (dimuat saat gambar pertama datang); vis_tainted = state engine berisi gambar → permintaan berikut
+            // tanpa gambar wajib mulai bersih (token pad sama untuk gambar berbeda → cache prefix tidak boleh dipakai).
+            std::unique_ptr<VisionTower> vtower;
+            bool vis_tainted = false;
+            int img_tok = 248056;
+            if (NSData* cd = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(model_path + "/config.json").c_str()]]) {
+                NSDictionary* cj = [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil];
+                if (cj[@"image_token_id"]) img_tok = [cj[@"image_token_id"] intValue];
+            }
             while (std::getline(std::cin, line)) {
                 if (line.empty()) continue;
                 NSData* reqData = [NSData dataWithBytes:line.data() length:line.size()];
@@ -2996,6 +3058,7 @@ int main(int argc, char** argv) {
                     eng.ram_snap = StateSnapshot{};
                     eng.ckpt_clear();
                     eng.reset_states();
+                    eng.vis = Qwen35Engine::VisCtx{}; vis_tainted = false;
                     printf("{\"cleared\":true,\"mb\":%.1f}\n", freed + freed_ck);
                     fflush(stdout);
                     continue;
@@ -3040,6 +3103,35 @@ int main(int argc, char** argv) {
                 int prefix_len = req[@"prefix_len"]  ? [req[@"prefix_len"] intValue]  : 0;
                 int sp_k       = req[@"max_spec"]    ? std::min(7, std::max(0, [req[@"max_spec"] intValue])) : max_spec;
                 if (mt < 1) mt = 1;
+                // ── vision: "images": [path, ...] (satu token pad per gambar di prompt_ids) ──
+                double vit_ms = 0.0;
+                NSArray* imgs = req[@"images"];
+                const bool has_img = [imgs isKindOfClass:[NSArray class]] && imgs.count > 0;
+                if (has_img) {
+                    std::string verr;
+                    if (!vtower) {
+                        vtower = std::make_unique<VisionTower>();
+                        if (!vtower->load(model_path, eng.dev)) { verr = vtower->err; vtower.reset(); }
+                    }
+                    std::vector<std::string> paths;
+                    for (NSString* pth in imgs) if ([pth isKindOfClass:[NSString class]]) paths.push_back([pth UTF8String]);
+                    if (verr.empty() && vtower) vis_prepare(eng, *vtower, model_path, pids, paths, img_tok, verr, &vit_ms);
+                    if (!verr.empty()) {
+                        NSString* em = [NSString stringWithUTF8String:("vision: " + verr).c_str()];
+                        NSData* ej = [NSJSONSerialization dataWithJSONObject:@{@"done": @YES, @"error": em, @"tokens": @0} options:0 error:nil];
+                        printf("%s\n", std::string((const char*)ej.bytes, ej.length).c_str());
+                        fflush(stdout);
+                        eng.vis = Qwen35Engine::VisCtx{};
+                        continue;
+                    }
+                    eng.ckpt_clear(); eng.reset_states();          // prefix di cache bisa berisi gambar lain
+                    prefix_len = 0;
+                    vis_tainted = true;
+                } else if (vis_tainted) {
+                    eng.vis = Qwen35Engine::VisCtx{};
+                    eng.ckpt_clear(); eng.reset_states();
+                    vis_tainted = false;
+                }
                 if (prefix_len < 0 || size_t(prefix_len) >= pids.size()) prefix_len = 0;
                 if (pids.empty() || int(pids.size()) + mt + 9 > eng.max_seq) {
                     printf("{\"done\":true,\"error\":\"prompt (%zu token) + max_tokens (%d) melebihi max_seq (%d)\",\"tokens\":0}\n",
@@ -3064,13 +3156,13 @@ int main(int argc, char** argv) {
                 if (req[@"seed"])        sc.seed        = uint32_t([req[@"seed"] unsignedIntValue]);
 
                 g_cancel.store(false, std::memory_order_relaxed);
-                eng.pending_ckpt_at = req[@"ckpt_at"] ? [req[@"ckpt_at"] intValue] : -1;
+                eng.pending_ckpt_at = (req[@"ckpt_at"] && !has_img) ? [req[@"ckpt_at"] intValue] : -1;
                 SpecStats st = generate_adaptive(eng, pids, prefix_len, mt, sp_k, sc, cost, true);
                 int n_dec = std::max(0, int(st.tokens.size()) - 1);
                 double tps = (st.decode_ms > 0.0) ? (n_dec * 1000.0 / st.decode_ms) : 0.0;
-                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f}\n",
+                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"vit_ms\":%.1f,\"prompt_toks\":%zu}\n",
                        n_dec, st.decode_ms, st.prefill_ms, st.reused, eng.ram_snap.pos, tps, double(n_dec) / std::max(st.steps, 1),
-                       eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6);
+                       eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6, vit_ms, pids.size());
                 fflush(stdout);
             }
         }

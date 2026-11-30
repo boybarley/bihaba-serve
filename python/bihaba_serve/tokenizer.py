@@ -43,8 +43,10 @@ class ResilientTokenizer:
             return self._tok.encode(text, add_special_tokens=False).ids
         return self._tok.encode(text, add_special_tokens=False)
 
-    def format_chat_with_prefix(self, messages: list[dict], enable_thinking: bool = False) -> tuple[list[int], int]:
-        sys_str, full_str = format_messages(messages, template=self.template, enable_thinking=enable_thinking)
+    def format_chat_with_prefix(self, messages: list[dict], enable_thinking: bool = False,
+                                vision: bool = False) -> tuple[list[int], int]:
+        sys_str, full_str = format_messages(messages, template=self.template, enable_thinking=enable_thinking,
+                                            vision=vision)
         full_ids = self.encode_raw(full_str)
         sys_ids = self.encode_raw(sys_str) if sys_str else []
         prefix_len = len(sys_ids) if len(sys_ids) >= 16 else 0

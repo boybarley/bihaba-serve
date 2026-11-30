@@ -3,6 +3,8 @@ Subprocess NDJSON Engine Daemon + Multi-Model Hot-Swap Pool (~270ms swap on M1 M
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -14,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .detector import ModelInfo, detect_model, scan_models_dir
-from .templates import _flatten_content, format_messages
+from .templates import IMAGE_PART_TYPES, _flatten_content, format_messages
 from .tokenizer import ResilientTokenizer
 
 _THINK_RE = re.compile(r"^.*?</think>", re.S)
@@ -23,6 +25,56 @@ _THINK_RE = re.compile(r"^.*?</think>", re.S)
 def _norm_assistant(text: str) -> str:
     """Bentuk pembanding jawaban: klien biasanya membuang blok <think> dan spasi tepi."""
     return _THINK_RE.sub("", text, count=1).strip()
+
+
+IMAGE_CACHE_DIR = Path(os.environ.get("BIHABA_IMAGE_CACHE", str(Path.home() / ".cache" / "bihaba-serve" / "images")))
+
+
+def collect_image_refs(messages: list[dict]) -> list[str]:
+    """URL gambar dari semua pesan, urut kemunculan (OpenAI: {"type":"image_url","image_url":{"url":...}})."""
+    refs: list[str] = []
+    for m in messages:
+        c = m.get("content")
+        if not isinstance(c, list):
+            continue
+        for p in c:
+            if not isinstance(p, dict) or p.get("type") not in IMAGE_PART_TYPES:
+                continue
+            v = p.get("image_url", p.get("image", p.get("url")))
+            if isinstance(v, dict):
+                v = v.get("url")
+            if not isinstance(v, str) or not v:
+                raise ValueError("bagian gambar tanpa url")
+            refs.append(v)
+    return refs
+
+
+def materialize_image(ref: str, allow_local: bool = False) -> str:
+    """data URL base64 → file di cache (nama = sha1 isi, jadi gambar sama → path sama → engine memakai cache ViT).
+    Path lokal / file:// hanya bila allow_local (CLI). URL http(s) ditolak (server tidak mengunduh dari luar)."""
+    if ref.startswith("data:"):
+        try:
+            head, b64 = ref.split(",", 1)
+            if ";base64" not in head:
+                raise ValueError
+            data = base64.b64decode(b64, validate=False)
+        except (ValueError, base64.binascii.Error):
+            raise ValueError("data URL gambar tidak valid (harus base64)")
+        if not data:
+            raise ValueError("gambar kosong")
+        IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = IMAGE_CACHE_DIR / (hashlib.sha1(data).hexdigest() + ".img")
+        if not path.exists():
+            tmp = path.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+        return str(path)
+    if allow_local:
+        p = Path(ref[7:] if ref.startswith("file://") else ref).expanduser()
+        if p.is_file():
+            return str(p.resolve())
+        raise ValueError(f"file gambar tidak ditemukan: {p}")
+    raise ValueError("gambar harus berupa data URL base64 (data:image/...;base64,...); URL http(s) tidak diunduh")
 
 
 def _msg_key(messages: list[dict]) -> list[tuple[str, str]]:
@@ -244,6 +296,7 @@ class EngineDaemon:
         seed: int | None = None,
         stop: list[str] | None = None,
         ckpt_at: int | None = None,
+        images: list[str] | None = None,
     ):
         # Sesuaikan max_tokens dengan sisa konteks (seperti API OpenAI): percakapan panjang tidak gagal hanya
         # karena max_tokens default terlalu besar. Gagal hanya bila prompt sendiri tidak muat.
@@ -269,6 +322,8 @@ class EngineDaemon:
             payload["seed"] = int(seed)
         if ckpt_at is not None:
             payload["ckpt_at"] = int(ckpt_at)
+        if images:
+            payload["images"] = list(images)
 
         stop_seqs = [s for s in (stop or []) if s]
 
@@ -312,7 +367,7 @@ class EngineDaemon:
                             if tail:
                                 yield {"delta": tail}
                         self.baked_toks = int(obj.get("baked_toks", self.baked_toks))
-                        obj["prompt_tokens"] = len(prompt_ids)
+                        obj["prompt_tokens"] = int(obj.get("prompt_toks", len(prompt_ids)))   # termasuk ekspansi token gambar
                         obj["finish_reason"] = "stop" if stopped_early or (raw_ids and raw_ids[-1] in self.tok.eos_ids) \
                             else ("length" if obj.get("tokens", 0) + 1 >= max_tokens else "stop")
                         yield {"done": True, "stats": obj, "raw_ids": raw_ids, "stopped_early": stopped_early}
@@ -348,15 +403,28 @@ class EngineDaemon:
 
     def stream_tokens(self, messages: list[dict], **kwargs):
         chatml = self.tok.template != "llama3" and self._im_end is not None
-        use_sess = self.session_cache and chatml and not self.enable_thinking
+        # vision: gambar → tanpa cache sesi & checkpoint (token pad sama untuk gambar berbeda); engine mengekspansi pad.
+        try:
+            refs = collect_image_refs(messages)
+            if refs and not getattr(getattr(self, "info", None), "vision", False):
+                raise ValueError(f"model {getattr(self.info, 'name', '?')} tidak mendukung gambar")
+            images = [materialize_image(r, allow_local=getattr(self, "allow_local_images", False)) for r in refs]
+        except ValueError as exc:
+            yield {"error": str(exc)}
+            return
+        if images:
+            kwargs["images"] = images
+        use_sess = self.session_cache and chatml and not self.enable_thinking and not images
         key = _msg_key(messages) if use_sess else []
         hit = self._session_prompt(messages, key) if use_sess else None
         if hit:
             prompt_ids, prefix_len = hit
         else:
-            prompt_ids, prefix_len = self.tok.format_chat_with_prefix(messages, enable_thinking=self.enable_thinking)
+            fmt_kw = {"vision": True} if images else {}
+            prompt_ids, prefix_len = self.tok.format_chat_with_prefix(messages, enable_thinking=self.enable_thinking,
+                                                                      **fmt_kw)
         ck = None
-        if not hit and chatml and getattr(getattr(self, "info", None), "engine", None) == "qwen35":
+        if not hit and not images and chatml and getattr(getattr(self, "info", None), "engine", None) == "qwen35":
             if getattr(self, "_asst_hdr", None) is None:
                 self._asst_hdr = self.tok.encode_raw("<|im_start|>assistant\n")
             ck = ckpt_point(prompt_ids, self._asst_hdr)

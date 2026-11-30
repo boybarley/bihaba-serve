@@ -578,7 +578,7 @@ class TestPrefillChunkDefault(unittest.TestCase):
 
 
 class TestMetalLint(unittest.TestCase):
-    FILES = ["engines/transformer/kernels.metal", "engines/qwen35/kernels.metal"]
+    FILES = ["engines/transformer/kernels.metal", "engines/qwen35/kernels.metal", "engines/qwen35/vision.metal"]
 
     def test_threadgroup_vars_only_at_kernel_scope(self):
         import re
@@ -598,6 +598,47 @@ class TestMetalLint(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         for f in self.FILES:
             self.assertNotIn("INFINITY", (root / f).read_text(), f"{f}: pakai -1e30f (fast-math)")
+
+
+
+class TestVision(unittest.TestCase):
+    """Vision 1.7.6: templat placeholder, pengumpulan & materialisasi gambar (tanpa engine)."""
+
+    PNG_1x1 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==")
+
+    def test_placeholder_order_and_text_only_unchanged(self):
+        from bihaba_serve.templates import format_messages, VISION_PLACEHOLDER
+        msg = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:x"}},
+                                            {"type": "text", "text": "Apa ini?"}]}]
+        _, full = format_messages(msg, template="qwen35", vision=True)
+        self.assertIn(f"<|im_start|>user\n{VISION_PLACEHOLDER}Apa ini?<|im_end|>", full)
+        _, full_off = format_messages(msg, template="qwen35", vision=False)
+        self.assertNotIn("image_pad", full_off)
+        txt = [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]
+        self.assertEqual(format_messages(txt, vision=True), format_messages(txt, vision=False))
+
+    def test_collect_and_materialize(self):
+        import bihaba_serve.daemon as dm
+        url = "data:image/png;base64," + self.PNG_1x1
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "x"}, {"type": "image_url", "image_url": {"url": url}}]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [{"type": "image_url", "image_url": url}]}]
+        refs = dm.collect_image_refs(msgs)
+        self.assertEqual(refs, [url, url])
+        with tempfile.TemporaryDirectory() as td:
+            old = dm.IMAGE_CACHE_DIR
+            dm.IMAGE_CACHE_DIR = Path(td)
+            try:
+                p1, p2 = dm.materialize_image(refs[0]), dm.materialize_image(refs[1])
+                self.assertEqual(p1, p2)                       # isi sama → path sama → cache ViT engine kena
+                self.assertTrue(Path(p1).read_bytes().startswith(b"\x89PNG"))
+                with self.assertRaises(ValueError):
+                    dm.materialize_image("https://example.com/a.png")
+                with self.assertRaises(ValueError):
+                    dm.materialize_image(p1)                   # path lokal hanya bila allow_local
+                self.assertEqual(dm.materialize_image(p1, allow_local=True), str(Path(p1).resolve()))
+            finally:
+                dm.IMAGE_CACHE_DIR = old
 
 
 if __name__ == "__main__":

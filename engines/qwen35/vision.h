@@ -140,6 +140,7 @@ inline bool vision_preprocess(const std::string& path, const VisionPreCfg& c, Vi
 #include <fcntl.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <memory>
 
 struct VisionTower {
     id<MTLDevice> dev = nil;

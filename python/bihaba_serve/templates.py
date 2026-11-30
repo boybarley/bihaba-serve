@@ -4,15 +4,33 @@ Modular chat prompt template registry (isolated from engine & HTTP server).
 from __future__ import annotations
 
 
-def _flatten_content(content) -> str:
+VISION_PLACEHOLDER = "<|vision_start|><|image_pad|><|vision_end|>"
+IMAGE_PART_TYPES = ("image_url", "image", "input_image")
+
+
+def _flatten_content(content, vision: bool = False) -> str:
     if isinstance(content, list):
-        return "\n".join(
-            p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
-        )
+        has_img = vision and any(isinstance(p, dict) and p.get("type") in IMAGE_PART_TYPES for p in content)
+        if not has_img:
+            return "\n".join(
+                p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+            )
+        # Templat Qwen3-VL/Qwen3.5: bagian konten disambung tanpa pemisah, gambar → satu placeholder
+        # (engine mengekspansi <|image_pad|> menjadi N/4 token sesuai ukuran gambar).
+        out = []
+        for p in content:
+            if not isinstance(p, dict):
+                continue
+            if p.get("type") == "text":
+                out.append(p.get("text", ""))
+            elif p.get("type") in IMAGE_PART_TYPES:
+                out.append(VISION_PLACEHOLDER)
+        return "".join(out)
     return str(content or "")
 
 
-def format_messages(messages: list[dict], template: str = "qwen35", enable_thinking: bool = False) -> tuple[str, str]:
+def format_messages(messages: list[dict], template: str = "qwen35", enable_thinking: bool = False,
+                    vision: bool = False) -> tuple[str, str]:
     """
     Returns (system_prefix_str, full_prompt_str).
     `system_prefix_str` is non-empty when messages[0] is a system message so the engine
@@ -36,7 +54,7 @@ def format_messages(messages: list[dict], template: str = "qwen35", enable_think
     # ChatML / Qwen2.5 / Qwen3 / Qwen3.5
     for idx, m in enumerate(messages):
         role = m.get("role", "user")
-        text = _flatten_content(m.get("content", ""))
+        text = _flatten_content(m.get("content", ""), vision=vision)
         seg = f"<|im_start|>{role}\n{text}<|im_end|>\n"
         parts.append(seg)
         if idx == 0 and role == "system":

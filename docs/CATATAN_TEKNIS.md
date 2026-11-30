@@ -833,3 +833,18 @@ V2 hasil (9B, gambar uji 448²): embedding [196, 4096], kemiripan kosinus 0.9999
   − (s + jumlah) untuk teks sesudah gambar (sama dengan get_rope_index mlx-vlm).
 - Uji end-to-end: `bihaba-qwen35 <model> --vision-gen <gambar> <ids.txt> [n]`; `scripts/cek_vision_gen.py <model>` memakai
   input_ids acuan mlx-vlm lalu membandingkan teks greedy.
+
+V3 hasil (9B): greedy 48 token **IDENTIK** dengan mlx-vlm (prompt 297 token, gambar 196 token mulai 85, delta −182);
+uji_semua LULUS 5 kelas identik (perubahan RoPE tidak bocor ke jalur teks). Prefill 3.4 s di mode uji = baca bobot dingin.
+
+### 25.5 1.7.6.dev9: V4 — vision lewat daemon / API
+- Engine: `VisCtx` umum (beberapa gambar): pos3 untuk SEMUA token prompt (get_rope_index), daftar span, delta untuk token
+  hasil generate. `vis_prepare`: satu `<|image_pad|>` per gambar di prompt_ids → diekspansi N/4, ViT dengan cache 8 path.
+  Permintaan daemon `"images": [path, …]`; dengan gambar: reset state + hapus checkpoint (token pad sama untuk gambar beda),
+  ckpt_at diabaikan; permintaan berikut tanpa gambar juga mulai bersih (vis_tainted). Balasan done: `vit_ms`, `prompt_toks`.
+- Python: `ModelInfo.vision` (vision_config + bobot patch_embed ada); templat: bagian konten disambung tanpa pemisah,
+  gambar → `<|vision_start|><|image_pad|><|vision_end|>` (pesan teks saja tidak berubah); `collect_image_refs` (OpenAI
+  `image_url`), `materialize_image`: hanya data URL base64 → file cache bernama sha1 isi (gambar sama → path sama → cache ViT);
+  URL http(s) ditolak, path lokal hanya bila `allow_local_images`. Dengan gambar: tanpa cache sesi & checkpoint.
+- vision.metal masuk lint (tanpa INFINITY; −1e30f).
+- Uji: `scripts/cek_vision_api.py <model>` (templat == acuan, greedy == acuan, cache ViT, teks sesudah gambar).

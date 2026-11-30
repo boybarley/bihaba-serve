@@ -24,6 +24,7 @@ class ModelInfo:
     is_moe: bool = False
     num_layers: int = 0
     hidden_size: int = 0
+    vision: bool = False  # engine qwen35 + vision_config + bobot vision ada di model (1.7.6)
 
 
 def detect_model(model_path: str | Path) -> ModelInfo:
@@ -65,7 +66,19 @@ def detect_model(model_path: str | Path) -> ModelInfo:
         is_moe=int(tc.get("num_experts", 0) or 0) > 0,
         num_layers=int(tc.get("num_hidden_layers", 0) or 0),
         hidden_size=int(tc.get("hidden_size", 0) or 0),
+        vision=engine == "qwen35" and _has_vision_weights(p, cfg),
     )
+
+
+def _has_vision_weights(p: Path, cfg: dict) -> bool:
+    if not isinstance(cfg.get("vision_config"), dict):
+        return False
+    idx = p / "model.safetensors.index.json"
+    try:
+        keys = json.loads(idx.read_text()).get("weight_map", {}) if idx.exists() else {}
+    except (OSError, ValueError):
+        return False
+    return any(k.endswith("patch_embed.proj.weight") for k in keys)
 
 
 def scan_models_dir(models_dir: str | Path, engine_filter: str | None = None) -> dict[str, ModelInfo]:

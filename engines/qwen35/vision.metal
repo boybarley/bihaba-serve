@@ -174,13 +174,13 @@ kernel void vis_softmax(device const float* S [[buffer(0)]], device half* P [[bu
 {
     threadgroup float red[32];
     const device float* sr = S + long(row) * L;
-    float mx = -INFINITY;
+    float mx = -1e30f;
     for (int i = int(tid); i < L; i += int(ntg)) mx = max(mx, sr[i]);
     mx = simd_max(mx);
     if (lane == 0) red[sg] = mx;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int nsg = int(ntg) / 32;
-    float m = -INFINITY;
+    float m = -1e30f;
     for (int i = 0; i < nsg; ++i) m = max(m, red[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float s = 0.0f;
