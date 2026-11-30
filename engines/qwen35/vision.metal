@@ -194,3 +194,244 @@ kernel void vis_softmax(device const float* S [[buffer(0)]], device half* P [[bu
     device half* pr = P + long(row) * L;
     for (int i = int(tid); i < L; i += int(ntg)) pr[i] = half(exp(sr[i] - m) * inv);
 }
+
+// ─── 1.7.6.dev15: jalur cepat ViT (default; BIHABA_VIS_FAST=0 → jalur V2 di atas) ───
+// vis_gemm64: ubin 64×64, BK 64, 4 simdgroup 2×2 masing-masing 32×32 (16 akumulator) — pola qmm_4b_gemm64 untuk bobot fp16.
+// Muat 8 half per potongan (2× half4) bila lda/ldw kelipatan 4; potongan di luar M/N/K diisi nol (K = 4304 punya ekor 16).
+constant constexpr int V64_LD = 72;   // 64 + 8 half (144 byte per baris)
+
+inline void v64_load(const device half* src, int ld, int rows, int K, int k0, threadgroup half* dst, int tid, int vec) {
+    for (int c = tid; c < 512; c += 128) {
+        const int r = c >> 3, kc = (c & 7) << 3, k = k0 + kc;
+        threadgroup half* d = dst + r * V64_LD + kc;
+        if (vec && r < rows && k + 8 <= K) {
+            const device half4* s = (const device half4*)(src + long(r) * ld + k);
+            ((threadgroup half4*)d)[0] = s[0];
+            ((threadgroup half4*)d)[1] = s[1];
+        } else {
+            for (int i = 0; i < 8; ++i) d[i] = (r < rows && k + i < K) ? src[long(r) * ld + k + i] : half(0.0h);
+        }
+    }
+}
+
+inline void v64_store(simdgroup_float8x8 c, threadgroup float* cb, int mr, int nc, constant VisGemmP& p,
+                      device const half* bias, device float* Cf, device half* Ch, uint lane) {
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_store(c, cb, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int q = 0; q < 2; ++q) {
+        const int e = int(lane) * 2 + q, m = mr + (e >> 3), n = nc + (e & 7);
+        if (m < p.M && n < p.N) {
+            const float acc = cb[e];
+            const float b = p.has_bias ? float(bias[n]) : 0.0f;
+            const long o = long(m) * p.ldc + n;
+            if (EPI == 0)      Cf[o] = acc + b;
+            else if (EPI == 1) Ch[o] = half(vis_gelu_tanh(acc + b));
+            else if (EPI == 2) Ch[o] = half(vis_gelu_erf(acc + b));
+            else if (EPI == 3) Cf[o] += acc + b;
+            else if (EPI == 4) Cf[o] = acc * p.alpha;
+            else               Ch[o] = half(acc + b);
+        }
+    }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void vis_gemm64(device const half* A [[buffer(0)]], device const half* W [[buffer(1)]],
+                       device const half* bias [[buffer(2)]], device float* Cf [[buffer(3)]], device half* Ch [[buffer(4)]],
+                       constant VisGemmP& p [[buffer(5)]], constant int& vec [[buffer(6)]],
+                       uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half As[64 * V64_LD], Ws[64 * V64_LD];
+    threadgroup float Cs[4 * 64];
+    const int n0 = int(tgp.x) * 64, m0 = int(tgp.y) * 64;
+    const int rowsA = min(64, p.M - m0), rowsW = min(64, p.N - n0);
+    const device half* Ab = A + long(m0) * p.lda;
+    const device half* Wb = W + long(n0) * p.ldw;
+    const int sm = int(sg) >> 1, sn = int(sg) & 1;
+    const threadgroup half* ap = As + (sm * 32) * V64_LD;
+    const threadgroup half* bp = Ws + (sn * 32) * V64_LD;
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = c00, c02 = c00, c03 = c00, c10 = c00, c11 = c00, c12 = c00, c13 = c00;
+    simdgroup_float8x8 c20 = c00, c21 = c00, c22 = c00, c23 = c00, c30 = c00, c31 = c00, c32 = c00, c33 = c00;
+    const bool act = sm * 32 < rowsA && sn * 32 < rowsW;
+    for (int k0 = 0; k0 < p.K; k0 += 64) {
+        v64_load(Ab, p.lda, rowsA, p.K, k0, As, int(tid), vec);
+        v64_load(Wb, p.ldw, rowsW, p.K, k0, Ws, int(tid), vec);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (act) {
+            #pragma unroll
+            for (int kk = 0; kk < 64; kk += 8) {
+                simdgroup_half8x8 a0, a1, a2, a3, b0, b1, b2, b3;
+                simdgroup_load(a0, ap + kk, V64_LD);
+                simdgroup_load(a1, ap + 8 * V64_LD + kk, V64_LD);
+                simdgroup_load(a2, ap + 16 * V64_LD + kk, V64_LD);
+                simdgroup_load(a3, ap + 24 * V64_LD + kk, V64_LD);
+                simdgroup_load(b0, bp + kk, V64_LD, ulong2(0, 0), true);
+                simdgroup_load(b1, bp + 8 * V64_LD + kk, V64_LD, ulong2(0, 0), true);
+                simdgroup_load(b2, bp + 16 * V64_LD + kk, V64_LD, ulong2(0, 0), true);
+                simdgroup_load(b3, bp + 24 * V64_LD + kk, V64_LD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(c00, a0, b0, c00); simdgroup_multiply_accumulate(c01, a0, b1, c01);
+                simdgroup_multiply_accumulate(c02, a0, b2, c02); simdgroup_multiply_accumulate(c03, a0, b3, c03);
+                simdgroup_multiply_accumulate(c10, a1, b0, c10); simdgroup_multiply_accumulate(c11, a1, b1, c11);
+                simdgroup_multiply_accumulate(c12, a1, b2, c12); simdgroup_multiply_accumulate(c13, a1, b3, c13);
+                simdgroup_multiply_accumulate(c20, a2, b0, c20); simdgroup_multiply_accumulate(c21, a2, b1, c21);
+                simdgroup_multiply_accumulate(c22, a2, b2, c22); simdgroup_multiply_accumulate(c23, a2, b3, c23);
+                simdgroup_multiply_accumulate(c30, a3, b0, c30); simdgroup_multiply_accumulate(c31, a3, b1, c31);
+                simdgroup_multiply_accumulate(c32, a3, b2, c32); simdgroup_multiply_accumulate(c33, a3, b3, c33);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (!act) return;
+    threadgroup float* cb = Cs + int(sg) * 64;
+    const int mr = m0 + sm * 32, nc = n0 + sn * 32;
+    v64_store(c00, cb, mr,      nc, p, bias, Cf, Ch, lane); v64_store(c01, cb, mr,      nc + 8, p, bias, Cf, Ch, lane);
+    v64_store(c02, cb, mr,      nc + 16, p, bias, Cf, Ch, lane); v64_store(c03, cb, mr,      nc + 24, p, bias, Cf, Ch, lane);
+    v64_store(c10, cb, mr + 8,  nc, p, bias, Cf, Ch, lane); v64_store(c11, cb, mr + 8,  nc + 8, p, bias, Cf, Ch, lane);
+    v64_store(c12, cb, mr + 8,  nc + 16, p, bias, Cf, Ch, lane); v64_store(c13, cb, mr + 8,  nc + 24, p, bias, Cf, Ch, lane);
+    v64_store(c20, cb, mr + 16, nc, p, bias, Cf, Ch, lane); v64_store(c21, cb, mr + 16, nc + 8, p, bias, Cf, Ch, lane);
+    v64_store(c22, cb, mr + 16, nc + 16, p, bias, Cf, Ch, lane); v64_store(c23, cb, mr + 16, nc + 24, p, bias, Cf, Ch, lane);
+    v64_store(c30, cb, mr + 24, nc, p, bias, Cf, Ch, lane); v64_store(c31, cb, mr + 24, nc + 8, p, bias, Cf, Ch, lane);
+    v64_store(c32, cb, mr + 24, nc + 16, p, bias, Cf, Ch, lane); v64_store(c33, cb, mr + 24, nc + 24, p, bias, Cf, Ch, lane);
+}
+
+// qkv float [N, 3, H, hd] → Q, K, V half [H, Np, hd] (Np = N dibulatkan ke 32; baris bantalan tetap nol dari host)
+// dengan RoPE 2D seperti vis_rope_split. V TIDAK ditranspos (dibaca per blok kunci oleh vis_flash).
+kernel void vis_rope_split_f(device const float* qkv [[buffer(0)]], device const float* cosb [[buffer(1)]], device const float* sinb [[buffer(2)]],
+                             device half* Q [[buffer(3)]], device half* K [[buffer(4)]], device half* V [[buffer(5)]],
+                             constant int4& p [[buffer(6)]], constant int& Np [[buffer(7)]],
+                             uint gid [[thread_position_in_grid]])
+{
+    const int N = p.x, H = p.y, hd = p.z, half_d = p.w;
+    if (int(gid) >= N * H * half_d) return;
+    const int d = int(gid) % half_d, nh = int(gid) / half_d, h = nh % H, n = nh / H;
+    const long row = long(n) * 3 * H * hd;
+    const float c = cosb[n * half_d + d], s = sinb[n * half_d + d];
+    const long qo = row + long(h) * hd, ko = row + long(H + h) * hd, vo = row + long(2 * H + h) * hd;
+    const float q1 = qkv[qo + d], q2 = qkv[qo + d + half_d];
+    const float k1 = qkv[ko + d], k2 = qkv[ko + d + half_d];
+    const long o = (long(h) * Np + n) * hd;
+    Q[o + d] = half(q1 * c - q2 * s);  Q[o + d + half_d] = half(q2 * c + q1 * s);
+    K[o + d] = half(k1 * c - k2 * s);  K[o + d + half_d] = half(k2 * c + k1 * s);
+    V[o + d] = half(qkv[vo + d]);      V[o + d + half_d] = half(qkv[vo + d + half_d]);
+}
+
+// Atensi gabungan (flash) non-kausal: semua patch satu gambar saling melihat. Tanpa matriks skor penuh N×N
+// (jalur V2 butuh N² float: 37 MB di 3072 patch, puluhan GB di gambar maksimum).
+// TG = 32 query (4 simdgroup × 8 baris) untuk satu kepala; blok kunci 32 dimuat ke threadgroup.
+// Per blok: S = Q·Kᵀ (float) → softmax daring per baris (basis 2, skala·log2e) → P half → O = diag(α)·O + P·V.
+// Baris kunci ≥ N dimasker (−1e30); baris bantalan Q/K/V bernilai nol sehingga aman dibaca.
+struct VisAttnP { int N, Np, ldo; float scale_log2; };
+
+template <int HD>
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void vis_flash(device const half* Q [[buffer(0)]], device const half* K [[buffer(1)]], device const half* V [[buffer(2)]],
+                      device half* O [[buffer(3)]], constant VisAttnP& p [[buffer(4)]],
+                      uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr int HT = HD / 8, LD = HD + 8;
+    threadgroup half Ks[32 * LD], Vs[32 * LD];
+    threadgroup float Ss[4 * 256];
+    threadgroup half Ps[4 * 256];
+    threadgroup float Ds[4 * 64];
+    const int h = int(tgp.y), q0 = int(tgp.x) * 32 + int(sg) * 8;
+    const long hoff = long(h) * p.Np * HD;
+    threadgroup float* ss = Ss + int(sg) * 256;
+    threadgroup half* ps = Ps + int(sg) * 256;
+    threadgroup float* ds = Ds + int(sg) * 64;
+    simdgroup_half8x8 qf[HT];
+    simdgroup_float8x8 of[HT];
+    #pragma unroll
+    for (int i = 0; i < HT; ++i) {
+        simdgroup_load(qf[i], Q + hoff + long(q0) * HD + i * 8, HD);
+        of[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    for (int i = int(lane); i < 64; i += 32) ds[i] = 0.0f;
+    const int r = int(lane) >> 2, c = (int(lane) & 3) * 8;
+    float m_r = -1e30f, l_r = 0.0f;
+    for (int k0 = 0; k0 < p.N; k0 += 32) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int t = int(tid); t < 32 * HT; t += 128) {
+            const int kr = t / HT, kc = (t % HT) * 8;
+            const long src = hoff + long(k0 + kr) * HD + kc;
+            threadgroup half4* dk = (threadgroup half4*)(Ks + kr * LD + kc);
+            threadgroup half4* dv = (threadgroup half4*)(Vs + kr * LD + kc);
+            const device half4* sk = (const device half4*)(K + src);
+            const device half4* sv = (const device half4*)(V + src);
+            dk[0] = sk[0]; dk[1] = sk[1];
+            dv[0] = sv[0]; dv[1] = sv[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), s1 = s0, s2 = s0, s3 = s0;
+        #pragma unroll
+        for (int i = 0; i < HT; ++i) {
+            simdgroup_half8x8 k0f, k1f, k2f, k3f;
+            simdgroup_load(k0f, Ks + i * 8,           LD, ulong2(0, 0), true);
+            simdgroup_load(k1f, Ks + 8 * LD + i * 8,  LD, ulong2(0, 0), true);
+            simdgroup_load(k2f, Ks + 16 * LD + i * 8, LD, ulong2(0, 0), true);
+            simdgroup_load(k3f, Ks + 24 * LD + i * 8, LD, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s0, qf[i], k0f, s0); simdgroup_multiply_accumulate(s1, qf[i], k1f, s1);
+            simdgroup_multiply_accumulate(s2, qf[i], k2f, s2); simdgroup_multiply_accumulate(s3, qf[i], k3f, s3);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(s0, ss, 32); simdgroup_store(s1, ss + 8, 32);
+        simdgroup_store(s2, ss + 16, 32); simdgroup_store(s3, ss + 24, 32);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float v[8], bm = -1e30f;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float x = (k0 + c + e < p.N) ? ss[r * 32 + c + e] * p.scale_log2 : -1e30f;
+            v[e] = x; bm = max(bm, x);
+        }
+        bm = max(bm, simd_shuffle_xor(bm, 1));
+        bm = max(bm, simd_shuffle_xor(bm, 2));
+        const float mn = max(m_r, bm), alpha = exp2(m_r - mn);
+        float sum = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) { const float pe = exp2(v[e] - mn); sum += pe; ps[r * 32 + c + e] = half(pe); }
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 2);
+        l_r = l_r * alpha + sum; m_r = mn;
+        if ((lane & 3) == 0) ds[r * 9] = alpha;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 dm;
+        simdgroup_load(dm, ds, 8);
+        simdgroup_half8x8 p0, p1, p2, p3;
+        simdgroup_load(p0, ps, 32); simdgroup_load(p1, ps + 8, 32);
+        simdgroup_load(p2, ps + 16, 32); simdgroup_load(p3, ps + 24, 32);
+        #pragma unroll
+        for (int i = 0; i < HT; ++i) {
+            simdgroup_float8x8 t;
+            simdgroup_multiply(t, dm, of[i]);
+            simdgroup_half8x8 v0, v1, v2, v3;
+            simdgroup_load(v0, Vs + i * 8,           LD);
+            simdgroup_load(v1, Vs + 8 * LD + i * 8,  LD);
+            simdgroup_load(v2, Vs + 16 * LD + i * 8, LD);
+            simdgroup_load(v3, Vs + 24 * LD + i * 8, LD);
+            simdgroup_multiply_accumulate(t, p0, v0, t); simdgroup_multiply_accumulate(t, p1, v1, t);
+            simdgroup_multiply_accumulate(t, p2, v2, t); simdgroup_multiply_accumulate(t, p3, v3, t);
+            of[i] = t;
+        }
+    }
+    // tulis O / l: tiap lane memegang baris r (sama dengan baris statistik softmax-nya), 8 kolom berurutan
+    const float inv = 1.0f / l_r;
+    const int qr = q0 + r;
+    #pragma unroll
+    for (int g = 0; g < HT; g += 4) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) if (g + j < HT) simdgroup_store(of[g + j], ss + j * 8, 32);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const int ncol = min(4, HT - g) * 8;
+        if (c < ncol && qr < p.N) {
+            device half* dst = O + long(qr) * p.ldo + long(h) * HD + g * 8 + c;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) dst[e] = half(ss[r * 32 + c + e] * inv);
+        }
+    }
+}
+template [[host_name("vis_flash_64")]] [[kernel]] decltype(vis_flash<64>) vis_flash<64>;
+template [[host_name("vis_flash_72")]] [[kernel]] decltype(vis_flash<72>) vis_flash<72>;
+template [[host_name("vis_flash_80")]] [[kernel]] decltype(vis_flash<80>) vis_flash<80>;

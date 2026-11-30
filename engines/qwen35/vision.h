@@ -149,6 +149,9 @@ struct VisionTower {
     int depth = 0, hid = 0, heads = 0, hd = 0, inter = 0, out_hidden = 0, npos = 0, side = 0;
     int patch = 16, temporal = 2, merge = 2, inch = 3;
     id<MTLComputePipelineState> pso_gemm[6] = {nil, nil, nil, nil, nil, nil}, pso_ln = nil, pso_rope = nil, pso_sm = nil;
+    // 1.7.6.dev15 jalur cepat: GEMM ubin 64 + atensi gabungan (BIHABA_VIS_FAST=0 → jalur V2)
+    id<MTLComputePipelineState> pso_g64[4] = {nil, nil, nil, nil}, pso_rope_f = nil, pso_flash = nil;
+    bool fast = true;
     struct Blk { id<MTLBuffer> qkv_w, qkv_b, proj_w, proj_b, fc1_w, fc1_b, fc2_w, fc2_b, n1_w, n1_b, n2_w, n2_b; };
     std::vector<Blk> blk;
     id<MTLBuffer> pe_w = nil, pe_b = nil, m_nw = nil, m_nb = nil, m_fc1w = nil, m_fc1b = nil, m_fc2w = nil, m_fc2b = nil;
@@ -287,6 +290,20 @@ struct VisionTower {
             };
             pso_ln = mk(@"vis_layernorm"); pso_rope = mk(@"vis_rope_split"); pso_sm = mk(@"vis_softmax");
             if (!pso_ln || !pso_rope || !pso_sm) { err = "PSO vision gagal"; return false; }
+            if (const char* fe = getenv("BIHABA_VIS_FAST")) fast = atoi(fe) != 0;
+            if (fast) {
+                for (int ep = 0; ep < 4 && fast; ++ep) {
+                    MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
+                    [fc setConstantValue:&ep type:MTLDataTypeInt atIndex:0];
+                    id<MTLFunction> f = [lib newFunctionWithName:@"vis_gemm64" constantValues:fc error:&e];
+                    pso_g64[ep] = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
+                    if (!pso_g64[ep]) fast = false;
+                }
+                pso_rope_f = mk(@"vis_rope_split_f");
+                pso_flash = mk([NSString stringWithFormat:@"vis_flash_%d", hid / heads]);   // 64 / 72 / 80
+                if (!pso_rope_f || !pso_flash) fast = false;
+                if (!fast) fprintf(stderr, "vision: jalur cepat tidak tersedia (head_dim %d) — memakai jalur V2\n", hid / heads);
+            }
 
             // ── bobot ──
             const size_t H = size_t(hid), I = size_t(inter), Dp = size_t(inch) * temporal * patch * patch;
@@ -332,6 +349,20 @@ struct VisionTower {
     void gemm(id<MTLComputeCommandEncoder> e, int epi, id<MTLBuffer> A, size_t aoff, id<MTLBuffer> W, id<MTLBuffer> bias,
               id<MTLBuffer> C, size_t coff, int M, int N, int K, int lda, int ldw, int ldc, float alpha = 1.0f, size_t woff = 0) {
         GemmP p{M, N, K, lda, ldw, ldc, 0, 0, 0, alpha, bias ? 1 : 0};
+        if (fast && epi < 4) {
+            const int vec = (lda % 4 == 0 && ldw % 4 == 0 && aoff % 8 == 0 && woff % 8 == 0) ? 1 : 0;
+            [e setComputePipelineState:pso_g64[epi]];
+            [e setBuffer:A offset:aoff atIndex:0];
+            [e setBuffer:W offset:woff atIndex:1];
+            [e setBuffer:(bias ? bias : A) offset:0 atIndex:2];
+            [e setBuffer:C offset:coff atIndex:3];
+            [e setBuffer:C offset:coff atIndex:4];
+            [e setBytes:&p length:sizeof(p) atIndex:5];
+            [e setBytes:&vec length:sizeof(vec) atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 63) / 64), NSUInteger((M + 63) / 64), 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         [e setComputePipelineState:pso_gemm[epi]];
         [e setBuffer:A offset:aoff atIndex:0];
         [e setBuffer:W offset:woff atIndex:1];
@@ -358,8 +389,12 @@ struct VisionTower {
         auto fbuf = [&](size_t n) { return [dev newBufferWithLength:std::max<size_t>(n * 4, 16) options:MTLResourceStorageModeShared]; };
         auto hbuf = [&](size_t n) { return [dev newBufferWithLength:std::max<size_t>(n * 2, 16) options:MTLResourceStorageModeShared]; };
         id<MTLBuffer> b_pix = hbuf(size_t(N) * Dp), b_hidden = fbuf(size_t(N) * H), b_ln = hbuf(size_t(N) * H);
-        id<MTLBuffer> b_qkv = fbuf(size_t(N) * 3 * H), b_Q = hbuf(size_t(N) * H), b_K = hbuf(size_t(N) * H), b_Vt = hbuf(size_t(N) * H);
-        id<MTLBuffer> b_S = fbuf(size_t(N) * N), b_P = hbuf(size_t(N) * N), b_O = hbuf(size_t(N) * H), b_H = hbuf(size_t(N) * I);
+        // jalur cepat: Q/K/V [heads, Np, hd] dengan Np = N dibulatkan ke 32, bantalan nol; tanpa S/P N×N
+        const int Np = fast ? (N + 31) / 32 * 32 : N;
+        id<MTLBuffer> b_qkv = fbuf(size_t(N) * 3 * H), b_Q = hbuf(size_t(Np) * H), b_K = hbuf(size_t(Np) * H), b_Vt = hbuf(size_t(Np) * H);
+        if (fast) { memset([b_Q contents], 0, [b_Q length]); memset([b_K contents], 0, [b_K length]); memset([b_Vt contents], 0, [b_Vt length]); }
+        id<MTLBuffer> b_S = fast ? nil : fbuf(size_t(N) * N), b_P = fast ? nil : hbuf(size_t(N) * N);
+        id<MTLBuffer> b_O = hbuf(size_t(N) * H), b_H = hbuf(size_t(N) * I);
         id<MTLBuffer> b_M1 = hbuf(size_t(NM) * MH), b_out = fbuf(size_t(NM) * out_hidden);
         id<MTLBuffer> b_cos = fbuf(size_t(N) * half_d), b_sin = fbuf(size_t(N) * half_d);
         {   // piksel → half
@@ -411,12 +446,20 @@ struct VisionTower {
             const Blk& k = blk[size_t(l)];
             layernorm(e, b_hidden, k.n1_w, k.n1_b, b_ln, N, H);
             gemm(e, 0, b_ln, 0, k.qkv_w, k.qkv_b, b_qkv, 0, N, 3 * H, H, H, H, 3 * H);
-            [e setComputePipelineState:pso_rope];
+            [e setComputePipelineState:(fast ? pso_rope_f : pso_rope)];
             [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:b_cos offset:0 atIndex:1]; [e setBuffer:b_sin offset:0 atIndex:2];
             [e setBuffer:b_Q offset:0 atIndex:3]; [e setBuffer:b_K offset:0 atIndex:4]; [e setBuffer:b_Vt offset:0 atIndex:5];
             [e setBytes:rp length:sizeof(rp) atIndex:6];
+            if (fast) [e setBytes:&Np length:sizeof(Np) atIndex:7];
             [e dispatchThreads:MTLSizeMake(NSUInteger(N * heads * half_d), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            for (int h = 0; h < heads; ++h) {
+            if (fast) {
+                struct { int N, Np, ldo; float scale_log2; } ap{N, Np, H, scale * 1.4426950408889634f};
+                [e setComputePipelineState:pso_flash];
+                [e setBuffer:b_Q offset:0 atIndex:0]; [e setBuffer:b_K offset:0 atIndex:1]; [e setBuffer:b_Vt offset:0 atIndex:2];
+                [e setBuffer:b_O offset:0 atIndex:3]; [e setBytes:&ap length:sizeof(ap) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(NSUInteger(Np / 32), NSUInteger(heads), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            for (int h = 0; h < heads && !fast; ++h) {
                 const size_t qo = size_t(h) * N * hd * 2;   // byte offset Q/K/Vt kepala h
                 gemm(e, 4, b_Q, qo, b_K, nil, b_S, 0, N, N, hd, hd, hd, N, scale, qo);
                 [e setComputePipelineState:pso_sm];

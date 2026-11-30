@@ -887,3 +887,28 @@ dev13 hasil: uji_semua LULUS 5 kelas + baris vision. cek_vision_api 3b pertama g
 memakai mode thinking (cache sesi Python sengaja mati di thinking; DeltaNet tidak bisa mundur → tanpa id persis tidak ada
 reuse). 3b kini diuji dalam mode non-thinking seperti Web Console.
 ### 25.10 1.7.6.dev14: `scripts/banding_vision.py` — adu vision dengan mlx-vlm (ViT, TTFT, decode; 448² dan 1024×768)
+
+Hasil pertama (Qwythos-9B, M1 Max, 1.7.6.dev14):
+
+| gambar | patch | ViT ms bihaba / mlx-vlm | TTFT ms bihaba / mlx-vlm | decode tok/s |
+|---|---|---|---|---|
+| 448² | 784 | 613 / 188 | 1362 / 1303 | 55 / 56 |
+| 1024×768 | 3072 | 2988 / 794 | 5661 / 3673 | 54 / 55 |
+
+Prefill teks setara/lebih cepat (1024×768: 5661 − 2988 = 2673 ms vs mlx ±2879 ms); seluruh ketertinggalan TTFT ada di ViT
+(3.3–3.8× lebih lambat). Penyebab: `vis_gemm` V2 memuat skalar dengan ubin 32×64 (±1.2 TFLOPS), dan atensi per kepala
+memakai GEMM K = 72 + matriks skor penuh N×N float (37 MB di 3072 patch; di gambar maksimum 16.7 MP, N ≈ 65k → puluhan GB).
+
+### 25.11 1.7.6.dev15: jalur cepat ViT — GEMM ubin 64 fp16 + atensi gabungan (flash)
+
+Default; `BIHABA_VIS_FAST=0` → jalur V2 (untuk A/B). Jalur teks tidak tersentuh (semua di vision.metal / vision.h).
+
+- `vis_gemm64`: pola `qmm_4b_gemm64` untuk bobot fp16 — ubin 64×64, BK 64, 4 simdgroup 2×2 masing-masing 32×32
+  (16 akumulator; 8 load per 16 MMA). Muat 8 half per potongan (2× half4) bila lda/ldw kelipatan 4; potongan di luar
+  M/N/K diisi nol (fc2 K = 4304 punya ekor 16). Urutan akumulasi per elemen sama dengan V2 (k naik per 8).
+- `vis_flash<HD>` (64/72/80): TG = 32 query × 1 kepala (4 simdgroup × 8 baris), blok kunci 32 di threadgroup.
+  S = Q·Kᵀ float → softmax daring per baris (basis 2, skala·log2e; 4 lane per baris, reduksi shuffle) → P half (≤ 1)
+  → O = diag(α)·O + P·V (skala baris lewat MMA dengan matriks diagonal; tata letak fragmen tidak diasumsikan).
+  Q/K/V [heads, Np, hd] dengan Np = N dibulatkan ke 32, bantalan nol; kunci ≥ N dimasker −1e30. Tanpa S/P N×N.
+- Tidak bit-identik dengan V2 (softmax daring, P tak ternormalisasi) → dicek dengan kosinus terhadap mlx-vlm dan
+  baris vision uji_semua (9B harus tetap identik token).

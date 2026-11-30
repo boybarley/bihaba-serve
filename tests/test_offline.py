@@ -590,6 +590,8 @@ class TestMetalLint(unittest.TestCase):
                 m = re.match(r"^(inline|template|kernel|#define|static)\b", line)
                 if m:
                     cur = m.group(1)
+                elif cur == "template" and re.match(r"^\[\[kernel\b", line):
+                    cur = "kernel"   # kernel templat: `template <...>` lalu `[[kernel, ...]] void nama(`
                 if re.match(r"\s+threadgroup\s+\w+\s+\w+\s*\[", line) and cur in ("inline", "template"):
                     bad.append(f"{f}:{i}: {line.strip()}")
         self.assertEqual(bad, [], "variabel threadgroup di fungsi non-kernel (Metal menolak):\n" + "\n".join(bad))
