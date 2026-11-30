@@ -25,7 +25,7 @@ struct QMVParams        { int K, N, gs_shift; };
 struct QMVMultiParams   { int M, K, N, gs_shift; };
 struct Conv1dParams     { int M, C, k_size; };
 struct DeltaNetParams   { int M, n_kh, n_vh, k_hd, v_hd; float eps; };
-struct QKNormRopeParams { int M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; };
+struct QKNormRopeParams { int M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int mrope, mr_hlim, mr_wlim; };
 struct GQA256Params     { int M, n_heads, n_kv_heads, pos, max_seq; };
 struct TopKParams       { int M, E, top_k; };
 struct MoEProjParams    { int M, K, N, top_k, gs_shift; ulong stride_w, stride_s; };
@@ -1926,11 +1926,21 @@ kernel void q35_qknorm_rope_kv(
     device const half* cos_t [[buffer(7)]], device const half* sin_t [[buffer(8)]],
     device const half* q_norm [[buffer(9)]], device const half* k_norm [[buffer(10)]],
     constant QKNormRopeParams& p [[buffer(11)]],
+    device const int* mpos [[buffer(12)]],
     uint2 tg_id [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
 {
     const int h = int(tg_id.x), m = int(tg_id.y);
     if (h >= p.n_heads || m >= p.M) return;
     const int hd = p.head_dim, half_r = p.rope_dim >> 1, cur_pos = p.pos + m, q_stride = p.n_heads * hd;
+    // 1.7.6.dev8 MRoPE (vision): posisi rotary per baris (t, h, w) dari mpos; frekuensi j (= lane) memakai posisi h bila
+    // j ≡ 1 (mod 3) dan j < mr_hlim, posisi w bila j ≡ 2 (mod 3) dan j < mr_wlim, selain itu t. Slot KV tetap cur_pos.
+    // mrope = 0 (tanpa gambar) → rpos = cur_pos, identik dengan sebelumnya.
+    int rpos = cur_pos;
+    if (p.mrope) {
+        const int j = int(lane);
+        const int axis = (j % 3 == 1 && j < p.mr_hlim) ? 1 : ((j % 3 == 2 && j < p.mr_wlim) ? 2 : 0);
+        rpos = mpos[m * 3 + axis];
+    }
     const device half* q_src = q_and_gate + m * (2 * q_stride) + h * (2 * hd);
     const device half* g_src = q_src + hd;
 
@@ -1942,7 +1952,7 @@ kernel void q35_qknorm_rope_kv(
     }
     const float q_inv = rsqrt(simd_sum(q_ss) / float(hd) + p.eps);
     for (int k = 0; k < 8; ++k) qv[k] *= q_inv * float(q_norm[k * 32 + int(lane)]);
-    const float c = float(cos_t[cur_pos * half_r + int(lane)]), s = float(sin_t[cur_pos * half_r + int(lane)]);
+    const float c = float(cos_t[rpos * half_r + int(lane)]), s = float(sin_t[rpos * half_r + int(lane)]);
     const float rq0 = qv[0] * c - qv[1] * s, rq1 = qv[1] * c + qv[0] * s;
     qv[0] = rq0; qv[1] = rq1;
     for (int k = 0; k < 8; ++k) q_out[m * q_stride + h * hd + k * 32 + int(lane)] = half(qv[k]);
@@ -1962,6 +1972,14 @@ kernel void q35_qknorm_rope_kv(
         kv[0] = rk0; kv[1] = rk1;
         for (int k = 0; k < 8; ++k) k_cache[dst + k * 32 + int(lane)] = half(kv[k]);
     }
+}
+
+// 1.7.6.dev8 vision: salin baris embedding gambar (half) ke aliran residual b_x. p = (dim, baris_sumber0, baris_tujuan0, jumlah)
+kernel void vis_inject_rows(device const half* src [[buffer(0)]], device half* x [[buffer(1)]], constant int4& p [[buffer(2)]],
+                            uint2 gid [[thread_position_in_grid]])
+{
+    if (int(gid.x) >= p.x || int(gid.y) >= p.w) return;
+    x[ulong(p.z + int(gid.y)) * ulong(p.x) + gid.x] = src[ulong(p.y + int(gid.y)) * ulong(p.x) + gid.x];
 }
 
 kernel void gqa_attention_256_gated(

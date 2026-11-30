@@ -42,7 +42,7 @@ struct QMVParams        { int32_t K, N, gs_shift; };
 struct QMVMultiParams   { int32_t M, K, N, gs_shift; };
 struct Conv1dParams     { int32_t M, C, k_size; };
 struct DeltaNetParams   { int32_t M, n_kh, n_vh, k_hd, v_hd; float eps; };
-struct QKNormRopeParams { int32_t M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; };
+struct QKNormRopeParams { int32_t M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int32_t mrope = 0, mr_hlim = 0, mr_wlim = 0; };
 struct GQA256Params     { int32_t M, n_heads, n_kv_heads, pos, max_seq; };
 struct AttnSplitParams  { int32_t M, n_heads, n_kv_heads, pos, max_seq, n_blk; };
 struct TopKParams       { int32_t M, E, top_k; };
@@ -457,6 +457,13 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_dn_m1=nil, pso_dn_spec=nil;
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa256=nil;
+    // 1.7.6.dev8 vision: embedding gambar disisipkan ke b_x, posisi MRoPE (t,h,w) per baris, delta posisi sesudah gambar.
+    struct VisCtx { bool active = false; int start = 0, count = 0, delta = 0; std::vector<int32_t> pos3; id<MTLBuffer> emb = nil; };
+    VisCtx vis;
+    int mr_hlim = 0, mr_wlim = 0;          // dari mrope_section [t, h, w]: 3·h dan 3·w (dibatasi half_r)
+    id<MTLBuffer> b_mpos = nil;            // [MAX_P, 3] int32
+    bool cur_mrope = false;
+    id<MTLComputePipelineState> pso_vis_inject = nil;
     id<MTLComputePipelineState> pso_router_sh4=nil, pso_router_sh8=nil, pso_topk=nil, pso_combine=nil;
     id<MTLComputePipelineState> pso_moe_sw1[5], pso_moe_dn1[5];
     // 1.7.0.dev10: expert berkelompok untuk prefill (env BIHABA_MOE_GROUP=0 → jalur lama)
@@ -825,6 +832,15 @@ struct Qwen35Engine {
         double prf = tc[@"partial_rotary_factor"] ? [tc[@"partial_rotary_factor"] doubleValue]
                    : (rp && rp[@"partial_rotary_factor"] ? [rp[@"partial_rotary_factor"] doubleValue] : 0.25);
         rope_dim = int(std::llround(head_dim * prf));
+        {   // 1.7.6.dev8 MRoPE (vision): batas selector interleaved dari mrope_section [t, h, w]
+            NSDictionary* rs = rp ? rp : tc[@"rope_scaling"];
+            NSArray* sec = rs ? rs[@"mrope_section"] : nil;
+            if (!sec && tc[@"rope_scaling"]) sec = tc[@"rope_scaling"][@"mrope_section"];
+            const int hr = rope_dim / 2;
+            if ([sec isKindOfClass:[NSArray class]] && sec.count == 3) {
+                mr_hlim = std::min(3 * [sec[1] intValue], hr); mr_wlim = std::min(3 * [sec[2] intValue], hr);
+            } else { mr_hlim = std::min(33, hr); mr_wlim = std::min(30, hr); }
+        }
         double theta = (rp && rp[@"rope_theta"]) ? [rp[@"rope_theta"] doubleValue]
                      : (tc[@"rope_theta"] ? [tc[@"rope_theta"] doubleValue] : 10000000.0);
         int half_r = rope_dim / 2;
@@ -1100,6 +1116,7 @@ struct Qwen35Engine {
         pso_commit_conv   = make_pso(dev, lib, "deltanet_commit_conv1d",  false, bf);
         pso_commit_dn     = make_pso(dev, lib, "deltanet_commit_state",   false, bf);
         pso_qk_rope       = make_pso(dev, lib, "q35_qknorm_rope_kv",      false, bf);
+        pso_vis_inject    = make_pso(dev, lib, "vis_inject_rows",         false, bf);
         pso_gqa256        = make_pso(dev, lib, "gqa_attention_256_gated", false, bf);
         pso_router_sh4    = make_pso(dev, lib, "moe_router_shgate_4b",    false, bf);
         pso_router_sh8    = make_pso(dev, lib, "moe_router_shgate_8b",    false, bf);
@@ -1140,6 +1157,7 @@ struct Qwen35Engine {
         };
         b_tok       = mkbuf(MAX_P * sizeof(int32_t));
         b_x         = mkbuf(MAX_P * dim * 2);
+        b_mpos      = mkbuf(size_t(MAX_P) * 3 * sizeof(int32_t));
         b_xn        = mkbuf(MAX_P * dim * 2);
         b_qkv       = mkbuf(MAX_P * qkv_lin_dim * 2);
         b_z         = mkbuf(MAX_P * val_lin_dim * 2);
@@ -1624,6 +1642,7 @@ struct Qwen35Engine {
             bar(e);
 
             QKNormRopeParams qp{M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq, rms_eps};
+            if (cur_mrope) { qp.mrope = 1; qp.mr_hlim = mr_hlim; qp.mr_wlim = mr_wlim; }
             set_pso(e, pso_qk_rope);
             [e setBuffer:b_q_raw offset:0 atIndex:0]; [e setBuffer:b_k offset:0 atIndex:1]; [e setBuffer:b_v offset:0 atIndex:2];
             [e setBuffer:b_q offset:0 atIndex:3]; [e setBuffer:b_gate offset:0 atIndex:4];
@@ -1631,6 +1650,7 @@ struct Qwen35Engine {
             [e setBuffer:cos_s.buf offset:cos_s.off atIndex:7]; [e setBuffer:sin_s.buf offset:sin_s.off atIndex:8];
             [e setBuffer:L.q_norm.buf offset:L.q_norm.off atIndex:9]; [e setBuffer:L.k_norm.buf offset:L.k_norm.off atIndex:10];
             [e setBytes:&qp length:sizeof(qp) atIndex:11];
+            [e setBuffer:b_mpos offset:0 atIndex:12];
             [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             bar(e);
 
@@ -1805,6 +1825,19 @@ struct Qwen35Engine {
         }
         const auto t_enc0 = std::chrono::steady_clock::now();
         memcpy([b_tok contents], ids, size_t(M) * sizeof(int32_t));
+        // vision: posisi MRoPE per baris (teks sebelum gambar: s; token gambar: pos3; sesudah gambar: s + delta)
+        cur_mrope = vis.active;
+        if (cur_mrope) {
+            int32_t* mp = (int32_t*)[b_mpos contents];
+            for (int m = 0; m < M; ++m) {
+                const int s_ = pos + m;
+                if (s_ < vis.start) { mp[m * 3] = mp[m * 3 + 1] = mp[m * 3 + 2] = s_; }
+                else if (s_ < vis.start + vis.count) {
+                    const size_t k = size_t(s_ - vis.start) * 3;
+                    mp[m * 3] = vis.pos3[k]; mp[m * 3 + 1] = vis.pos3[k + 1]; mp[m * 3 + 2] = vis.pos3[k + 2];
+                } else { mp[m * 3] = mp[m * 3 + 1] = mp[m * 3 + 2] = s_ + vis.delta; }
+            }
+        }
         @autoreleasepool {
         id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -1822,6 +1855,14 @@ struct Qwen35Engine {
         [e setBuffer:b_x offset:0 atIndex:4]; [e setBytes:&ep length:sizeof(ep) atIndex:5]; [e setBytes:&ebits length:sizeof(ebits) atIndex:6];
         [e dispatchThreads:MTLSizeMake(dim, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         bar(e);
+        if (vis.active && vis.emb && pos < vis.start + vis.count && pos + M > vis.start) {   // embedding gambar menimpa token pad
+            const int r0 = std::max(pos, vis.start), r1 = std::min(pos + M, vis.start + vis.count);
+            const int ip[4] = {dim, r0 - vis.start, r0 - pos, r1 - r0};
+            set_pso(e, pso_vis_inject);
+            [e setBuffer:vis.emb offset:0 atIndex:0]; [e setBuffer:b_x offset:0 atIndex:1]; [e setBytes:ip length:sizeof(ip) atIndex:2];
+            [e dispatchThreads:MTLSizeMake(NSUInteger(dim), NSUInteger(r1 - r0), 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            bar(e);
+        }
 
         for (int l = 0; l < n_layers; ++l) {
             enc_layer_attn(e, M, l, pos, prefill);
@@ -2644,6 +2685,63 @@ int main(int argc, char** argv) {
         Qwen35Engine eng;
         eng.prefill_chunk = prefill_chunk;
         if (!eng.load(model_path, override_topk, willneed, req_max_seq)) return 1;
+
+        // 1.7.6.dev8 — vision V3: gambar + prompt (id token sudah berisi token pad gambar) → greedy, dibandingkan dengan mlx-vlm
+        //   bihaba-qwen35 <model_dir> --vision-gen <gambar> <ids.txt> [n_token]
+        for (int i = 2; i + 2 < argc; ++i) if (strcmp(argv[i], "--vision-gen") == 0) {
+            const int ngen = (i + 3 < argc && argv[i + 3][0] != '-') ? atoi(argv[i + 3]) : 48;
+            VisionPreCfg vc; vision_read_cfg(model_path, vc);
+            VisionPreOut vo; std::string err;
+            if (!vision_preprocess(argv[i + 1], vc, vo, err)) { fprintf(stderr, "vision: %s\n", err.c_str()); return 1; }
+            VisionTower vt;
+            if (!vt.load(model_path, eng.dev)) { fprintf(stderr, "vision: %s\n", vt.err.c_str()); return 1; }
+            std::vector<float> emb; double gms = 0.0;
+            if (!vt.run(vo, emb, &gms)) { fprintf(stderr, "vision: %s\n", vt.err.c_str()); return 1; }
+            std::vector<int32_t> ids;
+            if (FILE* f = fopen(argv[i + 2], "r")) { int v; while (fscanf(f, "%d", &v) == 1) ids.push_back(v); fclose(f); }
+            int img_tok = 248056;
+            if (NSData* cd = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(model_path + "/config.json").c_str()]]) {
+                NSDictionary* cj = [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil];
+                if (cj[@"image_token_id"]) img_tok = [cj[@"image_token_id"] intValue];
+            }
+            int start = -1, count = 0;
+            for (size_t k = 0; k < ids.size(); ++k) if (ids[k] == img_tok) { if (start < 0) start = int(k); count++; }
+            const int NM = int(emb.size()) / vt.out_hidden, gh2 = vo.grid_h / vc.merge, gw2 = vo.grid_w / vc.merge;
+            if (start < 0 || count != NM || vt.out_hidden != eng.dim) {
+                fprintf(stderr, "vision: token gambar %d (mulai %d) ≠ embedding %d, atau out_hidden %d ≠ dim %d\n",
+                        count, start, NM, vt.out_hidden, eng.dim);
+                return 1;
+            }
+            eng.vis.active = true; eng.vis.start = start; eng.vis.count = count;
+            eng.vis.pos3.resize(size_t(count) * 3);
+            for (int k = 0; k < count; ++k) {
+                eng.vis.pos3[size_t(k) * 3 + 0] = start;
+                eng.vis.pos3[size_t(k) * 3 + 1] = start + k / gw2;
+                eng.vis.pos3[size_t(k) * 3 + 2] = start + k % gw2;
+            }
+            eng.vis.delta = (start + std::max(gh2, gw2)) - (start + count);   // posisi teks sesudah gambar = indeks + delta
+            eng.vis.emb = [eng.dev newBufferWithLength:emb.size() * 2 options:MTLResourceStorageModeShared];
+            { uint16_t* h = (uint16_t*)[eng.vis.emb contents]; for (size_t k = 0; k < emb.size(); ++k) h[k] = f32_to_f16_bits(emb[k]); }
+            eng.reset_states(); eng.ram_snap = StateSnapshot{};
+            int pos = 0; int32_t t = 0;
+            auto ta = std::chrono::high_resolution_clock::now();
+            eng.prefill_range(ids, 0, ids.size(), pos, true, false, &t, nullptr, nullptr);
+            const double pms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
+            std::vector<int32_t> out{t};
+            auto tb = std::chrono::high_resolution_clock::now();
+            for (int k = 1; k < ngen; ++k) {
+                if (std::find(eng.eos_ids.begin(), eng.eos_ids.end(), t) != eng.eos_ids.end()) break;
+                eng.run_step_m(&t, 1, pos, &t, true, RepRowsParams{}); pos++;
+                out.push_back(t);
+            }
+            const double dms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tb).count();
+            printf("▸ vision-gen: prompt %zu token (gambar %d token mulai %d, delta %d) | ViT %.0f ms | prefill %.0f ms | decode %.1f tok/s\n",
+                   ids.size(), count, start, eng.vis.delta, gms, pms, out.size() > 1 ? 1000.0 * double(out.size() - 1) / dms : 0.0);
+            printf("▸ vision-gen ids:");
+            for (int32_t v : out) printf(" %d", v);
+            printf("\n");
+            return 0;
+        }
 
         if (!state_path.empty()) {
             auto ts0 = std::chrono::high_resolution_clock::now();

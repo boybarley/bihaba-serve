@@ -819,3 +819,17 @@ Kernel: `vis_gemm` (ubin 32×64, BK 32, batas M/N/K nol; epilog bias / GELU-tanh
 P·V (O ditulis langsung berselang kepala ke [N, 1152]). Embedding posisi bilinear + cos/sin RoPE dihitung di CPU.
 Uji: `bihaba-qwen35 <model> --vision-vit <gambar> <out.f32>` lalu `cek_vision.py out.f32 vit_out.f32 --cos 0.999`.
 Versi pertama mengutamakan kebenaran; optimasi (atensi fused, GEMM g64) setelah cocok.
+
+V2 hasil (9B, gambar uji 448²): embedding [196, 4096], kemiripan kosinus 0.999934, galat relatif L2 1.15%, norma sama
+(159.8). Muat bobot vision 1.6 s, ViT GPU 611 ms (versi kebenaran, belum dioptimasi).
+
+### 25.4 1.7.6.dev8: V3 — embedding gambar + MRoPE di decoder
+- `q35_qknorm_rope_kv`: opsi MRoPE (`mrope` = 1): posisi rotary per baris dari buffer (t, h, w), selector interleaved per
+  frekuensi (lane): h bila j ≡ 1 (mod 3) dan j < 3·sec_h, w bila j ≡ 2 (mod 3) dan j < 3·sec_w, selain itu t. Slot KV cache
+  tetap indeks urutan. mrope = 0 → rpos = cur_pos, aritmetika sama dengan sebelumnya (jalur teks harus tetap identik:
+  diverifikasi uji_semua).
+- `vis_inject_rows`: baris embedding gambar (half) menimpa baris token pad di b_x setelah embed_lookup.
+- `VisCtx` di engine: mulai/jumlah token gambar, pos3 = (s, s + i_h, s + i_w) di grid merge, delta = (s + max(gh/2, gw/2))
+  − (s + jumlah) untuk teks sesudah gambar (sama dengan get_rope_index mlx-vlm).
+- Uji end-to-end: `bihaba-qwen35 <model> --vision-gen <gambar> <ids.txt> [n]`; `scripts/cek_vision_gen.py <model>` memakai
+  input_ids acuan mlx-vlm lalu membandingkan teks greedy.
