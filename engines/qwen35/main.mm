@@ -222,7 +222,7 @@ static int kernel_group(const char* fn) {
     if (pre("dense_swiglu")) return G_FFN;
     if (pre("qmv_") || pre("qmm_") || pre("q35_qkv_proj") || pre("deltanet_in_proj")) return G_PROJ;
     if (pre("q35_qknorm_rope") || pre("tr_qknorm_rope")) return G_ROPE;
-    if (pre("gqa_attention") || pre("attn_split") || pre("attn_merge")) return G_ATTN;
+    if (pre("gqa_attention") || pre("attn_split") || pre("attn_merge") || pre("attn_pf")) return G_ATTN;
     if (pre("deltanet_")) return G_DN;
     if (pre("moe_router") || pre("moe_topk") || pre("moe_group")) return G_ROUTER;
     if (pre("moe_swiglu") || pre("moe_down")) return G_EXPERT;
@@ -457,6 +457,9 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_dn_m1=nil, pso_dn_spec=nil;
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa256=nil;
+    // 1.8.1.dev2: attention prefill ber-ubin (flash kausal MMA) untuk M > MAX_M; BIHABA_PF_FLASH=1 (uji, kebijakan B)
+    id<MTLComputePipelineState> pso_pf_flash = nil;
+    bool pf_flash = false;
     // 1.7.6.dev8 vision: embedding gambar disisipkan ke b_x, posisi MRoPE (t,h,w) per baris, delta posisi sesudah gambar.
     // plen = panjang prompt (setelah ekspansi token gambar); pos3 = posisi (t,h,w) tiap token prompt (get_rope_index);
     // token ke-s ≥ plen (hasil generate) memakai s + delta. spans: baris embedding gambar → posisi token pad.
@@ -1122,6 +1125,8 @@ struct Qwen35Engine {
         pso_qk_rope       = make_pso(dev, lib, "q35_qknorm_rope_kv",      false, bf);
         pso_vis_inject    = make_pso(dev, lib, "vis_inject_rows",         false, bf);
         pso_gqa256        = make_pso(dev, lib, "gqa_attention_256_gated", false, bf);
+        pso_pf_flash      = make_pso(dev, lib, "attn_pf_flash256",        false, bf);
+        if (const char* pf = getenv("BIHABA_PF_FLASH")) pf_flash = atoi(pf) != 0 && pso_pf_flash;
         pso_router_sh4    = make_pso(dev, lib, "moe_router_shgate_4b",    false, bf);
         pso_router_sh8    = make_pso(dev, lib, "moe_router_shgate_8b",    false, bf);
         pso_topk          = make_pso(dev, lib, "moe_topk_and_shgate",     false, bf);
@@ -1671,6 +1676,14 @@ struct Qwen35Engine {
                 [e setBuffer:b_part_ml offset:0 atIndex:0]; [e setBuffer:b_part_o offset:0 atIndex:1]; [e setBuffer:b_gate offset:0 atIndex:2];
                 [e setBuffer:b_att offset:0 atIndex:3]; [e setBytes:&ap length:sizeof(ap) atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                bar(e);
+            } else if (pf_flash && M > MAX_M) {
+                GQA256Params gp{M, n_heads, n_kv_heads, pos, max_seq};
+                set_pso(e, pso_pf_flash);
+                [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:b_gate offset:0 atIndex:1];
+                [e setBuffer:k_caches[l] offset:0 atIndex:2]; [e setBuffer:v_caches[l] offset:0 atIndex:3];
+                [e setBuffer:b_att offset:0 atIndex:4]; [e setBytes:&gp length:sizeof(gp) atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake((M + 31) / 32, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 bar(e);
             } else {
                 GQA256Params gp{M, n_heads, n_kv_heads, pos, max_seq};
@@ -2266,6 +2279,31 @@ struct Qwen35Engine {
                 const double t = run(0, tail64);
                 ovh_grp = G_ATTN; const double ta = run(4, tail64); ovh_grp = -1;
                 printf("       ekor 64 token setelah %d: %.1f ms (attention %.1f ms = %.0f%%)\n", C, t, t - ta, 100.0 * (t - ta) / t);
+            }
+            // 1.8.1.dev2: A/B attention prefill lama vs flash kausal (BIHABA_PF_FLASH) — waktu + logit token terakhir
+            if (pso_pf_flash) {
+                const bool saved = pf_flash;
+                double tm[2], tt[2]; std::vector<float> lg[2];
+                for (int v = 0; v < 2; ++v) {
+                    pf_flash = (v == 1);
+                    tm[v] = run(0, pp);
+                    { int pos = 0; int32_t o = 0; prep(pos); prefill_range(pp, 0, pp.size(), pos, true, false, &o, nullptr, nullptr); }
+                    const __fp16* Lg = (const __fp16*)[b_logits contents];
+                    lg[v].assign(Lg, Lg + vocab);
+                    reset_states();
+                    tt[v] = C > 0 ? run(0, tail64) : 0.0;
+                }
+                pf_flash = saved;
+                int a0 = 0, a1 = 0, nd = 0; float mx = 0.0f;
+                for (int i = 0; i < vocab; ++i) {
+                    if (lg[0][size_t(i)] > lg[0][size_t(a0)]) a0 = i;
+                    if (lg[1][size_t(i)] > lg[1][size_t(a1)]) a1 = i;
+                    const float d = std::fabs(lg[0][size_t(i)] - lg[1][size_t(i)]);
+                    nd += d != 0.0f; mx = std::max(mx, d);
+                }
+                printf("       A/B flash: 512 tok %.1f → %.1f ms (%+.0f%%)", tm[0], tm[1], 100.0 * (tm[0] / tm[1] - 1.0));
+                if (C > 0) printf(" | ekor 64 %.1f → %.1f ms", tt[0], tt[1]);
+                printf(" | top1 %s | logit beda %d/%d, maks |Δ| %.4f\n", a0 == a1 ? "sama" : "BEDA", nd, vocab, mx);
             }
         }
     }

@@ -1017,3 +1017,15 @@ angka "cold" (±240 ms) sudah termasuk kompilasi shader (t0 di main.mm sebelum n
 `BIHABA_BENCH_PREFILL=1 BIHABA_BENCH_PFCTX=0,2048,4096,8192 bihaba-serve bench --max-seq 8704 …`: per konteks C, riwayat
 C token diprefill dulu (tidak diukur), lalu 512 token berikutnya diatribusi per kelompok kernel (kelompok dikosongkan →
 selisih waktu), plus waktu ekor 64 token dan porsi attention-nya. Dasar keputusan sebelum menulis kernel flash kausal.
+
+Hasil dev1 (9B, 512 token setelah riwayat C): C=0 1626 ms (attention 1%), 2048 1908 ms (16%), 4096 2236 ms (28%),
+8192 2915 ms (**45%**, 1310 ms ≈ 566 GFLOP → 0.43 TF). Ekor 64 token: 256 / 293 / 372 ms, attention 12 / 23 / **39%**.
+Proyeksi/FFN tetap ±1550 ms (tidak bergantung C). → audit benar: attention prefill skalar jadi hambatan di konteks panjang.
+
+### 27.2 1.8.1.dev2 (uji): `attn_pf_flash256` — attention prefill flash kausal MMA (`BIHABA_PF_FLASH=1`)
+TG = 32 posisi × 1 head, 8 simdgroup = 4 kelompok query × 2 paruh dimensi (128) → register per lane ±16 fragmen Q +
+16 akumulator O (varian vision 16 baris kalah karena register). S parsial kedua paruh ditukar lewat threadgroup dan
+dijumlah (komutatif → identik di kedua paruh); K lalu V memakai buffer threadgroup yang sama (25 KB, 4 barrier / 32 kunci).
+Softmax register (tata letak fragmen vis_flash_r), masker kausal, blok di atas posisi terakhir TG dilewati, gate sigmoid
+sama. Hanya M > MAX_M (prefill); decode/verifikasi tetap kernel lama. A/B di atribusi: waktu 512 tok & ekor 64,
+top1 dan maks |Δlogit| token terakhir.
