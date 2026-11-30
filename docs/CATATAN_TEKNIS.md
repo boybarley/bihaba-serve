@@ -771,3 +771,8 @@ section [11, 11, 10] di 64 dim rotary; untuk token teks (t = h = w = pos) identi
 Rencana: (1) decode gambar via ImageIO/CoreGraphics di engine (tanpa dependensi), (2) ViT di Metal (GEMM fp16 non-kuantisasi,
 attention non-kausal hd 72, LayerNorm+bias, GELU-tanh, RoPE 2D), (3) merger + sisip embedding + MRoPE, (4) API image_url +
 Web Console, (5) kelas "vision" di uji_semua. Acuan emas: mlx-vlm (`scripts/acuan_vision.py`, venv terpisah ~/vlm-env).
+
+### 24.2 1.7.6.dev4: alat ukur attention split di qwen35 (kebijakan B)
+Koreksi: split TIDAK bit-identik (urutan penjumlahan softmax berbeda); v1.6: 9B identik 64/64, MoE menyimpang di token 32.
+`BIHABA_BENCH_SPLIT=1`: sapuan konteks 1024/2048/4096/8192 → kecepatan lama vs split, token identik, maks |Δ logit top1|
+selama token sama, dan selisih top1-top2 di titik beda (bukti seri fp16). Dasar memilih ambang per kelas.

@@ -135,6 +135,7 @@ def main() -> None:
     p_b.add_argument("--tokens", type=int, default=128)
     p_b.add_argument("--profile", action="store_true")
     p_b.add_argument("--prefill-chunk", type=int, default=None)
+    p_b.add_argument("--max-seq", type=int, default=None, help="konteks maksimum engine saat bench (default engine: 4096)")
 
     p_bk = sub.add_parser("bake", help="Bake a system prompt / RAG prefix into a persistent .tstate file")
     p_bk.add_argument("--model", required=True)
@@ -176,6 +177,8 @@ def main() -> None:
             cmd.append("--profile")
         if args.top_k > 0:
             cmd += ["--top-k", str(args.top_k)]
+        if args.max_seq:
+            cmd += ["--max-seq", str(args.max_seq)]
         sys.exit(subprocess.call(cmd))
 
     if args.cmd == "bake":

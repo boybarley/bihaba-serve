@@ -2654,36 +2654,42 @@ int main(int argc, char** argv) {
                 if (atoi(ov) > 0) eng.bench_overhead(std::max(64, bench_toks / 2));
             }
 
-            {   // Decode di konteks panjang: attention lama vs split-sequence (hasil greedy harus identik)
-                const int ctx = std::min(3072, eng.max_seq - 200);
-                if (ctx >= 1024 && eng.pso_attn_split) {
-                    std::vector<int32_t> lp(static_cast<size_t>(ctx));
-                    for (size_t i = 0; i < lp.size(); ++i) lp[i] = int32_t((i * 7919u + 13u) % uint32_t(std::min(eng.vocab, 150000)));
-                    std::vector<int32_t> seqs[2];
-                    std::vector<float> marg[2];          // selisih logit top-1 − top-2 tiap langkah (bukti seri fp16)
-                    double ms_v[2] = {0, 0};
-                    int32_t i64[64]; float v64[64];
-                    const int saved = eng.attn_split_min;
-                    for (int v = 0; v < 2; ++v) {
-                        eng.attn_split_min = v ? 1024 : (1 << 30);
-                        eng.reset_states(); eng.ram_snap = StateSnapshot{};
-                        int lpos = 0; int32_t t = 0;
-                        eng.prefill_range(lp, 0, lp.size(), lpos, true, false, &t, nullptr, nullptr);
-                        auto ta = std::chrono::high_resolution_clock::now();
-                        for (int i = 0; i < 64; ++i) {
-                            eng.run_step_m(&t, 1, lpos, &t, true, rp1, nullptr, true, i64, v64);
-                            seqs[v].push_back(t); marg[v].push_back(v64[0] - v64[1]); lpos++;
-                        }
-                        ms_v[v] = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
+            {   // Decode di konteks panjang: attention lama vs split-sequence (kebijakan B: dicek token + selisih logit)
+                // 1.7.6.dev4: BIHABA_BENCH_SPLIT=1 → sapuan konteks 1024/2048/4096/8192; default satu titik 3072.
+                std::vector<int> ctxs = {3072};
+                if (const char* sv = getenv("BIHABA_BENCH_SPLIT")) if (atoi(sv) > 0) ctxs = {1024, 2048, 4096, 8192};
+                for (int ctx0 : ctxs) {
+                const int ctx = std::min(ctx0, eng.max_seq - 200);
+                if (ctx < 1024 || !eng.pso_attn_split) continue;
+                std::vector<int32_t> lp(static_cast<size_t>(ctx));
+                for (size_t i = 0; i < lp.size(); ++i) lp[i] = int32_t((i * 7919u + 13u) % uint32_t(std::min(eng.vocab, 150000)));
+                std::vector<int32_t> seqs[2];
+                std::vector<float> marg[2], top1[2];
+                double ms_v[2] = {0, 0};
+                int32_t i64[64]; float v64[64];
+                const int saved = eng.attn_split_min;
+                for (int v = 0; v < 2; ++v) {
+                    eng.attn_split_min = v ? 1024 : (1 << 30);
+                    eng.reset_states(); eng.ram_snap = StateSnapshot{};
+                    int lpos = 0; int32_t t = 0;
+                    eng.prefill_range(lp, 0, lp.size(), lpos, true, false, &t, nullptr, nullptr);
+                    auto ta = std::chrono::high_resolution_clock::now();
+                    for (int i = 0; i < 64; ++i) {
+                        eng.run_step_m(&t, 1, lpos, &t, true, rp1, nullptr, true, i64, v64);
+                        seqs[v].push_back(t); marg[v].push_back(v64[0] - v64[1]); top1[v].push_back(v64[0]); lpos++;
                     }
-                    eng.attn_split_min = saved;
-                    int same = 0;
-                    while (same < 64 && seqs[0][size_t(same)] == seqs[1][size_t(same)]) same++;
-                    printf("▸ Decode @%d token konteks: attention lama %.1f tok/s | split %.1f tok/s (%+.0f%%) | greedy identik %d/64",
-                           ctx, 64000.0 / ms_v[0], 64000.0 / ms_v[1], 100.0 * (ms_v[0] / ms_v[1] - 1.0), same);
-                    if (same < 64)   // seri: selisih top-1/top-2 di titik beda ≈ resolusi fp16 (≤ ~0.06) → bukan bug
-                        printf(" | selisih logit top1-top2 di token %d: lama %.4f, split %.4f", same, marg[0][size_t(same)], marg[1][size_t(same)]);
-                    printf(" (aktif default: %s)\n", saved < (1 << 30) ? "ya" : "tidak");
+                    ms_v[v] = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
+                }
+                eng.attn_split_min = saved;
+                int same = 0;
+                while (same < 64 && seqs[0][size_t(same)] == seqs[1][size_t(same)]) same++;
+                float dmax = 0.0f;   // selisih logit top-1 terbesar selama token masih sama
+                for (int i = 0; i < same; ++i) dmax = std::max(dmax, std::fabs(top1[0][size_t(i)] - top1[1][size_t(i)]));
+                printf("▸ Decode @%d token konteks: attention lama %.1f tok/s | split %.1f tok/s (%+.0f%%) | greedy identik %d/64 | maks |Δ logit top1| %.4f",
+                       ctx, 64000.0 / ms_v[0], 64000.0 / ms_v[1], 100.0 * (ms_v[0] / ms_v[1] - 1.0), same, dmax);
+                if (same < 64)
+                    printf(" | top1-top2 di token %d: lama %.4f, split %.4f", same, marg[0][size_t(same)], marg[1][size_t(same)]);
+                printf(" (aktif default: %s)\n", saved < (1 << 30) ? "ya" : "tidak");
                 }
             }
 
