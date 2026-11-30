@@ -975,3 +975,12 @@ Pola: GEMM ber-K pendek (qkv, fc1: K 1152) lebih lambat dari fc2 (K 4304) → bi
 8 simdgroup 4×2 (masing-masing 32×32 seperti vis_gemm64), 256 thread, BK 32, threadgroup 15 KB, prefetch + epilog
 register. Tiap ubin bobot dipakai 128 token → separuh muatan bobot per FLOP dan separuh jumlah TG. Urutan akumulasi
 per elemen tetap (k naik per 8) → harus identik bit dengan vis_gemm64.
+
+Hasil dev20 (9B): `BIHABA_VIS_G128=1` qkv 155→141 (4.67 TF), proj 53→50 (4.40), fc1 228→196 (4.19), fc2 194→182 (4.52);
+ViT 860→809 ms (1024×768) dan 211→198 ms (448²); identik bit 100%. mlx-vlm 794 / 191.
+
+### 25.17 1.7.6.dev21: vis_gemm128 default + uji ubin 128×128
+
+- `vis_gemm128` (128×64) default; `BIHABA_VIS_G128=0` → vis_gemm64.
+- `BIHABA_VIS_GN=128` (uji): `vis_gemm128n128` — 16 simdgroup 4×4, 512 thread, threadgroup 20 KB; ubin token juga
+  dipakai 128 fitur. Kalau PSO tidak sanggup 512 thread/TG, otomatis kembali ke vis_gemm64 (dengan pesan).

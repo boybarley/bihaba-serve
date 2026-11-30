@@ -580,7 +580,8 @@ template [[host_name("vis_flash_r_80")]] [[kernel]] decltype(vis_flash_r<80>) vi
 
 // ─── 1.7.6.dev20 (uji): vis_gemm128 — ubin 128 token × 64 fitur, BK 32, 8 simdgroup 4×2 (tiap 32×32, 16 akumulator),
 // 256 thread. Tiap ubin bobot dipakai 128 token (vis_gemm64: 64) → separuh muatan bobot per FLOP, separuh jumlah TG.
-// Prefetch register + epilog register seperti vis_gemm64. Threadgroup 15 KB. Pilih: BIHABA_VIS_G128=1.
+// Prefetch register + epilog register seperti vis_gemm64. Default sejak dev21 (BIHABA_VIS_G128=0 → vis_gemm64).
+// vis_gemm128n128 (uji, BIHABA_VIS_GN=128): ubin 128×128, 16 simdgroup 4×4, 512 thread, threadgroup 20 KB.
 constant constexpr int V128_LD = 40;   // 32 + 8 half (80 byte per baris)
 
 inline void v128_fetch(const device half* src, int ld, int rows, int K, int k0, int c, int vec, thread half4& r0, thread half4& r1) {
@@ -599,36 +600,40 @@ inline void v128_put(threadgroup half* dst, int c, half4 r0, half4 r1) {
     d[0] = r0; d[1] = r1;
 }
 
-[[max_total_threads_per_threadgroup(256)]]
-kernel void vis_gemm128(device const half* A [[buffer(0)]], device const half* W [[buffer(1)]],
-                        device const half* bias [[buffer(2)]], device float* Cf [[buffer(3)]], device half* Ch [[buffer(4)]],
-                        constant VisGemmP& p [[buffer(5)]], constant int& vec [[buffer(6)]],
-                        uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+template <int BN>
+[[kernel, max_total_threads_per_threadgroup(BN * 4)]]
+void vis_gemm128_t(device const half* A [[buffer(0)]], device const half* W [[buffer(1)]],
+                   device const half* bias [[buffer(2)]], device float* Cf [[buffer(3)]], device half* Ch [[buffer(4)]],
+                   constant VisGemmP& p [[buffer(5)]], constant int& vec [[buffer(6)]],
+                   uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
 {
-    threadgroup half As[128 * V128_LD], Ws[64 * V128_LD];
-    const int n0 = int(tgp.x) * 64, m0 = int(tgp.y) * 128;
-    const int rowsA = min(128, p.M - m0), rowsW = min(64, p.N - n0);
+    // BN 64: 8 simdgroup 4×2, 256 thread (A 2 potongan, W 1 per thread). BN 128: 16 simdgroup 4×4, 512 thread (1 + 1).
+    constexpr int NT = BN * 4, SNW = BN / 32;
+    threadgroup half As[128 * V128_LD], Ws[BN * V128_LD];
+    const int n0 = int(tgp.x) * BN, m0 = int(tgp.y) * 128;
+    const int rowsA = min(128, p.M - m0), rowsW = min(BN, p.N - n0);
     const device half* Ab = A + long(m0) * p.lda;
     const device half* Wb = W + long(n0) * p.ldw;
-    const int sm = int(sg) >> 1, sn = int(sg) & 1;
+    const int sm = int(sg) / SNW, sn = int(sg) % SNW;
     const threadgroup half* ap = As + (sm * 32) * V128_LD;
     const threadgroup half* bp = Ws + (sn * 32) * V128_LD;
     simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 c01 = c00, c02 = c00, c03 = c00, c10 = c00, c11 = c00, c12 = c00, c13 = c00;
     simdgroup_float8x8 c20 = c00, c21 = c00, c22 = c00, c23 = c00, c30 = c00, c31 = c00, c32 = c00, c33 = c00;
     const bool act = sm * 32 < rowsA && sn * 32 < rowsW;
-    const int ca0 = int(tid), ca1 = int(tid) + 256, cw = int(tid);   // A: 512 potongan (128 baris × 4), W: 256 (64 × 4)
-    half4 a0, a1, a2, a3, w0, w1;
+    const bool two_a = NT < 512;                                       // A: 512 potongan (128 baris × 4)
+    const int ca0 = int(tid), ca1 = int(tid) + NT, cw = int(tid);     // W: BN × 4 = NT potongan
+    half4 a0, a1, a2 = half4(0.0h), a3 = half4(0.0h), w0, w1;
     v128_fetch(Ab, p.lda, rowsA, p.K, 0, ca0, vec, a0, a1);
-    v128_fetch(Ab, p.lda, rowsA, p.K, 0, ca1, vec, a2, a3);
+    if (two_a) v128_fetch(Ab, p.lda, rowsA, p.K, 0, ca1, vec, a2, a3);
     v128_fetch(Wb, p.ldw, rowsW, p.K, 0, cw, vec, w0, w1);
     for (int k0 = 0; k0 < p.K; k0 += 32) {
-        v128_put(As, ca0, a0, a1); v128_put(As, ca1, a2, a3); v128_put(Ws, cw, w0, w1);
+        v128_put(As, ca0, a0, a1); if (two_a) v128_put(As, ca1, a2, a3); v128_put(Ws, cw, w0, w1);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (k0 + 32 < p.K) {
             v128_fetch(Ab, p.lda, rowsA, p.K, k0 + 32, ca0, vec, a0, a1);
-            v128_fetch(Ab, p.lda, rowsA, p.K, k0 + 32, ca1, vec, a2, a3);
+            if (two_a) v128_fetch(Ab, p.lda, rowsA, p.K, k0 + 32, ca1, vec, a2, a3);
             v128_fetch(Wb, p.ldw, rowsW, p.K, k0 + 32, cw, vec, w0, w1);
         }
         if (act) {
@@ -668,3 +673,5 @@ kernel void vis_gemm128(device const half* A [[buffer(0)]], device const half* W
     v64_store_r(c30, mr + 24, nc, p, bias, Cf, Ch, fm, fn); v64_store_r(c31, mr + 24, nc + 8, p, bias, Cf, Ch, fm, fn);
     v64_store_r(c32, mr + 24, nc + 16, p, bias, Cf, Ch, fm, fn); v64_store_r(c33, mr + 24, nc + 24, p, bias, Cf, Ch, fm, fn);
 }
+template [[host_name("vis_gemm128")]]     [[kernel]] decltype(vis_gemm128_t<64>)  vis_gemm128_t<64>;
+template [[host_name("vis_gemm128n128")]] [[kernel]] decltype(vis_gemm128_t<128>) vis_gemm128_t<128>;

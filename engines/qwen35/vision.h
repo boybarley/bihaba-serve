@@ -154,7 +154,8 @@ struct VisionTower {
     bool fast = true;
     bool freg = true;               // atensi: softmax di register (vis_flash_r); BIHABA_VIS_FREG=0 → vis_flash
     id<MTLComputePipelineState> pso_g128[4] = {nil, nil, nil, nil};
-    bool g128 = false;              // GEMM ubin 128×64 (vis_gemm128); BIHABA_VIS_G128=1 (uji)
+    bool g128 = true;               // GEMM ubin 128 token (default sejak dev21); BIHABA_VIS_G128=0 → vis_gemm64
+    int gn = 64;                    // lebar ubin fitur ubin-128: 64 (vis_gemm128) / 128 (vis_gemm128n128, uji); BIHABA_VIS_GN
     int gpf = 1;                    // GEMM: prefetch register ubin K berikutnya (default sejak dev19); BIHABA_VIS_GPF=0 → tanpa
     bool prof = false;              // BIHABA_VIS_PROF=1: waktu GPU per jenis operasi (tiap operasi command buffer sendiri)
     struct Blk { id<MTLBuffer> qkv_w, qkv_b, proj_w, proj_b, fc1_w, fc1_b, fc2_w, fc2_b, n1_w, n1_b, n2_w, n2_b; };
@@ -308,13 +309,19 @@ struct VisionTower {
                     if (!pso_g64[ep]) fast = false;
                 }
                 if (const char* g = getenv("BIHABA_VIS_G128")) g128 = atoi(g) != 0;
+                if (const char* g = getenv("BIHABA_VIS_GN")) gn = atoi(g) == 128 ? 128 : 64;
                 for (int ep = 0; ep < 4 && g128; ++ep) {
                     MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
                     [fc setConstantValue:&ep type:MTLDataTypeInt atIndex:0];
                     [fc setConstantValue:&gpf type:MTLDataTypeInt atIndex:1];
-                    id<MTLFunction> f = [lib newFunctionWithName:@"vis_gemm128" constantValues:fc error:&e];
+                    id<MTLFunction> f = [lib newFunctionWithName:(gn == 128 ? @"vis_gemm128n128" : @"vis_gemm128") constantValues:fc error:&e];
                     pso_g128[ep] = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
                     if (!pso_g128[ep]) g128 = false;
+                    else if (int([pso_g128[ep] maxTotalThreadsPerThreadgroup]) < gn * 4) {   // register terlalu banyak untuk 512 thread
+                        fprintf(stderr, "vision: ubin GEMM 128×%d hanya %d thread/TG — memakai vis_gemm64\n", gn,
+                                int([pso_g128[ep] maxTotalThreadsPerThreadgroup]));
+                        g128 = false;
+                    }
                 }
                 pso_rope_f = mk(@"vis_rope_split_f");
                 if (const char* q = getenv("BIHABA_VIS_FREG")) freg = atoi(q) != 0;
@@ -377,8 +384,8 @@ struct VisionTower {
             [e setBuffer:C offset:coff atIndex:4];
             [e setBytes:&p length:sizeof(p) atIndex:5];
             [e setBytes:&vec length:sizeof(vec) atIndex:6];
-            if (g128) [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 63) / 64), NSUInteger((M + 127) / 128), 1)
-                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (g128) [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + gn - 1) / gn), NSUInteger((M + 127) / 128), 1)
+                                threadsPerThreadgroup:MTLSizeMake(NSUInteger(gn * 4), 1, 1)];
             else      [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 63) / 64), NSUInteger((M + 63) / 64), 1)
                                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
@@ -516,7 +523,7 @@ struct VisionTower {
             const double n = N, h = H, i = I, f[9] = {2 * n * h * Dp, 0, 2 * n * 3 * h * h * depth, 0, 4.0 * n * n * h * depth,
                                                      2 * n * h * h * depth, 2 * n * i * h * depth, 2 * n * i * h * depth,
                                                      2.0 * NM * MH * (MH + out_hidden)};
-            fprintf(stderr, "▸ profil ViT (N=%d, cepat %d, freg %d, gpf %d, g128 %d, jumlah %.1f ms GPU):", N, int(fast), int(freg), gpf, int(g128), tot);
+            fprintf(stderr, "▸ profil ViT (N=%d, cepat %d, freg %d, gpf %d, g128 %d gn %d, jumlah %.1f ms GPU):", N, int(fast), int(freg), gpf, int(g128), gn, tot);
             for (int c = 0; c < 9; ++c) {
                 fprintf(stderr, " %s %.1f", pnames[c], pms[c]);
                 if (f[c] > 0 && pms[c] > 0) fprintf(stderr, " (%.2f TF)", f[c] / (pms[c] * 1e9));
