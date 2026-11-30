@@ -332,9 +332,9 @@ struct Qwen35Engine {
     // Attention decode split-sequence: dipakai bila konteks ≥ attn_split_min (env BIHABA_ATTN_SPLIT=0 → mati)
     id<MTLComputePipelineState> pso_attn_split = nil, pso_attn_merge = nil;
     id<MTLBuffer> b_part_ml = nil, b_part_o = nil;
-    // qwen35: MATI default. A/B v1.6 (M1 Max): Qwythos +3% identik 64/64, MoE +10% tetapi greedy menyimpang di
-    // token 32/64 (kemungkinan seri fp16 yang diperbesar routing MoE, belum dibuktikan) → aktifkan hanya untuk uji:
-    // BIHABA_ATTN_SPLIT=1024
+    // 1.7.6.dev5 (kebijakan B): dense aktif mulai konteks 2048 (9B +8% @4k, +12% @8k; 27B +5% @4k, +9% @8k;
+    // greedy identik 64/64, maks |Δ logit top1| ≤ 0.39). MoE MATI: greedy menyimpang di token 2–16 dan |Δ logit| s.d. 2.84
+    // (routing top-8 memperbesar selisih kecil atensi) → hanya lewat env. BIHABA_ATTN_SPLIT=<ambang> / 0 = mati.
     int attn_split_min = 1 << 30;
     static constexpr int ATTN_MAX_BLK = 32;
     double last_gpu_ms = 0.0;           // durasi GPU command buffer run_step terakhir
@@ -1061,6 +1061,7 @@ struct Qwen35Engine {
         if (const char* sv = getenv("BIHABA_SPIN_WAIT")) spin_wait = atoi(sv) != 0;
         if (const char* gv = getenv("BIHABA_MOE_GROUP")) moe_group = std::max(0, std::min(2, atoi(gv)));
         if (const char* sv = getenv("BIHABA_SW1")) use_sw1 = atoi(sv) != 0;
+        attn_split_min = is_moe ? (1 << 30) : 2048;
         if (const char* av = getenv("BIHABA_ATTN_SPLIT")) { const int v = atoi(av); attn_split_min = v <= 0 ? (1 << 30) : v; }
         pso_topk64        = make_pso(dev, lib, "topk_logits_64",          false, bf);
         pso_dn_in4        = make_pso(dev, lib, "deltanet_in_proj_4b",     false, bf);

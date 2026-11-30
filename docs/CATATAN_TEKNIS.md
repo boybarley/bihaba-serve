@@ -776,3 +776,13 @@ Web Console, (5) kelas "vision" di uji_semua. Acuan emas: mlx-vlm (`scripts/acua
 Koreksi: split TIDAK bit-identik (urutan penjumlahan softmax berbeda); v1.6: 9B identik 64/64, MoE menyimpang di token 32.
 `BIHABA_BENCH_SPLIT=1`: sapuan konteks 1024/2048/4096/8192 → kecepatan lama vs split, token identik, maks |Δ logit top1|
 selama token sama, dan selisih top1-top2 di titik beda (bukti seri fp16). Dasar memilih ambang per kelas.
+
+Hasil sapuan (M1 Max, 64 token decode, lama → split):
+| Model | 1024 | 2048 | 4096 | 8192 | identik | maks Δlogit |
+|---|---|---|---|---|---|---|
+| 9B | 55.5→56.0 | 53.9→54.9 | 50.4→54.5 (+8%) | 46.5→52.1 (+12%) | 64/64 semua | ≤0.39 |
+| 27B | 18.5→18.6 | 18.2→18.3 | 17.5→18.5 (+5%) | 16.4→17.9 (+9%) | 64/64 semua | ≤0.16 |
+| MoE top-8 | 88.9→91.6 | 81.4→88.8 | 75.9→86.3 | 64.3→81.3 (+26%) | 4/16/64/2 | s.d. 2.84 |
+### 24.3 1.7.6.dev5: split aktif untuk DENSE mulai 2048 (kebijakan B), MoE tetap mati
+MoE gagal syarat 2 (|Δlogit| 2.84 > toleransi 2.0 saat token masih sama): selisih kecil atensi mengubah routing top-8.
+uji_semua memakai konteks pendek (< 2048) → tidak terpengaruh; jawaban chat konteks panjang dense dicek manual (syarat 3).
