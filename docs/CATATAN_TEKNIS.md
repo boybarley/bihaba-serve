@@ -743,3 +743,9 @@ barrier+drain nyata 2.587 ms (15%, 259 barrier × ±10 µs); proyeksi 7.7 ms, sw
 di-commit sebelum paruh kedua di-encode (encode CPU tumpang-tindih dengan GPU, GPU mulai lebih awal);
 `BIHABA_SPIN_WAIT=1` — tunggu dengan polling status (yield) alih-alih waitUntilCompleted (latensi bangun).
 A/B di akhir `BIHABA_BENCH_OVERHEAD=1`.
+
+Hasil 1.7.5.dev1 (9B, 128 tok, terbaik dari 2): biasa 55.87 | commit awal 55.93 | spin **57.51 (+2.9%)** |
+commit awal+spin 57.60; semua identik 128/128. Commit awal ≈ noise → dibuang (tidak sepadan kerumitannya).
+### 22.1 1.7.5.dev2: spin-wait default di KEDUA engine (`BIHABA_SPIN_WAIT=0` → waitUntilCompleted)
+Biaya: satu core CPU sibuk (polling + `yield`) selama command buffer berjalan. Wajar untuk server inferensi;
+matikan dengan env di laptop bila daya baterai lebih penting.

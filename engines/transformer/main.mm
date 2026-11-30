@@ -382,6 +382,8 @@ struct TransformerEngine {
     // 1.7.3.dev6: GEMM prefill tile 64 token (4-bit & 6-bit, dari qwen35 1.7.3.dev5); env BIHABA_GEMM64=0 → kernel lama
     id<MTLComputePipelineState> pso_mm64[9][2] = {}, pso_swm64[9] = {};
     bool gemm64 = true;
+    // 1.7.5: tunggu command buffer dengan spin (sama dengan engine qwen35); env BIHABA_SPIN_WAIT=0 → waitUntilCompleted
+    bool spin_wait = true;
     id<MTLComputePipelineState> pso_qmm4_mmaP=nil, pso_qmm4_mmaP_add=nil, pso_qmm2_mmaP=nil, pso_qmm2_mmaP_add=nil;
     id<MTLComputePipelineState> pso_sw4_mmaP=nil, pso_sw2_mmaP=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa=nil;
@@ -758,6 +760,7 @@ struct TransformerEngine {
             pso_swm64[bb]   = make_pso(dev, lib, sn, false, bf);
         }
         if (const char* gv = getenv("BIHABA_GEMM64")) gemm64 = atoi(gv) != 0;
+        if (const char* sv = getenv("BIHABA_SPIN_WAIT")) spin_wait = atoi(sv) != 0;
         pso_qk_rope       = make_pso(dev, lib, "tr_qknorm_rope_kv",       false, bf);
         pso_gqa           = make_pso(dev, lib, (head_dim == 64 ? "gqa_attention_64" : (head_dim == 128 ? "gqa_attention_128" : "gqa_attention_256")), false, bf);
 
@@ -1084,7 +1087,9 @@ struct TransformerEngine {
         }
         [e endEncoding];
         last_enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
-        [cb commit]; [cb waitUntilCompleted];
+        [cb commit];
+        if (spin_wait) { while ([cb status] < MTLCommandBufferStatusCompleted) { __asm__ __volatile__("yield"); } }
+        else [cb waitUntilCompleted];
         if (gpu_ms_out) *gpu_ms_out = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         last_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         if (run_head) {

@@ -346,10 +346,9 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_null = nil;
     long n_disp = 0, n_bar = 0;         // penghitung kumulatif (dibaca oleh bench_overhead)
     double last_enc_ms = 0.0;           // waktu CPU: awal run_step_m → tepat sebelum commit
-    // 1.7.5.dev1: decode M≤MAX_M — commit paruh pertama lapisan lebih awal (GPU mulai selagi CPU meng-encode sisanya)
-    // dan/atau tunggu dengan spin (bukan waitUntilCompleted). Kernel & urutan sama → bit-identik.
-    // Opt-in: BIHABA_EARLY_COMMIT=1, BIHABA_SPIN_WAIT=1.
-    bool early_commit = false, spin_wait = false;
+    // 1.7.5: tunggu command buffer dengan spin (polling status + yield) alih-alih waitUntilCompleted → latensi bangun
+    // hilang (9B decode 55.9 → 57.5, bit-identik). Satu core CPU sibuk selama generate. env BIHABA_SPIN_WAIT=0 → tidur.
+    bool spin_wait = true;
     //   ovh_mode 3: kernel ASLI tanpa barrier (output salah; hanya waktu) → a−e = biaya barrier nyata termasuk drain
     //   ovh_mode 4: hanya kelompok ovh_grp yang dikosongkan → a−f = biaya kelompok itu
     int ovh_grp = -1;
@@ -1059,7 +1058,6 @@ struct Qwen35Engine {
         if (const char* vv = getenv("BIHABA_QMV_VAR")) qmv_var = std::max(0, std::min(1, atoi(vv)));
         w16_fused = !is_moe;   // 1.7.2.dev4: MoE tidak untung (decode 101→100) dan jawabannya bergeser → kelas MoE tetap kernel lama
         if (const char* fv = getenv("BIHABA_W16_FUSED")) w16_fused = atoi(fv) != 0;
-        if (const char* ev = getenv("BIHABA_EARLY_COMMIT")) early_commit = atoi(ev) != 0;
         if (const char* sv = getenv("BIHABA_SPIN_WAIT")) spin_wait = atoi(sv) != 0;
         if (const char* gv = getenv("BIHABA_MOE_GROUP")) moe_group = std::max(0, std::min(2, atoi(gv)));
         if (const char* sv = getenv("BIHABA_SW1")) use_sw1 = atoi(sv) != 0;
@@ -1824,14 +1822,7 @@ struct Qwen35Engine {
         [e dispatchThreads:MTLSizeMake(dim, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         bar(e);
 
-        id<MTLCommandBuffer> cb0 = nil;
-        const bool split = early_commit && !prefill && M <= MAX_M && n_layers >= 4;
         for (int l = 0; l < n_layers; ++l) {
-            if (split && l == n_layers / 2) {
-                [e endEncoding]; [cb commit]; cb0 = cb;
-                cb = [queue commandBufferWithUnretainedReferences];
-                e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            }
             enc_layer_attn(e, M, l, pos, prefill);
             enc_layer_ffn(e, M, l);
         }
@@ -1877,9 +1868,8 @@ struct Qwen35Engine {
         [cb commit];
         if (spin_wait) { while ([cb status] < MTLCommandBufferStatusCompleted) { __asm__ __volatile__("yield"); } }
         else [cb waitUntilCompleted];
-        const double gpu_t0 = cb0 ? cb0.GPUStartTime : cb.GPUStartTime;
-        if (gpu_ms_out) *gpu_ms_out = (cb.GPUEndTime - gpu_t0) * 1000.0;
-        last_gpu_ms = (cb.GPUEndTime - gpu_t0) * 1000.0;
+        if (gpu_ms_out) *gpu_ms_out = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        last_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         if (run_head) {
             if (want_top64) {
                 int32_t* ids64 = (int32_t*)[b_top64_ids contents];
@@ -1956,29 +1946,25 @@ struct Qwen35Engine {
             printf("       %-13s %4ld disp : %7.3f ms (%3.0f%%) | %.2f us/disp\n", G_NAMES[g], ng[g], ms,
                    a.gpu > 0 ? 100.0 * ms / a.gpu : 0.0, 1e3 * ms / double(ng[g]));
         }
-        // 1.7.5.dev1: A/B decode 128 token — commit awal / spin-wait (bit-identik: token dibandingkan)
+        // 1.7.5: A/B decode 128 token — tidur (waitUntilCompleted) vs spin (token dibandingkan)
         {
-            const bool se = early_commit, ss = spin_wait;
-            const bool ce[4] = {false, true, false, true}, cs[4] = {false, false, true, true};
-            const char* nm[4] = {"biasa", "commit awal", "spin", "commit awal+spin"};
-            std::vector<int32_t> seq[4]; double tps[4] = {0, 0, 0, 0};
+            const bool ss = spin_wait;
+            std::vector<int32_t> seq[2]; double tps[2] = {0, 0};
             for (int rnd = 0; rnd < 2; ++rnd)
-            for (int v = 0; v < 4; ++v) {
-                early_commit = ce[v]; spin_wait = cs[v]; reset_states();
+            for (int v = 0; v < 2; ++v) {
+                spin_wait = (v == 1); reset_states();
                 int32_t t = 9707; std::vector<int32_t> sq;
-                for (int i = 0; i < 4; ++i) run_step_m(&t, 1, i, &t, true, rp);   // pemanasan
+                for (int i = 0; i < 4; ++i) run_step_m(&t, 1, i, &t, true, rp);
                 reset_states(); t = 9707;
                 const auto ta = std::chrono::steady_clock::now();
                 for (int i = 0; i < 128; ++i) { run_step_m(&t, 1, i, &t, true, rp); sq.push_back(t); }
-                const double tp = 128000.0 / std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
-                tps[v] = std::max(tps[v], tp); seq[v] = sq;
+                tps[v] = std::max(tps[v], 128000.0 / std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count());
+                seq[v] = sq;
             }
-            printf("   decode A/B sinkronisasi (128 tok, terbaik dari 2):");
-            for (int v = 0; v < 4; ++v) {
-                int same = 0; while (same < 128 && seq[v][size_t(same)] == seq[0][size_t(same)]) same++;
-                printf(" %s %.2f (identik %d/128)%s", nm[v], tps[v], same, v < 3 ? " |" : "\n");
-            }
-            early_commit = se; spin_wait = ss; reset_states();
+            int same = 0; while (same < 128 && seq[1][size_t(same)] == seq[0][size_t(same)]) same++;
+            printf("   decode A/B tunggu (128 tok, terbaik dari 2): tidur %.2f | spin %.2f tok/s (%+.1f%%, identik %d/128)\n",
+                   tps[0], tps[1], 100.0 * (tps[1] / tps[0] - 1.0), same);
+            spin_wait = ss; reset_states();
         }
     }
 
