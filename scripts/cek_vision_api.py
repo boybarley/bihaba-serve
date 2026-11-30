@@ -42,6 +42,12 @@ def main() -> int:
     url = "data:image/png;base64," + base64.b64encode((vdir / "uji.png").read_bytes()).decode()
     msgs = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}},
                                          {"type": "text", "text": ref["question"]}]}]
+    # Templat chat model bisa menyisipkan system prompt default (mis. Qwythos): ambil dari prompt acuan agar setara.
+    pr = ref.get("prompt", "")
+    if pr.startswith("<|im_start|>system\n") and "<|im_end|>" in pr:
+        sys_txt = pr[len("<|im_start|>system\n"):pr.index("<|im_end|>")]
+        msgs.insert(0, {"role": "system", "content": sys_txt})
+        print(f"system prompt dari templat acuan disertakan ({len(sys_txt)} karakter)")
     d = EngineDaemon(info, REPO, enable_thinking=True)
     ok = True
     try:
