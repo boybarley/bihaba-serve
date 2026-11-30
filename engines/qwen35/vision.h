@@ -152,6 +152,8 @@ struct VisionTower {
     // 1.7.6.dev15 jalur cepat: GEMM ubin 64 + atensi gabungan (BIHABA_VIS_FAST=0 → jalur V2)
     id<MTLComputePipelineState> pso_g64[4] = {nil, nil, nil, nil}, pso_rope_f = nil, pso_flash = nil;
     bool fast = true;
+    int fq = 8;                     // baris query per simdgroup di atensi gabungan: 8 (vis_flash) / 16 (vis_flash16), BIHABA_VIS_FQ
+    bool prof = false;              // BIHABA_VIS_PROF=1: waktu GPU per jenis operasi (tiap operasi command buffer sendiri)
     struct Blk { id<MTLBuffer> qkv_w, qkv_b, proj_w, proj_b, fc1_w, fc1_b, fc2_w, fc2_b, n1_w, n1_b, n2_w, n2_b; };
     std::vector<Blk> blk;
     id<MTLBuffer> pe_w = nil, pe_b = nil, m_nw = nil, m_nb = nil, m_fc1w = nil, m_fc1b = nil, m_fc2w = nil, m_fc2b = nil;
@@ -291,6 +293,7 @@ struct VisionTower {
             pso_ln = mk(@"vis_layernorm"); pso_rope = mk(@"vis_rope_split"); pso_sm = mk(@"vis_softmax");
             if (!pso_ln || !pso_rope || !pso_sm) { err = "PSO vision gagal"; return false; }
             if (const char* fe = getenv("BIHABA_VIS_FAST")) fast = atoi(fe) != 0;
+            if (const char* pe = getenv("BIHABA_VIS_PROF")) prof = atoi(pe) != 0;
             if (fast) {
                 for (int ep = 0; ep < 4 && fast; ++ep) {
                     MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
@@ -300,7 +303,8 @@ struct VisionTower {
                     if (!pso_g64[ep]) fast = false;
                 }
                 pso_rope_f = mk(@"vis_rope_split_f");
-                pso_flash = mk([NSString stringWithFormat:@"vis_flash_%d", hid / heads]);   // 64 / 72 / 80
+                if (const char* q = getenv("BIHABA_VIS_FQ")) fq = atoi(q) == 16 ? 16 : 8;
+                pso_flash = mk([NSString stringWithFormat:(fq == 16 ? @"vis_flash16_%d" : @"vis_flash_%d"), hid / heads]);   // 64 / 72 / 80
                 if (!pso_rope_f || !pso_flash) fast = false;
                 if (!fast) fprintf(stderr, "vision: jalur cepat tidak tersedia (head_dim %d) — memakai jalur V2\n", hid / heads);
             }
@@ -390,7 +394,7 @@ struct VisionTower {
         auto hbuf = [&](size_t n) { return [dev newBufferWithLength:std::max<size_t>(n * 2, 16) options:MTLResourceStorageModeShared]; };
         id<MTLBuffer> b_pix = hbuf(size_t(N) * Dp), b_hidden = fbuf(size_t(N) * H), b_ln = hbuf(size_t(N) * H);
         // jalur cepat: Q/K/V [heads, Np, hd] dengan Np = N dibulatkan ke 32, bantalan nol; tanpa S/P N×N
-        const int Np = fast ? (N + 31) / 32 * 32 : N;
+        const int Np = fast ? (N + 63) / 64 * 64 : N;   // kelipatan 64: cukup untuk TG 32 (fq 8) maupun 64 (fq 16)
         id<MTLBuffer> b_qkv = fbuf(size_t(N) * 3 * H), b_Q = hbuf(size_t(Np) * H), b_K = hbuf(size_t(Np) * H), b_Vt = hbuf(size_t(Np) * H);
         if (fast) { memset([b_Q contents], 0, [b_Q length]); memset([b_K contents], 0, [b_K length]); memset([b_Vt contents], 0, [b_Vt length]); }
         id<MTLBuffer> b_S = fast ? nil : fbuf(size_t(N) * N), b_P = fast ? nil : hbuf(size_t(N) * N);
@@ -439,25 +443,35 @@ struct VisionTower {
         }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];   // serial: tiap dispatch menunggu yang sebelumnya
-        gemm(e, 3, b_pix, 0, pe_w, pe_b, b_hidden, 0, N, H, Dp, Dp, Dp, H);
+        // profil: potong command buffer setelah tiap operasi, jumlahkan waktu GPU per jenis
+        static const char* pnames[] = {"patch", "layernorm", "qkv", "rope", "atensi", "proj", "fc1", "fc2", "merger"};
+        double pms[9] = {0};
+        auto cut = [&](int cat) {
+            if (!prof) return;
+            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            pms[cat] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            cb = [queue commandBuffer]; e = [cb computeCommandEncoder];
+        };
+        gemm(e, 3, b_pix, 0, pe_w, pe_b, b_hidden, 0, N, H, Dp, Dp, Dp, H); cut(0);
         const float scale = 1.0f / std::sqrt(float(hd));
         const int rp[4] = {N, heads, hd, half_d};
         for (int l = 0; l < depth; ++l) {
             const Blk& k = blk[size_t(l)];
-            layernorm(e, b_hidden, k.n1_w, k.n1_b, b_ln, N, H);
-            gemm(e, 0, b_ln, 0, k.qkv_w, k.qkv_b, b_qkv, 0, N, 3 * H, H, H, H, 3 * H);
+            layernorm(e, b_hidden, k.n1_w, k.n1_b, b_ln, N, H); cut(1);
+            gemm(e, 0, b_ln, 0, k.qkv_w, k.qkv_b, b_qkv, 0, N, 3 * H, H, H, H, 3 * H); cut(2);
             [e setComputePipelineState:(fast ? pso_rope_f : pso_rope)];
             [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:b_cos offset:0 atIndex:1]; [e setBuffer:b_sin offset:0 atIndex:2];
             [e setBuffer:b_Q offset:0 atIndex:3]; [e setBuffer:b_K offset:0 atIndex:4]; [e setBuffer:b_Vt offset:0 atIndex:5];
             [e setBytes:rp length:sizeof(rp) atIndex:6];
             if (fast) [e setBytes:&Np length:sizeof(Np) atIndex:7];
             [e dispatchThreads:MTLSizeMake(NSUInteger(N * heads * half_d), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            cut(3);
             if (fast) {
                 struct { int N, Np, ldo; float scale_log2; } ap{N, Np, H, scale * 1.4426950408889634f};
                 [e setComputePipelineState:pso_flash];
                 [e setBuffer:b_Q offset:0 atIndex:0]; [e setBuffer:b_K offset:0 atIndex:1]; [e setBuffer:b_Vt offset:0 atIndex:2];
                 [e setBuffer:b_O offset:0 atIndex:3]; [e setBytes:&ap length:sizeof(ap) atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake(NSUInteger(Np / 32), NSUInteger(heads), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake(NSUInteger(Np / (fq * 4)), NSUInteger(heads), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
             for (int h = 0; h < heads && !fast; ++h) {
                 const size_t qo = size_t(h) * N * hd * 2;   // byte offset Q/K/Vt kepala h
@@ -467,17 +481,32 @@ struct VisionTower {
                 [e dispatchThreadgroups:MTLSizeMake(NSUInteger(N), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 gemm(e, 5, b_P, 0, b_Vt, nil, b_O, size_t(h) * hd * 2, N, hd, N, N, N, H, 1.0f, qo);
             }
-            gemm(e, 3, b_O, 0, k.proj_w, k.proj_b, b_hidden, 0, N, H, H, H, H, H);
-            layernorm(e, b_hidden, k.n2_w, k.n2_b, b_ln, N, H);
-            gemm(e, 1, b_ln, 0, k.fc1_w, k.fc1_b, b_H, 0, N, I, H, H, H, I);
-            gemm(e, 3, b_H, 0, k.fc2_w, k.fc2_b, b_hidden, 0, N, H, I, I, I, H);
+            cut(4);
+            gemm(e, 3, b_O, 0, k.proj_w, k.proj_b, b_hidden, 0, N, H, H, H, H, H); cut(5);
+            layernorm(e, b_hidden, k.n2_w, k.n2_b, b_ln, N, H); cut(1);
+            gemm(e, 1, b_ln, 0, k.fc1_w, k.fc1_b, b_H, 0, N, I, H, H, H, I); cut(6);
+            gemm(e, 3, b_H, 0, k.fc2_w, k.fc2_b, b_hidden, 0, N, H, I, I, I, H); cut(7);
         }
         layernorm(e, b_hidden, m_nw, m_nb, b_ln, N, H);                       // [N, H] = [N/4, 4H] (blok merge berurutan)
         gemm(e, 2, b_ln, 0, m_fc1w, m_fc1b, b_M1, 0, NM, MH, MH, MH, MH, MH);
         gemm(e, 0, b_M1, 0, m_fc2w, m_fc2b, b_out, 0, NM, out_hidden, MH, MH, MH, out_hidden);
+        cut(8);
         [e endEncoding];
         [cb commit]; [cb waitUntilCompleted];
         if (cb.error) { err = std::string("GPU: ") + [[cb.error localizedDescription] UTF8String]; return false; }
+        if (prof) {
+            double tot = 0; for (double v : pms) tot += v;
+            // FLOP per jenis (2·M·N·K), untuk TFLOPS efektif
+            const double n = N, h = H, i = I, f[9] = {2 * n * h * Dp, 0, 2 * n * 3 * h * h * depth, 0, 4.0 * n * n * h * depth,
+                                                     2 * n * h * h * depth, 2 * n * i * h * depth, 2 * n * i * h * depth,
+                                                     2.0 * NM * MH * (MH + out_hidden)};
+            fprintf(stderr, "▸ profil ViT (N=%d, fq=%d, jumlah %.1f ms GPU):", N, fast ? fq : 0, tot);
+            for (int c = 0; c < 9; ++c) {
+                fprintf(stderr, " %s %.1f", pnames[c], pms[c]);
+                if (f[c] > 0 && pms[c] > 0) fprintf(stderr, " (%.2f TF)", f[c] / (pms[c] * 1e9));
+                fprintf(stderr, c < 8 ? " |" : "\n");
+            }
+        }
         if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         out.assign((const float*)[b_out contents], (const float*)[b_out contents] + size_t(NM) * out_hidden);
         return true;

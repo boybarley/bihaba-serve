@@ -932,3 +932,11 @@ keduanya berjarak ±1.1% L2 dari mlx-vlm, jadi "identik teks" bukan ukuran keben
 2. Regresi: token greedy identik dengan acuan bihaba sendiri `~/bihaba-acuan/vision/<model>/bihaba_token.txt`
    (disimpan `uji_semua.py --simpan-acuan --hanya vision` setelah jawaban dicek manual). Teks vs mlx-vlm tetap
    ditampilkan (= / ≠) sebagai info. Tanpa acuan bihaba → perilaku lama (identik dengan mlx-vlm).
+
+### 25.13 1.7.6.dev17 (uji): profil ViT per operasi + varian atensi 16 baris/simdgroup
+
+- `BIHABA_VIS_PROF=1`: tiap operasi di command buffer sendiri, waktu GPU dijumlah per jenis (patch, layernorm, qkv,
+  rope, atensi, proj, fc1, fc2, merger) + TFLOPS efektif. Hanya diagnosis (total sedikit lebih besar dari mode normal).
+- `BIHABA_VIS_FQ=16`: `vis_flash16` — 16 baris query per simdgroup (TG 64 query); fragmen Kᵀ/V dari threadgroup
+  dipakai dua kelompok baris → load per MMA separuh. Softmax 2 lane per baris. Np kini dibulatkan ke 64.
+  Default tetap 8 sampai diukur.
