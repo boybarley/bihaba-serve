@@ -4,6 +4,7 @@ Subprocess NDJSON Engine Daemon + Multi-Model Hot-Swap Pool (~270ms swap on M1 M
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -211,7 +212,8 @@ class EngineDaemon:
     ):
         self.info = model_info
         self.session_cache = SESSION_CACHE_BY_ENGINE.get(model_info.engine, False) if session_cache is None else session_cache
-        self._sess: dict | None = None
+        self._sess: dict | None = None      # (lama, dipertahankan untuk kompatibilitas tes) — lihat _sessions
+        self._sessions: "OrderedDict[tuple, dict]" = OrderedDict()   # 1.8.1.dev7: LRU sesi token-persis
         self.enable_thinking = enable_thinking
         self.default_temp = default_temp
         self.default_rep_pen = rep_penalty
@@ -261,6 +263,7 @@ class EngineDaemon:
 
     def close(self) -> None:
         self._sess = None
+        self._sess_lru().clear()
         if self.proc and self.proc.poll() is None:
             try:
                 self.proc.stdin.close()
@@ -297,6 +300,7 @@ class EngineDaemon:
             if res.get("cleared"):
                 self.baked_toks = 0
                 self._sess = None
+                self._sess_lru().clear()
             return res
 
     def stream_prompt_ids(
@@ -313,6 +317,7 @@ class EngineDaemon:
         stop: list[str] | None = None,
         ckpt_at: int | None = None,
         images: list[str] | None = None,
+        snap_end: bool = False,
     ):
         # Sesuaikan max_tokens dengan sisa konteks (seperti API OpenAI): percakapan panjang tidak gagal hanya
         # karena max_tokens default terlalu besar. Gagal hanya bila prompt sendiri tidak muat.
@@ -340,6 +345,8 @@ class EngineDaemon:
             payload["ckpt_at"] = int(ckpt_at)
         if images:
             payload["images"] = list(images)
+        if snap_end:
+            payload["snap_end"] = True   # engine qwen35: simpan state akhir giliran ke LRU checkpoint (engine lain mengabaikan)
 
         stop_seqs = [s for s in (stop or []) if s]
 
@@ -403,19 +410,38 @@ class EngineDaemon:
                     except ValueError:
                         break
 
+    SESSION_LRU = 8   # percakapan yang diingat (id token persis); state GPU-nya di LRU checkpoint engine (snap_end)
+
+    def _sess_lru(self) -> "OrderedDict[tuple, dict]":
+        lru = getattr(self, "_sessions", None)
+        if lru is None:
+            lru = self._sessions = OrderedDict()
+        return lru
+
     def _session_prompt(self, messages: list[dict], key: list[tuple[str, str]]):
         """Giliran lanjutan dari percakapan yang sama → id token PERSIS giliran lalu + ekor baru.
+
+        1.8.1.dev7: bukan hanya percakapan terakhir — LRU beberapa percakapan (tab lain, pengguna lain). Kebenaran
+        tidak bergantung pada cache: engine mencocokkan id token (state live / checkpoint akhir giliran); bila
+        snapshot-nya sudah tergusur, engine mem-prefill biasa dengan id yang sama.
 
         Kenapa: state engine berisi token yang benar-benar diproses (termasuk blok <think></think> kosong
         dari template qwen35 dan tokenisasi jawaban apa adanya). Merender ulang riwayat sebagai teks
         menghasilkan token berbeda di titik itu → cache live engine selalu gagal → seluruh riwayat
         di-prefill ulang tiap giliran. Dengan id persis, engine hanya memproses pesan baru."""
-        s = self._sess
-        if not (s and len(key) > len(s["key"]) and key[:len(s["key"])] == s["key"]):
+        lru = self._sess_lru()
+        best = None
+        for k, s in lru.items():
+            n = len(s["key"])
+            if len(key) > n and key[:n] == s["key"] and (best is None or n > len(best[1]["key"])):
+                best = (k, s)
+        if best is None:
             return None
+        k, s = best
+        lru.move_to_end(k)
         _, tail = format_messages(messages[len(s["key"]):], template=self.tok.template,
                                   enable_thinking=self.enable_thinking, vision=s.get("vision", False))
-        return s["ids"] + self.tok.encode_raw("\n" + tail), s["prefix_len"]
+        return s["ids"] + self.tok.encode_raw("\n" + tail), s["prefix_len"], k
 
     def stream_tokens(self, messages: list[dict], **kwargs):
         chatml = self.tok.template != "llama3" and self._im_end is not None
@@ -434,7 +460,7 @@ class EngineDaemon:
         key = _msg_key(messages) if use_sess else []
         hit = self._session_prompt(messages, key) if use_sess else None
         if hit:
-            prompt_ids, prefix_len = hit
+            prompt_ids, prefix_len, hit_key = hit
         else:
             fmt_kw = {"vision": True} if images else {}
             prompt_ids, prefix_len = self.tok.format_chat_with_prefix(messages, enable_thinking=self.enable_thinking,
@@ -446,6 +472,8 @@ class EngineDaemon:
             ck = ckpt_point(prompt_ids, self._asst_hdr)
         if ck is not None:
             kwargs["ckpt_at"] = ck
+        if use_sess and not images and getattr(getattr(self, "info", None), "engine", None) == "qwen35":
+            kwargs["snap_end"] = True
         self._sess = None
         text: list[str] = []
         for ev in self.stream_prompt_ids(prompt_ids, prefix_len=prefix_len, **kwargs):
@@ -457,9 +485,17 @@ class EngineDaemon:
                     raw = raw[:-1]
                 # Engine menyimpan prompt + raw[:-1] (token terakhir belum jadi input). Giliran berikut diawali
                 # <|im_end|> → id sesi = prompt + raw + <|im_end|>, selalu memuat state engine sebagai prefix.
-                self._sess = {"key": key + [("assistant", _norm_assistant("".join(text)))],
-                              "ids": prompt_ids + raw + [self._im_end], "prefix_len": prefix_len,
-                              "vision": bool(images) or bool(getattr(self, "info", None) and self.info.vision)}
+                new = {"key": key + [("assistant", _norm_assistant("".join(text)))],
+                       "ids": prompt_ids + raw + [self._im_end], "prefix_len": prefix_len,
+                       "vision": bool(images) or bool(getattr(self, "info", None) and self.info.vision)}
+                lru = self._sess_lru()
+                if hit:
+                    lru.pop(hit_key, None)          # giliran lama percakapan ini sudah tergantikan
+                lru[tuple(new["key"])] = new
+                lru.move_to_end(tuple(new["key"]))
+                while len(lru) > self.SESSION_LRU:
+                    lru.popitem(last=False)
+                self._sess = new
             if "stats" in ev:
                 ev["stats"]["session_hit"] = bool(hit)
             yield ev

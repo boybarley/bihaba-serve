@@ -446,6 +446,26 @@ for line in sys.stdin:
     print(json.dumps({"done": True, "tokens": len(out), "reused": reused}), flush=True)
 """
 
+# 1.8.1.dev7: engine palsu dengan snapshot akhir giliran (snap_end) — reused = prefix terpanjang dari state live / snapshot
+FAKE_SNAP_ENGINE = r"""
+import sys, json
+cached, snaps = [], []
+for line in sys.stdin:
+    req = json.loads(line)
+    pids = req["prompt_ids"]
+    reused = 0
+    for c in [cached] + snaps:
+        if c and len(c) < len(pids) and pids[:len(c)] == c:
+            reused = max(reused, len(c))
+    out = [ord(c) for c in "Halo!"] + [1001]
+    for t in out:
+        print(json.dumps({"tok": t}), flush=True)
+    cached = pids + out[:-1]
+    if req.get("snap_end"):
+        snaps.append(list(cached))
+    print(json.dumps({"done": True, "tokens": len(out), "reused": reused}), flush=True)
+"""
+
 
 class TestStreaming(unittest.TestCase):
     def test_stop_filter_holds_partial_stop(self):
@@ -510,6 +530,37 @@ class TestStreaming(unittest.TestCase):
             # Percakapan lain (riwayat berbeda) → tidak memakai sesi
             ev3 = list(d.stream_tokens([{"role": "user", "content": "Topik baru"}], max_tokens=50))
             self.assertFalse(ev3[-1]["stats"]["session_hit"])
+        finally:
+            d.proc.kill(); d.proc.wait(); d.proc.stdin.close(); d.proc.stdout.close()
+
+    @unittest.skipIf(os.name == "nt", "butuh pipe POSIX")
+    def test_session_lru_resumes_other_conversation(self):
+        """1.8.1.dev7: A → B → A: giliran kedua A tetap memakai id persis A (LRU sesi) dan engine memakai ulang
+        seluruh riwayat A dari snapshot akhir giliran, walau state live sedang berisi B."""
+        import subprocess
+        from types import SimpleNamespace
+        d = object.__new__(EngineDaemon)
+        d.proc = subprocess.Popen([sys.executable, "-c", FAKE_SNAP_ENGINE], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, bufsize=1)
+        d.lock = threading.Lock()
+        d.tok = _CharTok()
+        d.info = SimpleNamespace(engine="qwen35", vision=False, name="uji")
+        d.default_temp, d.default_rep_pen, d.baked_toks = 0.0, 1.0, 0
+        d.enable_thinking, d.session_cache, d._sess, d.can_cancel = False, True, None, False
+        d._im_end = 1001
+        try:
+            a1 = [{"role": "user", "content": "Topik A"}]
+            b1 = [{"role": "user", "content": "Topik B yang lain"}]
+            list(d.stream_tokens(a1, max_tokens=50))
+            list(d.stream_tokens(b1, max_tokens=50))
+            a2 = a1 + [{"role": "assistant", "content": "Halo!"}, {"role": "user", "content": "Lanjut A"}]
+            st = list(d.stream_tokens(a2, max_tokens=50))[-1]["stats"]
+            self.assertTrue(st["session_hit"])
+            first, _ = d.tok.format_chat_with_prefix(a1)
+            self.assertEqual(st["reused"], len(first) + len("Halo!"))   # seluruh riwayat A, dari snapshot
+            b2 = b1 + [{"role": "assistant", "content": "Halo!"}, {"role": "user", "content": "Lanjut B"}]
+            self.assertTrue(list(d.stream_tokens(b2, max_tokens=50))[-1]["stats"]["session_hit"])
+            self.assertEqual(len(d._sessions), 2)       # giliran lama A/B digantikan, bukan menumpuk
         finally:
             d.proc.kill(); d.proc.wait(); d.proc.stdin.close(); d.proc.stdout.close()
 

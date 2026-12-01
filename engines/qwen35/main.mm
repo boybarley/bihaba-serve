@@ -98,6 +98,7 @@ struct SamplingConfig {
 struct StateSnapshot {
     std::vector<int32_t> ids;
     int pos = 0;
+    bool end_turn = false;   // 1.8.1.dev7: snapshot akhir giliran (snap_end), bukan titik grid awal jawaban
     std::vector<std::vector<uint8_t>> conv_data;
     std::vector<std::vector<uint8_t>> dn_data;
     // Compact KV storage: for each full-attn layer, stores [n_kv_heads, pos, head_dim] half (NOT max_seq!)
@@ -513,6 +514,22 @@ struct Qwen35Engine {
     int last_ckpt_hit = 0;
     size_t ckpt_bytes() const { size_t s = 0; for (const auto& c : ckpts) s += c.bytes(); return s; }
     void ckpt_clear() { ckpts.clear(); ckpt_used.clear(); }
+    // 1.8.1.dev7: snapshot akhir giliran — percakapan yang ditinggal lalu dilanjutkan memakai ulang SELURUH riwayat
+    // (bukan hanya sampai titik grid awal jawaban terakhir). Snapshot akhir lama yang id-nya prefix dari yang baru
+    // (giliran sebelumnya di percakapan yang sama) sudah tergantikan → dibuang. Checkpoint grid tetap (edit/regenerasi).
+    void ckpt_add_end_turn() {
+        if (ckpt_budget == 0 || cached_ids.empty()) return;
+        for (size_t i = 0; i < ckpts.size(); ) {
+            const auto& c = ckpts[i];
+            if (c.end_turn && c.ids.size() <= cached_ids.size() && std::equal(c.ids.begin(), c.ids.end(), cached_ids.begin())) {
+                ckpts.erase(ckpts.begin() + long(i)); ckpt_used.erase(ckpt_used.begin() + long(i));
+            } else ++i;
+        }
+        StateSnapshot s;
+        capture_snapshot(s, cached_ids, int(cached_ids.size()));
+        s.end_turn = true;
+        ckpt_add(std::move(s));
+    }
     void ckpt_add(StateSnapshot&& s) {
         for (size_t i = 0; i < ckpts.size(); ++i)
             if (ckpts[i].ids == s.ids) { ckpt_used[i] = ++ckpt_clock; return; }
@@ -3258,6 +3275,9 @@ int main(int argc, char** argv) {
                        n_dec, st.decode_ms, st.prefill_ms, st.reused, eng.ram_snap.pos, tps, double(n_dec) / std::max(st.steps, 1),
                        eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6, vit_ms, pids.size(), vis_compat ? "true" : "false");
                 fflush(stdout);
+                // setelah "done" terkirim (tidak menambah latensi klien); tidak untuk gambar (token pad sama untuk gambar berbeda)
+                if ([req[@"snap_end"] boolValue] && !has_img && !vis_tainted && !g_cancel.load(std::memory_order_relaxed))
+                    eng.ckpt_add_end_turn();
             }
         }
     }

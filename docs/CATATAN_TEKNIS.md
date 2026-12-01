@@ -1065,3 +1065,18 @@ identik bit dengan flash (0/248320). Attention flash @8192 kini ±465 ms dari 20
 ditunda; prioritas berikutnya cache sesi multi-percakapan (§26).
 
 ### 27.6 1.8.1.dev6: prefetch K/V default (`BIHABA_PF_PRE=0` → tanpa)
+
+## 28. Cache sesi multi-percakapan (1.8.1.dev7)
+Audit (§26) benar sebagian: Python hanya mengingat SATU sesi token-persis (`_sess`). Tetapi engine sudah punya LRU
+checkpoint per pesan (2 GB, v1.7) di titik grid ≤ awal jawaban → berpindah percakapan tidak mem-prefill seluruh
+riwayat; yang diulang: ≤ 1 chunk sebelum titik grid + jawaban terakhir + pesan baru.
+Perubahan:
+- Engine: permintaan dengan `snap_end` menyimpan state AKHIR giliran (`ckpt_add_end_turn`: ids = cached_ids,
+  flush commit DeltaNet tertunda via capture_snapshot) ke LRU checkpoint yang sama, SETELAH baris "done" terkirim
+  (tanpa latensi klien). Snapshot akhir lama yang id-nya prefix dari yang baru dibuang (tergantikan); checkpoint grid
+  tetap (edit/regenerasi). Tidak untuk gambar / state bergambar / permintaan yang dibatalkan.
+- Python: `_sessions` LRU 8 percakapan (kunci = pesan + identitas gambar); hit = kunci sesi terpanjang yang prefix
+  dari percakapan baru; entri giliran lama digantikan. `snap_end` dikirim hanya ke engine qwen35, tanpa gambar.
+- Kebenaran tidak bergantung pada cache: engine mencocokkan id token; snapshot tergusur → prefill biasa.
+- `scripts/cek_sesi.py`: A1→A2 (live, acuan) vs A1→B1→A2 (snapshot) → dipakai ulang sama dan jawaban IDENTIK
+  (restore = salinan memori persis), lalu B2 dari snapshot B. Tes offline: engine palsu dengan snap_end (A→B→A).
