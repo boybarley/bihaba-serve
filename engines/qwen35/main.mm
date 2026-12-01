@@ -44,6 +44,7 @@ struct Conv1dParams     { int32_t M, C, k_size; };
 struct DeltaNetParams   { int32_t M, n_kh, n_vh, k_hd, v_hd; float eps; };
 struct QKNormRopeParams { int32_t M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int32_t mrope = 0, mr_hlim = 0, mr_wlim = 0; };
 struct GQA256Params     { int32_t M, n_heads, n_kv_heads, pos, max_seq; };
+struct PfFlashParams    { int32_t M, n_heads, n_kv_heads, pos, max_seq, ns, bps; };
 struct AttnSplitParams  { int32_t M, n_heads, n_kv_heads, pos, max_seq, n_blk; };
 struct TopKParams       { int32_t M, E, top_k; };
 struct MoEProjParams    { int32_t M, K, N, top_k, gs_shift; uint64_t stride_w, stride_s; };
@@ -458,8 +459,14 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa256=nil;
     // 1.8.1.dev2: attention prefill ber-ubin (flash kausal MMA) untuk M > MAX_M; BIHABA_PF_FLASH=1 (uji, kebijakan B)
-    id<MTLComputePipelineState> pso_pf_flash = nil;
-    bool pf_flash = false;
+    id<MTLComputePipelineState> pso_pf_flash = nil, pso_pf_merge = nil;
+    // 1.8.1.dev3: default aktif untuk DENSE bila pos + M ≥ pf_min (2048); MoE tidak (routing sensitif, §27).
+    //   BIHABA_PF_FLASH=0/1 memaksa mati/nyala (semua kelas), BIHABA_PF_FLASH_MIN mengganti ambang.
+    //   Split-K untuk ekor pendek (sedikit TG): BIHABA_PF_SPLIT=1 (uji).
+    bool pf_flash = false, pf_split = false;
+    int pf_min = 2048;
+    static constexpr int PF_PART_ROWS = 8192;   // M·ns·n_heads maksimum parsial split-K
+    id<MTLBuffer> b_pf_po = nil, b_pf_ml = nil;
     // 1.7.6.dev8 vision: embedding gambar disisipkan ke b_x, posisi MRoPE (t,h,w) per baris, delta posisi sesudah gambar.
     // plen = panjang prompt (setelah ekspansi token gambar); pos3 = posisi (t,h,w) tiap token prompt (get_rope_index);
     // token ke-s ≥ plen (hasil generate) memakai s + delta. spans: baris embedding gambar → posisi token pad.
@@ -1126,7 +1133,11 @@ struct Qwen35Engine {
         pso_vis_inject    = make_pso(dev, lib, "vis_inject_rows",         false, bf);
         pso_gqa256        = make_pso(dev, lib, "gqa_attention_256_gated", false, bf);
         pso_pf_flash      = make_pso(dev, lib, "attn_pf_flash256",        false, bf);
-        if (const char* pf = getenv("BIHABA_PF_FLASH")) pf_flash = atoi(pf) != 0 && pso_pf_flash;
+        pso_pf_merge      = make_pso(dev, lib, "attn_pf_merge",           false, bf);
+        pf_flash = !is_moe && pso_pf_flash && pso_pf_merge;
+        if (const char* pf = getenv("BIHABA_PF_FLASH")) pf_flash = atoi(pf) != 0 && pso_pf_flash && pso_pf_merge;
+        if (const char* pm = getenv("BIHABA_PF_FLASH_MIN")) pf_min = std::max(0, atoi(pm));
+        if (const char* ps = getenv("BIHABA_PF_SPLIT")) pf_split = atoi(ps) != 0;
         pso_router_sh4    = make_pso(dev, lib, "moe_router_shgate_4b",    false, bf);
         pso_router_sh8    = make_pso(dev, lib, "moe_router_shgate_8b",    false, bf);
         pso_topk          = make_pso(dev, lib, "moe_topk_and_shgate",     false, bf);
@@ -1211,6 +1222,8 @@ struct Qwen35Engine {
         b_top64_flag = mkbuf(MAX_M * sizeof(int32_t));
         b_part_ml    = mkbuf(size_t(MAX_M) * n_heads * ATTN_MAX_BLK * 2 * sizeof(float));
         b_part_o     = mkbuf(size_t(MAX_M) * n_heads * ATTN_MAX_BLK * head_dim * sizeof(float));
+        b_pf_po      = mkbuf(size_t(PF_PART_ROWS) * 256 * sizeof(float));
+        b_pf_ml      = mkbuf(size_t(PF_PART_ROWS) * 2 * sizeof(float));
 
         conv_states.resize(n_layers, nil); dn_states.resize(n_layers, nil);
         k_caches.resize(n_layers, nil);    v_caches.resize(n_layers, nil);
@@ -1677,14 +1690,28 @@ struct Qwen35Engine {
                 [e setBuffer:b_att offset:0 atIndex:3]; [e setBytes:&ap length:sizeof(ap) atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 bar(e);
-            } else if (pf_flash && M > MAX_M) {
-                GQA256Params gp{M, n_heads, n_kv_heads, pos, max_seq};
+            } else if (pf_flash && M > MAX_M && pos + M >= pf_min) {
+                const int mt = (M + 31) / 32, nkb = (pos + M + 31) / 32;
+                int ns = 1;
+                if (pf_split && mt * n_heads < 128) ns = std::min({16, std::max(1, 256 / (mt * n_heads)), nkb});
+                const int bps = (nkb + ns - 1) / ns;
+                ns = (nkb + bps - 1) / bps;
+                if (ns > 1 && size_t(M) * size_t(ns) * size_t(n_heads) > size_t(PF_PART_ROWS)) ns = 1;
+                PfFlashParams fp{M, n_heads, n_kv_heads, pos, max_seq, ns, ns > 1 ? bps : nkb};
                 set_pso(e, pso_pf_flash);
                 [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:b_gate offset:0 atIndex:1];
                 [e setBuffer:k_caches[l] offset:0 atIndex:2]; [e setBuffer:v_caches[l] offset:0 atIndex:3];
-                [e setBuffer:b_att offset:0 atIndex:4]; [e setBytes:&gp length:sizeof(gp) atIndex:5];
-                [e dispatchThreadgroups:MTLSizeMake((M + 31) / 32, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [e setBuffer:b_att offset:0 atIndex:4]; [e setBytes:&fp length:sizeof(fp) atIndex:5];
+                [e setBuffer:b_pf_po offset:0 atIndex:6]; [e setBuffer:b_pf_ml offset:0 atIndex:7];
+                [e dispatchThreadgroups:MTLSizeMake(mt, n_heads, ns) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 bar(e);
+                if (ns > 1) {
+                    set_pso(e, pso_pf_merge);
+                    [e setBuffer:b_pf_po offset:0 atIndex:0]; [e setBuffer:b_pf_ml offset:0 atIndex:1]; [e setBuffer:b_gate offset:0 atIndex:2];
+                    [e setBuffer:b_att offset:0 atIndex:3]; [e setBytes:&fp length:sizeof(fp) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    bar(e);
+                }
             } else {
                 GQA256Params gp{M, n_heads, n_kv_heads, pos, max_seq};
                 set_pso(e, pso_gqa256);
@@ -2280,12 +2307,13 @@ struct Qwen35Engine {
                 ovh_grp = G_ATTN; const double ta = run(4, tail64); ovh_grp = -1;
                 printf("       ekor 64 token setelah %d: %.1f ms (attention %.1f ms = %.0f%%)\n", C, t, t - ta, 100.0 * (t - ta) / t);
             }
-            // 1.8.1.dev2: A/B attention prefill lama vs flash kausal (BIHABA_PF_FLASH) — waktu + logit token terakhir
-            if (pso_pf_flash) {
-                const bool saved = pf_flash;
-                double tm[2], tt[2]; std::vector<float> lg[2];
-                for (int v = 0; v < 2; ++v) {
-                    pf_flash = (v == 1);
+            // A/B attention prefill: lama | flash | flash + split-K (ambang pf_min dinolkan selama A/B)
+            if (pso_pf_flash && pso_pf_merge) {
+                const bool sv_f = pf_flash, sv_s = pf_split; const int sv_min = pf_min;
+                pf_min = 0;
+                double tm[3], tt[3]; std::vector<float> lg[3];
+                for (int v = 0; v < 3; ++v) {
+                    pf_flash = v >= 1; pf_split = v == 2;
                     tm[v] = run(0, pp);
                     { int pos = 0; int32_t o = 0; prep(pos); prefill_range(pp, 0, pp.size(), pos, true, false, &o, nullptr, nullptr); }
                     const __fp16* Lg = (const __fp16*)[b_logits contents];
@@ -2293,17 +2321,21 @@ struct Qwen35Engine {
                     reset_states();
                     tt[v] = C > 0 ? run(0, tail64) : 0.0;
                 }
-                pf_flash = saved;
-                int a0 = 0, a1 = 0, nd = 0; float mx = 0.0f;
-                for (int i = 0; i < vocab; ++i) {
-                    if (lg[0][size_t(i)] > lg[0][size_t(a0)]) a0 = i;
-                    if (lg[1][size_t(i)] > lg[1][size_t(a1)]) a1 = i;
-                    const float d = std::fabs(lg[0][size_t(i)] - lg[1][size_t(i)]);
-                    nd += d != 0.0f; mx = std::max(mx, d);
+                pf_flash = sv_f; pf_split = sv_s; pf_min = sv_min;
+                printf("       A/B 512 tok: lama %.1f | flash %.1f (%+.0f%%) | +split %.1f ms", tm[0], tm[1], 100.0 * (tm[0] / tm[1] - 1.0), tm[2]);
+                if (C > 0) printf(" || ekor 64: lama %.1f | flash %.1f | +split %.1f ms", tt[0], tt[1], tt[2]);
+                printf("\n");
+                for (int v = 1; v < 3; ++v) {
+                    int a0 = 0, a1 = 0, nd = 0; float mx = 0.0f;
+                    for (int i = 0; i < vocab; ++i) {
+                        if (lg[0][size_t(i)] > lg[0][size_t(a0)]) a0 = i;
+                        if (lg[v][size_t(i)] > lg[v][size_t(a1)]) a1 = i;
+                        const float d = std::fabs(lg[0][size_t(i)] - lg[v][size_t(i)]);
+                        nd += d != 0.0f; mx = std::max(mx, d);
+                    }
+                    printf("       A/B logit %s vs lama: top1 %s | beda %d/%d, maks |Δ| %.4f\n", v == 1 ? "flash      " : "flash+split",
+                           a0 == a1 ? "sama" : "BEDA", nd, vocab, mx);
                 }
-                printf("       A/B flash: 512 tok %.1f → %.1f ms (%+.0f%%)", tm[0], tm[1], 100.0 * (tm[0] / tm[1] - 1.0));
-                if (C > 0) printf(" | ekor 64 %.1f → %.1f ms", tt[0], tt[1]);
-                printf(" | top1 %s | logit beda %d/%d, maks |Δ| %.4f\n", a0 == a1 ? "sama" : "BEDA", nd, vocab, mx);
             }
         }
     }

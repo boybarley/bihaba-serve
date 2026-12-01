@@ -1029,3 +1029,19 @@ dijumlah (komutatif → identik di kedua paruh); K lalu V memakai buffer threadg
 Softmax register (tata letak fragmen vis_flash_r), masker kausal, blok di atas posisi terakhir TG dilewati, gate sigmoid
 sama. Hanya M > MAX_M (prefill); decode/verifikasi tetap kernel lama. A/B di atribusi: waktu 512 tok & ekor 64,
 top1 dan maks |Δlogit| token terakhir.
+
+Hasil dev2 (A/B lama → flash, 512 tok setelah C; ekor 64):
+- 9B: C0 ±0% | 2048 +10% | 4096 +20% | 8192 +41% (2932 → 2082 ms); ekor 64 @8192 374 → 292 ms; maks |Δlogit| ≤ 0.016, top1 sama.
+- 27B: C0 ±0% | 4096 +18% | 8192 +12%; ekor @8192 1094 → 1050; |Δ| 0.008. (Baseline atribusi 27B @8192 9454 ms vs
+  baseline A/B 7357 ms pada metode sama — noise run panjang 27B; angka A/B berdampingan yang dipakai.)
+- MoE: C0 ±0% | 4096 +15% | 8192 +29%; ekor @8192 251 → 241; |Δ| **0.62–0.72** (juga di C0, porsi attention 4%) —
+  selisih kecil attention menggeser routing top-8 dan merambat. Top1 sama, 7× lebih kecil dari split MoE (4.35).
+- Flash @8192 9B ≈ 485 ms attention ≈ 1.2 TF. Ekor 64 hampir tidak membaik: hanya 2 TG per head (32 TG total).
+
+### 27.3 1.8.1.dev3: default dense ≥ 2048 + split-K ekor pendek (uji)
+- Default: flash aktif untuk DENSE bila pos + M ≥ 2048 (`BIHABA_PF_FLASH_MIN`); MoE mati sampai cek chat panjang
+  manual (`BIHABA_PF_FLASH=1` memaksa nyala). Uji pendek tetap bit-identik.
+- `BIHABA_PF_SPLIT=1` (uji): bila TG (⌈M/32⌉·heads) < 128, rentang kunci dibagi ke ns ≤ 16 split (target ±256 TG);
+  parsial O tak ternormalisasi + (m, l) → `attn_pf_merge` (+ gate). Baris yang seluruh kuncinya termasker di sebuah
+  split: p = 0 (tanpa itu exp2(−1e30 − (−1e30)) = 1).
+- A/B atribusi kini 3 varian: lama | flash | flash+split (waktu 512 & ekor 64, top1, maks |Δ|).

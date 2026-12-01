@@ -27,6 +27,7 @@ struct Conv1dParams     { int M, C, k_size; };
 struct DeltaNetParams   { int M, n_kh, n_vh, k_hd, v_hd; float eps; };
 struct QKNormRopeParams { int M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int mrope, mr_hlim, mr_wlim; };
 struct GQA256Params     { int M, n_heads, n_kv_heads, pos, max_seq; };
+struct PfFlashParams    { int M, n_heads, n_kv_heads, pos, max_seq, ns, bps; };   // 1.8.1.dev3: ns split kunci, bps blok/split
 struct TopKParams       { int M, E, top_k; };
 struct MoEProjParams    { int M, K, N, top_k, gs_shift; ulong stride_w, stride_s; };
 struct DeltaNetInParams { int M, K, gs_shift, n_qkv, n_z, n_a, n_b; };
@@ -3118,10 +3119,13 @@ constant constexpr int PF_LD = 264;   // 256 + 8 half
 kernel void attn_pf_flash256(
     device const half* q_buf [[buffer(0)]], device const half* gate_buf [[buffer(1)]],
     device const half* k_cache [[buffer(2)]], device const half* v_cache [[buffer(3)]],
-    device half* attn_out [[buffer(4)]], constant GQA256Params& p [[buffer(5)]],
-    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    device half* attn_out [[buffer(4)]], constant PfFlashParams& p [[buffer(5)]],
+    device float* part_o [[buffer(6)]], device float* part_ml [[buffer(7)]],
+    uint3 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
 {
+    // 1.8.1.dev3 split-K (ekor pendek: sedikit TG): tgp.z = split; blok kunci [z·bps, (z+1)·bps). ns > 1 → tulis
+    // parsial (O tak ternormalisasi, m, l) dan attn_pf_merge menggabungkan + gate. ns = 1 → tulis langsung (seperti dev2).
     threadgroup half KVs[32 * PF_LD];
     threadgroup float Sx[8 * 256];
     const int h = int(tgp.y), m0 = int(tgp.x) * 32;
@@ -3131,6 +3135,8 @@ kernel void attn_pf_flash256(
     const ulong kv_base = ulong(kv_h) * ulong(p.max_seq) * 256UL;
     const int mlast = min(m0 + 31, p.M - 1);
     const int kend = p.pos + mlast + 1;            // kunci 0 .. kend-1 relevan untuk TG ini
+    const int z = int(tgp.z);
+    const int kbeg = z * p.bps * 32, kstop = min(kend, (z + 1) * p.bps * 32);
     const float scale_log2e = (1.0f / 16.0f) * LOG2E;
     const int qd = int(lane) / 4;
     const int fm = (qd & 4) + ((int(lane) / 2) % 4), fn = (qd & 2) * 2 + (int(lane) % 2) * 2;
@@ -3149,7 +3155,7 @@ kernel void attn_pf_flash256(
     threadgroup float* smine = Sx + int(sg) * 256;
     threadgroup float* sother = Sx + (int(sg) ^ 1) * 256;
     float m_r = -1e30f, l_r = 0.0f;
-    for (int k0 = 0; k0 < kend; k0 += 32) {
+    for (int k0 = kbeg; k0 < kstop; k0 += 32) {
         threadgroup_barrier(mem_flags::mem_threadgroup);          // PV blok sebelumnya selesai membaca KVs
         for (int c = int(tid); c < 32 * 32; c += 256) {           // 32 baris × 32 potongan 8 half
             const int r = c >> 5, kc = (c & 31) << 3, t = k0 + r;
@@ -3202,7 +3208,8 @@ kernel void attn_pf_flash256(
         const float mn = max(m_r, bm), alpha = exp2(m_r - mn);
         float sum = 0.0f;
         #pragma unroll
-        for (int e = 0; e < 8; ++e) { x[e] = exp2(x[e] - mn); sum += x[e]; }
+        // kunci termasker → 0 (juga bila seluruh baris masih termasker di split ini: mn = −1e30, exp2(0) akan = 1)
+        for (int e = 0; e < 8; ++e) { x[e] = x[e] > -1e29f ? exp2(x[e] - mn) : 0.0f; sum += x[e]; }
         sum += simd_shuffle_xor(sum, 1);
         sum += simd_shuffle_xor(sum, 8);
         l_r = l_r * alpha + sum; m_r = mn;
@@ -3225,6 +3232,17 @@ kernel void attn_pf_flash256(
         }
     }
     if (mrow >= p.M) return;
+    if (p.ns > 1) {
+        const ulong pr = (ulong(z) * ulong(p.M) + ulong(mrow)) * ulong(p.n_heads) + ulong(h);
+        const ulong po = pr * 256UL + ulong(dh * 128 + fn);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            part_o[po + ulong(i * 8)]     = of[i].thread_elements()[0];
+            part_o[po + ulong(i * 8 + 1)] = of[i].thread_elements()[1];
+        }
+        if (dh == 0 && (lane & 9) == 0) { part_ml[pr * 2] = m_r; part_ml[pr * 2 + 1] = l_r; }   // satu lane per baris
+        return;
+    }
     const float inv = 1.0f / max(l_r, 1e-12f);
     const ulong ob = ulong(mrow) * ulong(q_stride) + ulong(h * 256 + dh * 128 + fn);
     #pragma unroll
@@ -3236,4 +3254,35 @@ kernel void attn_pf_flash256(
             attn_out[o] = half((of[i].thread_elements()[q] * inv) / (1.0f + exp(-g)));
         }
     }
+}
+
+// 1.8.1.dev3: gabungkan ns parsial attn_pf_flash256 (split-K) + gate sigmoid. Grid (n_heads, M), 32 lane × 8 dimensi.
+kernel void attn_pf_merge(device const float* part_o [[buffer(0)]], device const float* part_ml [[buffer(1)]],
+                          device const half* gate_buf [[buffer(2)]], device half* attn_out [[buffer(3)]],
+                          constant PfFlashParams& p [[buffer(4)]],
+                          uint2 tgp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int h = int(tgp.x), m = int(tgp.y);
+    if (h >= p.n_heads || m >= p.M) return;
+    float gm = -1e30f;
+    for (int z = 0; z < p.ns; ++z) {
+        const ulong pr = (ulong(z) * ulong(p.M) + ulong(m)) * ulong(p.n_heads) + ulong(h);
+        if (part_ml[pr * 2 + 1] > 0.0f) gm = max(gm, part_ml[pr * 2]);
+    }
+    float gs = 0.0f; float4 a0 = float4(0.0f), a1 = float4(0.0f);
+    for (int z = 0; z < p.ns; ++z) {
+        const ulong pr = (ulong(z) * ulong(p.M) + ulong(m)) * ulong(p.n_heads) + ulong(h);
+        const float l = part_ml[pr * 2 + 1];
+        if (l <= 0.0f) continue;
+        const float w = exp2(part_ml[pr * 2] - gm);
+        gs += l * w;
+        const device float4* o = (const device float4*)(part_o + pr * 256UL + ulong(lane) * 8UL);
+        a0 += o[0] * w; a1 += o[1] * w;
+    }
+    const float inv = 1.0f / max(gs, 1e-12f);
+    const ulong ob = ulong(m) * ulong(p.n_heads * 256) + ulong(h * 256) + ulong(lane) * 8UL;
+    const float4 g0 = float4(*((const device half4*)(gate_buf + ob)));
+    const float4 g1 = float4(*((const device half4*)(gate_buf + ob + 4)));
+    *((device half4*)(attn_out + ob))     = half4((a0 * inv) / (1.0f + exp(-g0)));
+    *((device half4*)(attn_out + ob + 4)) = half4((a1 * inv) / (1.0f + exp(-g1)));
 }
