@@ -1053,3 +1053,8 @@ uji_semua dev3 LULUS SEMUA, identik (uji pendek di bawah ambang 2048).
 
 ### 27.4 1.8.1.dev4: split-K dibuang; flash default dense ≥ 2048 tetap
 Sisa pekerjaan: cek chat panjang manual (kebijakan B), lalu efisiensi kernel (prefetch K/V register, kurangi barrier).
+
+### 27.5 1.8.1.dev5 (uji): prefetch register K/V di attention prefill (`BIHABA_PF_PRE=1`)
+Templat `attn_pf_flash256_t<PRE>`: V blok ini dimuat ke register selama MMA Q·Kᵀ, K blok berikutnya selama softmax +
+P·V (satu set 8 half4 per thread, bergantian). Matematika sama → harus identik bit dengan flash tanpa prefetch.
+A/B atribusi: lama | flash | flash+prefetch, plus perbandingan bit flash vs flash+prefetch.

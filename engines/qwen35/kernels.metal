@@ -3114,8 +3114,28 @@ kernel void null_kernel() {}
 //   kunci > posisi query dimasker; baris K/V di luar jangkauan diisi nol. Threadgroup 25 KB.
 // Tidak bit-identik dengan gqa_attention_256_gated (urutan penjumlahan) → kebijakan B. Pilih: BIHABA_PF_FLASH=1.
 constant constexpr int PF_LD = 264;   // 256 + 8 half
-[[max_total_threads_per_threadgroup(256)]]
-kernel void attn_pf_flash256(
+// 1.8.1.dev5: PRE = prefetch register — V blok ini dimuat selama MMA Q·Kᵀ, K blok berikutnya selama softmax + P·V
+// (satu set 8 half4 per thread, bergantian K/V). Matematika sama → identik bit dengan PRE = false.
+inline void pf_fetch(device const half* src, int k0, int kend, int tid, thread half4* r) {
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c = tid + j * 256, rr = c >> 5, kc = (c & 31) << 3, t = k0 + rr;
+        if (t < kend) { const device half4* s = (const device half4*)(src + ulong(t) * 256UL + ulong(kc)); r[2 * j] = s[0]; r[2 * j + 1] = s[1]; }
+        else { r[2 * j] = half4(0.0h); r[2 * j + 1] = half4(0.0h); }
+    }
+}
+inline void pf_put(threadgroup half* dst, int tid, thread const half4* r) {
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c = tid + j * 256;
+        threadgroup half4* d = (threadgroup half4*)(dst + (c >> 5) * PF_LD + ((c & 31) << 3));
+        d[0] = r[2 * j]; d[1] = r[2 * j + 1];
+    }
+}
+
+template <bool PRE>
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void attn_pf_flash256_t(
     device const half* q_buf [[buffer(0)]], device const half* gate_buf [[buffer(1)]],
     device const half* k_cache [[buffer(2)]], device const half* v_cache [[buffer(3)]],
     device half* attn_out [[buffer(4)]], constant GQA256Params& p [[buffer(5)]],
@@ -3149,9 +3169,12 @@ kernel void attn_pf_flash256(
     threadgroup float* smine = Sx + int(sg) * 256;
     threadgroup float* sother = Sx + (int(sg) ^ 1) * 256;
     float m_r = -1e30f, l_r = 0.0f;
+    half4 rg[8];
+    if (PRE) pf_fetch(k_cache + kv_base, 0, kend, int(tid), rg);
     for (int k0 = 0; k0 < kend; k0 += 32) {
         threadgroup_barrier(mem_flags::mem_threadgroup);          // PV blok sebelumnya selesai membaca KVs
-        for (int c = int(tid); c < 32 * 32; c += 256) {           // 32 baris × 32 potongan 8 half
+        if (PRE) pf_put(KVs, int(tid), rg);
+        else for (int c = int(tid); c < 32 * 32; c += 256) {      // 32 baris × 32 potongan 8 half
             const int r = c >> 5, kc = (c & 31) << 3, t = k0 + r;
             threadgroup half4* d = (threadgroup half4*)(KVs + r * PF_LD + kc);
             if (t < kend) {
@@ -3160,6 +3183,7 @@ kernel void attn_pf_flash256(
             } else { d[0] = half4(0.0h); d[1] = half4(0.0h); }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (PRE) pf_fetch(v_cache + kv_base, k0, kend, int(tid), rg);   // V blok ini: muatan berjalan selama MMA Q·Kᵀ
         simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), s1 = s0, s2 = s0, s3 = s0;
         const threadgroup half* kb = KVs + dh * 128;
         #pragma unroll
@@ -3173,7 +3197,11 @@ kernel void attn_pf_flash256(
         simdgroup_store(s0, smine, 32); simdgroup_store(s1, smine + 8, 32);
         simdgroup_store(s2, smine + 16, 32); simdgroup_store(s3, smine + 24, 32);
         threadgroup_barrier(mem_flags::mem_threadgroup);          // S parsial terlihat; semua selesai membaca K
-        for (int c = int(tid); c < 32 * 32; c += 256) {           // V ke buffer yang sama
+        if (PRE) {
+            pf_put(KVs, int(tid), rg);
+            if (k0 + 32 < kend) pf_fetch(k_cache + kv_base, k0 + 32, kend, int(tid), rg);   // K blok berikutnya
+        }
+        else for (int c = int(tid); c < 32 * 32; c += 256) {      // V ke buffer yang sama
             const int r = c >> 5, kc = (c & 31) << 3, t = k0 + r;
             threadgroup half4* d = (threadgroup half4*)(KVs + r * PF_LD + kc);
             if (t < kend) {
@@ -3237,4 +3265,5 @@ kernel void attn_pf_flash256(
         }
     }
 }
-
+template [[host_name("attn_pf_flash256")]]    [[kernel]] decltype(attn_pf_flash256_t<false>) attn_pf_flash256_t<false>;
+template [[host_name("attn_pf_flash256_pf")]] [[kernel]] decltype(attn_pf_flash256_t<true>)  attn_pf_flash256_t<true>;

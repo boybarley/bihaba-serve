@@ -458,7 +458,8 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa256=nil;
     // 1.8.1.dev2: attention prefill ber-ubin (flash kausal MMA) untuk M > MAX_M; BIHABA_PF_FLASH=1 (uji, kebijakan B)
-    id<MTLComputePipelineState> pso_pf_flash = nil;
+    id<MTLComputePipelineState> pso_pf_flash = nil, pso_pf_flash_pre = nil;   // _pre: prefetch register (BIHABA_PF_PRE=1, uji)
+    bool pf_pre = false;
     // 1.8.1.dev3: default aktif untuk DENSE bila pos + M ≥ pf_min (2048); MoE tidak (routing sensitif, §27).
     //   BIHABA_PF_FLASH=0/1 memaksa mati/nyala (semua kelas), BIHABA_PF_FLASH_MIN mengganti ambang.
     bool pf_flash = false;
@@ -1129,6 +1130,8 @@ struct Qwen35Engine {
         pso_vis_inject    = make_pso(dev, lib, "vis_inject_rows",         false, bf);
         pso_gqa256        = make_pso(dev, lib, "gqa_attention_256_gated", false, bf);
         pso_pf_flash      = make_pso(dev, lib, "attn_pf_flash256",        false, bf);
+        pso_pf_flash_pre  = make_pso(dev, lib, "attn_pf_flash256_pf",     false, bf);
+        if (const char* pp = getenv("BIHABA_PF_PRE")) pf_pre = atoi(pp) != 0 && pso_pf_flash_pre;
         pf_flash = !is_moe && pso_pf_flash;
         if (const char* pf = getenv("BIHABA_PF_FLASH")) pf_flash = atoi(pf) != 0 && pso_pf_flash;
         if (const char* pm = getenv("BIHABA_PF_FLASH_MIN")) pf_min = std::max(0, atoi(pm));
@@ -1684,7 +1687,7 @@ struct Qwen35Engine {
                 bar(e);
             } else if (pf_flash && M > MAX_M && pos + M >= pf_min) {
                 GQA256Params gp{M, n_heads, n_kv_heads, pos, max_seq};
-                set_pso(e, pso_pf_flash);
+                set_pso(e, pf_pre ? pso_pf_flash_pre : pso_pf_flash);
                 [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:b_gate offset:0 atIndex:1];
                 [e setBuffer:k_caches[l] offset:0 atIndex:2]; [e setBuffer:v_caches[l] offset:0 atIndex:3];
                 [e setBuffer:b_att offset:0 atIndex:4]; [e setBytes:&gp length:sizeof(gp) atIndex:5];
@@ -2287,11 +2290,12 @@ struct Qwen35Engine {
             }
             // A/B attention prefill: lama | flash | flash + split-K (ambang pf_min dinolkan selama A/B)
             if (pso_pf_flash) {
-                const bool sv_f = pf_flash; const int sv_min = pf_min;
+                const bool sv_f = pf_flash, sv_p = pf_pre; const int sv_min = pf_min;
                 pf_min = 0;
-                double tm[2], tt[2]; std::vector<float> lg[2];
-                for (int v = 0; v < 2; ++v) {
-                    pf_flash = v == 1;
+                const int NV = pso_pf_flash_pre ? 3 : 2;
+                double tm[3] = {0, 0, 0}, tt[3] = {0, 0, 0}; std::vector<float> lg[3];
+                for (int v = 0; v < NV; ++v) {
+                    pf_flash = v >= 1; pf_pre = v == 2;
                     tm[v] = run(0, pp);
                     { int pos = 0; int32_t o = 0; prep(pos); prefill_range(pp, 0, pp.size(), pos, true, false, &o, nullptr, nullptr); }
                     const __fp16* Lg = (const __fp16*)[b_logits contents];
@@ -2299,11 +2303,11 @@ struct Qwen35Engine {
                     reset_states();
                     tt[v] = C > 0 ? run(0, tail64) : 0.0;
                 }
-                pf_flash = sv_f; pf_min = sv_min;
-                printf("       A/B 512 tok: lama %.1f | flash %.1f ms (%+.0f%%)", tm[0], tm[1], 100.0 * (tm[0] / tm[1] - 1.0));
-                if (C > 0) printf(" || ekor 64: lama %.1f | flash %.1f ms", tt[0], tt[1]);
+                pf_flash = sv_f; pf_pre = sv_p; pf_min = sv_min;
+                printf("       A/B 512 tok: lama %.1f | flash %.1f ms (%+.0f%%) | +prefetch %.1f ms", tm[0], tm[1], 100.0 * (tm[0] / tm[1] - 1.0), tm[2]);
+                if (C > 0) printf(" || ekor 64: lama %.1f | flash %.1f | +prefetch %.1f ms", tt[0], tt[1], tt[2]);
                 printf("\n");
-                for (int v = 1; v < 2; ++v) {
+                for (int v = 1; v < NV; ++v) {
                     int a0 = 0, a1 = 0, nd = 0; float mx = 0.0f;
                     for (int i = 0; i < vocab; ++i) {
                         if (lg[0][size_t(i)] > lg[0][size_t(a0)]) a0 = i;
@@ -2311,8 +2315,12 @@ struct Qwen35Engine {
                         const float d = std::fabs(lg[0][size_t(i)] - lg[v][size_t(i)]);
                         nd += d != 0.0f; mx = std::max(mx, d);
                     }
-                    printf("       A/B logit %s vs lama: top1 %s | beda %d/%d, maks |Δ| %.4f\n", "flash",
+                    printf("       A/B logit %s vs lama: top1 %s | beda %d/%d, maks |Δ| %.4f\n", v == 1 ? "flash         " : "flash+prefetch",
                            a0 == a1 ? "sama" : "BEDA", nd, vocab, mx);
+                }
+                if (NV == 3) {
+                    int nd = 0; for (int i = 0; i < vocab; ++i) nd += lg[1][size_t(i)] != lg[2][size_t(i)];
+                    printf("       A/B logit flash+prefetch vs flash: beda %d/%d%s\n", nd, vocab, nd == 0 ? " (bit-identik)" : "");
                 }
             }
         }
