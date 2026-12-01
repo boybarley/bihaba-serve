@@ -1096,3 +1096,8 @@ k = 7, 7.94 tok/step, greedy 128/128, n1..n8 nyaris sama (n8 54.9–55.5 ms) di 
 892 ms (142 tok/s) atau 930 ms (136 tok/s) → waktu GPU sendiri bimodal per proses (±4%), bukan keputusan engine.
 Perbaikan di pengukuran (`uji_semua.py`): simpan acuan = terbaik dari 2 proses; banding = ukur ulang hingga 2× (dulu 1×)
 bila tampak turun, terbaik per metrik. Batas 5% tetap.
+
+## 31. Flash prefill untuk MoE — cek chat (1.8.2.dev2)
+`scripts/cek_pf_moe.py <MoE> [--top-k 4]`: dokumen ±4000 token + 3 pertanyaan, greedy non-thinking, engine dijalankan
+dengan BIHABA_PF_FLASH=0 lalu =1; ditampilkan identik / titik beda, prefill ms, dan kedua jawaban. Keputusan default
+MoE menunggu penilaian manusia (kebijakan B langkah 3).
