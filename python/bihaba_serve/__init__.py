@@ -3,5 +3,5 @@ bihaba-serve — Zero-Dependency Native Apple Metal LLM Inference Server
 Created by Boy Barley from Bihaba (Team Pasai Aceh)
 """
 
-__version__ = "1.8.1.dev5"
+__version__ = "1.8.1.dev6"
 __author__ = "Boy Barley (Bihaba — Team Pasai Aceh)"

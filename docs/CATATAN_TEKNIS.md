@@ -1058,3 +1058,10 @@ Sisa pekerjaan: cek chat panjang manual (kebijakan B), lalu efisiensi kernel (pr
 Templat `attn_pf_flash256_t<PRE>`: V blok ini dimuat ke register selama MMA Q·Kᵀ, K blok berikutnya selama softmax +
 P·V (satu set 8 half4 per thread, bergantian). Matematika sama → harus identik bit dengan flash tanpa prefetch.
 A/B atribusi: lama | flash | flash+prefetch, plus perbandingan bit flash vs flash+prefetch.
+
+Hasil dev5 (9B): prefetch @2048 1738 → 1731 ms, ekor 243 → 242; @8192 2077 → 2048 ms (−1.4%), ekor 293 → 288;
+identik bit dengan flash (0/248320). Attention flash @8192 kini ±465 ms dari 2048 ms (≈1.2 TF). Batas atas sisa
+(kernel sempurna ±120 ms) ≈ −17% di 512 tok @8192 dengan biaya memori TG (blok 16 / berbagi K/V antar head GQA) —
+ditunda; prioritas berikutnya cache sesi multi-percakapan (§26).
+
+### 27.6 1.8.1.dev6: prefetch K/V default (`BIHABA_PF_PRE=0` → tanpa)

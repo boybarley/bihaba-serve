@@ -458,8 +458,8 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa256=nil;
     // 1.8.1.dev2: attention prefill ber-ubin (flash kausal MMA) untuk M > MAX_M; BIHABA_PF_FLASH=1 (uji, kebijakan B)
-    id<MTLComputePipelineState> pso_pf_flash = nil, pso_pf_flash_pre = nil;   // _pre: prefetch register (BIHABA_PF_PRE=1, uji)
-    bool pf_pre = false;
+    id<MTLComputePipelineState> pso_pf_flash = nil, pso_pf_flash_pre = nil;   // _pre: prefetch register K/V (default; BIHABA_PF_PRE=0 → tanpa)
+    bool pf_pre = true;
     // 1.8.1.dev3: default aktif untuk DENSE bila pos + M ≥ pf_min (2048); MoE tidak (routing sensitif, §27).
     //   BIHABA_PF_FLASH=0/1 memaksa mati/nyala (semua kelas), BIHABA_PF_FLASH_MIN mengganti ambang.
     bool pf_flash = false;
@@ -1131,6 +1131,7 @@ struct Qwen35Engine {
         pso_gqa256        = make_pso(dev, lib, "gqa_attention_256_gated", false, bf);
         pso_pf_flash      = make_pso(dev, lib, "attn_pf_flash256",        false, bf);
         pso_pf_flash_pre  = make_pso(dev, lib, "attn_pf_flash256_pf",     false, bf);
+        pf_pre = pso_pf_flash_pre != nil;
         if (const char* pp = getenv("BIHABA_PF_PRE")) pf_pre = atoi(pp) != 0 && pso_pf_flash_pre;
         pf_flash = !is_moe && pso_pf_flash;
         if (const char* pf = getenv("BIHABA_PF_FLASH")) pf_flash = atoi(pf) != 0 && pso_pf_flash;
