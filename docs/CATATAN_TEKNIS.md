@@ -1108,3 +1108,10 @@ P3 keduanya keliru sama (definisi kebijakan B di §24, di luar potongan 15000 ka
 Prefill: penuh 8833 → 8196 ms (−7%); giliran berikut 854 → 746, 819 → 712 ms (−13%).
 
 ### 31.1 1.8.2.dev3: flash prefill aktif juga untuk MoE (pos + M ≥ 2048)
+
+## 32. CI ringan (1.8.2.dev4)
+`.github/workflows/ci.yml` (runner macos-15, tiap push/PR): `make`; kompilasi ketiga file .metal lewat
+`scripts/cek_shader.m` (newLibraryWithSource + MTLMathModeFast — sama dengan engine; BUKAN `xcrun metal`, karena sejak
+Xcode 26 Metal Toolchain adalah unduhan terpisah yang sering gagal di CI); runner tanpa perangkat Metal → dilewati
+dengan peringatan; lalu tes offline + lint. Spesialisasi function constant dan kecepatan/jawaban tetap hanya teruji
+di Mac (uji_semua).

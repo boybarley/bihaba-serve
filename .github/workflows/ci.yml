@@ -1,0 +1,26 @@
+# CI ringan: kompilasi engine, kompilasi shader (API Metal runtime, seperti engine), tes offline + lint.
+# Kecepatan dan jawaban model TIDAK diuji di sini (butuh model + GPU Mac pemilik): itu tetap scripts/uji_semua.py.
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build engine
+        run: make
+      - name: Kompilasi shader (newLibraryWithSource)
+        run: |
+          clang -O2 -fobjc-arc -framework Metal -framework Foundation scripts/cek_shader.m -o build/cek_shader
+          set +e
+          build/cek_shader engines/qwen35/kernels.metal engines/qwen35/vision.metal engines/transformer/kernels.metal
+          rc=$?
+          if [ $rc -eq 2 ]; then echo "::warning::runner tanpa perangkat Metal — kompilasi shader dilewati"; exit 0; fi
+          exit $rc
+      - name: Tes offline + lint Metal
+        run: |
+          python3 -m pip install --quiet numpy || true
+          python3 -m unittest tests.test_offline -v
