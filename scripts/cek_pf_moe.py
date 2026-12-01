@@ -21,7 +21,7 @@ from bihaba_serve.detector import detect_model  # noqa: E402
 QUESTIONS = [
     "Apa nama proyek ini dan untuk perangkat apa?",
     "Sebutkan dua kernel Metal yang dibahas dan fungsinya masing-masing.",
-    "Apa yang dimaksud kebijakan B?",
+    "Apa itu prefill dan mengapa chunk 512 dipakai?",
 ]
 
 
@@ -42,7 +42,7 @@ def jalan(info, flash: bool, extra: dict, n: int):
     d = EngineDaemon(info, REPO, enable_thinking=False, **extra)
     hasil = []
     try:
-        doc = (REPO / "docs" / "CATATAN_TEKNIS.md").read_text()[:15000]
+        doc = (REPO / "docs" / "CATATAN_TEKNIS.md").read_text()[:15000]   # ±4000 token; definisi kebijakan B ada di §24 (di luar potongan)
         for q in QUESTIONS:
             msgs = [{"role": "user", "content": "Baca catatan teknis berikut.\n\n" + doc + "\n\n" + q}]
             hasil.append(run(d, msgs, n))

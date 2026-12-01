@@ -461,7 +461,7 @@ struct Qwen35Engine {
     // 1.8.1.dev2: attention prefill ber-ubin (flash kausal MMA) untuk M > MAX_M; BIHABA_PF_FLASH=1 (uji, kebijakan B)
     id<MTLComputePipelineState> pso_pf_flash = nil, pso_pf_flash_pre = nil;   // _pre: prefetch register K/V (default; BIHABA_PF_PRE=0 → tanpa)
     bool pf_pre = true;
-    // 1.8.1.dev3: default aktif untuk DENSE bila pos + M ≥ pf_min (2048); MoE tidak (routing sensitif, §27).
+    // Default aktif bila pos + M ≥ pf_min (2048). 1.8.2.dev3: juga MoE (cek chat §31: jawaban setara, prefill −7..−13%).
     //   BIHABA_PF_FLASH=0/1 memaksa mati/nyala (semua kelas), BIHABA_PF_FLASH_MIN mengganti ambang.
     bool pf_flash = false;
     int pf_min = 2048;
@@ -1150,7 +1150,7 @@ struct Qwen35Engine {
         pso_pf_flash_pre  = make_pso(dev, lib, "attn_pf_flash256_pf",     false, bf);
         pf_pre = pso_pf_flash_pre != nil;
         if (const char* pp = getenv("BIHABA_PF_PRE")) pf_pre = atoi(pp) != 0 && pso_pf_flash_pre;
-        pf_flash = !is_moe && pso_pf_flash;
+        pf_flash = pso_pf_flash != nil;
         if (const char* pf = getenv("BIHABA_PF_FLASH")) pf_flash = atoi(pf) != 0 && pso_pf_flash;
         if (const char* pm = getenv("BIHABA_PF_FLASH_MIN")) pf_min = std::max(0, atoi(pm));
         pso_router_sh4    = make_pso(dev, lib, "moe_router_shgate_4b",    false, bf);

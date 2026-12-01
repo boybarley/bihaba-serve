@@ -1101,3 +1101,10 @@ bila tampak turun, terbaik per metrik. Batas 5% tetap.
 `scripts/cek_pf_moe.py <MoE> [--top-k 4]`: dokumen ±4000 token + 3 pertanyaan, greedy non-thinking, engine dijalankan
 dengan BIHABA_PF_FLASH=0 lalu =1; ditampilkan identik / titik beda, prefill ms, dan kedua jawaban. Keputusan default
 MoE menunggu penilaian manusia (kebijakan B langkah 3).
+
+Hasil cek (MoE top-k 4, 4960 token prompt, 160 token greedy): 3/3 jawaban berbeda setelah 182 / 36 / 27 karakter,
+mutu setara — P1 isi sama (typo "bioba-serve" di kedua versi = sifat model), P2 keduanya GEMM prefill 32×64 +50%,
+P3 keduanya keliru sama (definisi kebijakan B di §24, di luar potongan 15000 karakter — pertanyaan diganti).
+Prefill: penuh 8833 → 8196 ms (−7%); giliran berikut 854 → 746, 819 → 712 ms (−13%).
+
+### 31.1 1.8.2.dev3: flash prefill aktif juga untuk MoE (pos + M ≥ 2048)
