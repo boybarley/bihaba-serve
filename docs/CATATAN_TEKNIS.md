@@ -1045,3 +1045,11 @@ Hasil dev2 (A/B lama → flash, 512 tok setelah C; ekor 64):
   parsial O tak ternormalisasi + (m, l) → `attn_pf_merge` (+ gate). Baris yang seluruh kuncinya termasker di sebuah
   split: p = 0 (tanpa itu exp2(−1e30 − (−1e30)) = 1).
 - A/B atribusi kini 3 varian: lama | flash | flash+split (waktu 512 & ekor 64, top1, maks |Δ|).
+
+Hasil dev3 (9B): split-K ekor 64 @8192 flash 293.3 → 281.7 ms (−4%), @2048 243.3 → 241.2 ms; 512 tok tidak berubah
+(split tidak berlaku). Dari 293 ms ekor, ±225 ms adalah proyeksi/FFN 64 token (terikat komputasi); attention flash ±69 ms,
+split memangkas ±11 ms. Hambatannya efisiensi kernel flash per TG (±1.2 TF), bukan jumlah TG. **Marginal → dibuang** di dev4.
+uji_semua dev3 LULUS SEMUA, identik (uji pendek di bawah ambang 2048).
+
+### 27.4 1.8.1.dev4: split-K dibuang; flash default dense ≥ 2048 tetap
+Sisa pekerjaan: cek chat panjang manual (kebijakan B), lalu efisiensi kernel (prefetch K/V register, kurangi barrier).
