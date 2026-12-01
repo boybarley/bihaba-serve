@@ -100,18 +100,31 @@ def main() -> int:
             continue
         print(f"… {kelas}: {model.name}", flush=True)
         b, raw = bench(model, extra)
-        # angka kecepatan bisa bergoyang ±5% (model kecil, langkah ±3 ms): bila ada yang tampak turun,
-        # ukur SEKALI lagi dan ambil yang terbaik per metrik (batas 5% tidak dilonggarkan).
-        if mode == "banding" and any(angka_acuan.get(model.name, {}).get(k) and b[k] and b[k] < angka_acuan[model.name][k] * 0.95
-                                     for k in ANGKA):
-            print(f"  … ukur ulang {kelas} (angka di bawah acuan)", flush=True)
+        # Waktu GPU bimodal per proses (1.8.1: spek 9B 892 vs 930 ms untuk 16 langkah identik — k, tok/step dan tabel
+        # biaya sama persis; §30). Maka: simpan acuan = terbaik dari 2 proses (acuan tidak tersangkut di mode rendah);
+        # banding = bila ada yang tampak turun, ukur ulang hingga 2× lagi, terbaik per metrik. Batas 5% tidak dilonggarkan.
+        def _gabung(b, raw, alasan):
             b2, raw2 = bench(model, extra)
             for k in ANGKA:
                 if b2[k] and (not b[k] or b2[k] > b[k]):
                     b[k] = b2[k]
             b["prefill_ok"] = b["prefill_ok"] and b2["prefill_ok"]
             b["greedy_ok"] = b["greedy_ok"] and b2["greedy_ok"]
-            raw += "\n\n=== ukur ulang ===\n" + raw2
+            return b, raw + f"\n\n=== ukur ulang ({alasan}) ===\n" + raw2
+
+        def _turun(b):
+            return any(angka_acuan.get(model.name, {}).get(k) and b[k] and b[k] < angka_acuan[model.name][k] * 0.95
+                       for k in ANGKA)
+
+        if mode == "simpan":
+            print(f"  … ukur kedua {kelas} (acuan = terbaik dari 2 proses)", flush=True)
+            b, raw = _gabung(b, raw, "acuan terbaik dari 2")
+        elif mode == "banding":
+            for ulang in range(2):
+                if not _turun(b):
+                    break
+                print(f"  … ukur ulang {kelas} ({ulang + 1}/2, angka di bawah acuan)", flush=True)
+                b, raw = _gabung(b, raw, f"{ulang + 1}/2")
         (ACUAN / f"log_{model.name}.txt").write_text(raw)
         angka_baru[model.name] = {k: b[k] for k in ANGKA}
         c = chat(model, extra, mode, ACUAN / f"jawaban_{model.name}.json")

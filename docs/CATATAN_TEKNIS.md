@@ -1088,3 +1088,11 @@ beban/ tekanan memori mesin, bukan kode.)
 
 ## 29. Rilis v1.8.1 (2026-12-02)
 Flash attention prefill kausal (dense, konteks ≥ 2048) + prefetch K/V; cache sesi multi-percakapan (snap_end + LRU 8).
+
+## 30. Angka spek bimodal (1.8.2.dev1)
+Gejala: spek 9B bergantian ±136 / ±142 tok/s antar-run; uji v1.8.1 sempat GAGAL 142→135, simpan acuan jatuh di 136.
+Dugaan awal (tabel biaya saat start → pilihan panjang draft berbeda) **terbantah**: 5 proses `bench --profile` —
+k = 7, 7.94 tok/step, greedy 128/128, n1..n8 nyaris sama (n8 54.9–55.5 ms) di semua run; total 16 langkah identik
+892 ms (142 tok/s) atau 930 ms (136 tok/s) → waktu GPU sendiri bimodal per proses (±4%), bukan keputusan engine.
+Perbaikan di pengukuran (`uji_semua.py`): simpan acuan = terbaik dari 2 proses; banding = ukur ulang hingga 2× (dulu 1×)
+bila tampak turun, terbaik per metrik. Batas 5% tetap.
