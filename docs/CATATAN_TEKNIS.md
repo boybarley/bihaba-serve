@@ -1115,3 +1115,9 @@ Prefill: penuh 8833 → 8196 ms (−7%); giliran berikut 854 → 746, 819 → 71
 Xcode 26 Metal Toolchain adalah unduhan terpisah yang sering gagal di CI); runner tanpa perangkat Metal → dilewati
 dengan peringatan; lalu tes offline + lint. Spesialisasi function constant dan kecepatan/jawaban tetap hanya teruji
 di Mac (uji_semua).
+
+## 33. Adu konteks panjang vs mlx-lm (1.8.2.dev5)
+Peta kekalahan belum lengkap: semua adu dengan MLX selama ini prompt 512. `BIHABA_BENCH_LONG=L` (kedua engine):
+pemanasan 256 token, prefill L token dari nol (jalur produksi: chunk default, flash ≥ 2048, split decode dense), lalu
+decode T token M=1 setelahnya; cetak "Long Bench @L" dan keluar. `banding_mlx.py --prompt L` → sisi MLX
+`mlx_lm.benchmark -p L -g T -n 1` (generation_tps juga diukur setelah prompt L) — setara.

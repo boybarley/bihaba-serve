@@ -2918,6 +2918,31 @@ int main(int argc, char** argv) {
         }
 
         if (bench_toks > 0 && !daemon_mode) {
+            if (const char* lv = getenv("BIHABA_BENCH_LONG")) {   // 1.8.2.dev5: adu konteks panjang ≈ mlx_lm.benchmark -p L -g T
+                const int L = std::min(atoi(lv), eng.max_seq - bench_toks - 16);
+                if (L > 0) {
+                    const RepRowsParams rpl{};
+                    std::vector<int32_t> lp(static_cast<size_t>(L));
+                    for (size_t i = 0; i < lp.size(); ++i) lp[i] = int32_t((i * 7919u + 13u) % uint32_t(std::min(eng.vocab, 150000)));
+                    {   // pemanasan singkat (seperti warmup mlx_lm.benchmark)
+                        std::vector<int32_t> w(lp.begin(), lp.begin() + std::min(L, 256));
+                        eng.reset_states(); int p = 0; int32_t o = 0;
+                        eng.prefill_range(w, 0, w.size(), p, true, false, &o, nullptr, nullptr);
+                    }
+                    eng.reset_states();
+                    int lpos = 0; int32_t t = 0;
+                    const auto a = std::chrono::high_resolution_clock::now();
+                    eng.prefill_range(lp, 0, lp.size(), lpos, true, false, &t, nullptr, nullptr);
+                    const double pf = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - a).count();
+                    const auto b = std::chrono::high_resolution_clock::now();
+                    for (int i = 0; i < bench_toks; ++i) { eng.run_step_m(&t, 1, lpos, &t, true, rpl); lpos++; }
+                    const double dc = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - b).count();
+                    printf("▸ Long Bench @%d: prefill %.1f ms => %.0f tok/s | decode %d toks in %.1f ms => %.1f tok/s\n",
+                           L, pf, L * 1000.0 / pf, bench_toks, dc, bench_toks * 1000.0 / dc);
+                    fflush(stdout);
+                    return 0;
+                }
+            }
             eng.reset_states();
             const RepRowsParams rp1{};
             int32_t tok = 9707;

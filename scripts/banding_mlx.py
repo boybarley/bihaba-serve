@@ -5,6 +5,8 @@
   python3 scripts/banding_mlx.py --ronde 5 --model ~/models/Qwythos-9B-Claude
 
 - Prompt sama-sama 512 token, decode sama-sama 128 token (mlx_lm.benchmark -p 512 -g 128 -n 1).
+- 1.8.2.dev5: --prompt 4096 / 8192 → konteks panjang: prefill L token dari nol + decode T token SETELAHNYA di kedua
+  mesin (bihaba: BIHABA_BENCH_LONG=L; MLX: -p L). Jalur produksi default (flash prefill, split decode) — tanpa trik.
 - Urutan dibalik tiap ronde (bihaba dulu, lalu MLX dulu, ...) supaya efek panas GPU tidak memihak.
 - Jeda pendingin di antara setiap run (--jeda detik).
 - Hasil: median dan rentang min–max per mesin, plus selisih median dalam persen.
@@ -30,6 +32,10 @@ RX_BIHABA = {
     "decode":  r"Live Decode Bench \(Greedy M=1\):.*=> ([\d.]+) tok/s",
     "prefill": r"Prefill Bench \(512 tok, chunk *(?:128|256|512)\):.*=> ([\d.]+) tok/s",
 }
+RX_LONG = {
+    "decode":  r"Long Bench @\d+:.*\| decode .*=> ([\d.]+) tok/s",
+    "prefill": r"Long Bench @\d+: prefill [\d.]+ ms => ([\d.]+) tok/s",
+}
 RX_MLX = {
     "decode":  r"generation_tps=([\d.]+)",
     "prefill": r"prompt_tps=([\d.]+)",
@@ -49,18 +55,22 @@ def parse(out: str, rx: dict) -> dict:
     return res
 
 
-def run_bihaba(model: Path, tokens: int) -> dict:
+def run_bihaba(model: Path, tokens: int, prompt: int = 512) -> dict:
     env = dict(os.environ, BIHABA_SERVE_HOME=str(REPO), BIHABA_SHADER_DIR=str(REPO / "build"),
                PYTHONPATH=str(REPO / "python"))
-    out = run([sys.executable, "-m", "bihaba_serve.cli", "bench", "--model", str(model), "--tokens", str(tokens)], env)
-    res = parse(out, RX_BIHABA)
+    cmd = [sys.executable, "-m", "bihaba_serve.cli", "bench", "--model", str(model), "--tokens", str(tokens)]
+    if prompt != 512:
+        env["BIHABA_BENCH_LONG"] = str(prompt)
+        cmd += ["--max-seq", str(prompt + tokens + 64)]
+    out = run(cmd, env)
+    res = parse(out, RX_BIHABA if prompt == 512 else RX_LONG)
     if None in res.values():
         print("   ! output bihaba tidak terbaca, 15 baris terakhir:\n" + "\n".join(out.splitlines()[-15:]))
     return res
 
 
-def run_mlx(py: str, model: Path, tokens: int) -> dict:
-    out = run([py, "-m", "mlx_lm.benchmark", "--model", str(model), "-p", "512", "-g", str(tokens), "-n", "1"])
+def run_mlx(py: str, model: Path, tokens: int, prompt: int = 512) -> dict:
+    out = run([py, "-m", "mlx_lm.benchmark", "--model", str(model), "-p", str(prompt), "-g", str(tokens), "-n", "1"])
     res = parse(out, RX_MLX)
     if None in res.values():
         print("   ! output MLX tidak terbaca, 15 baris terakhir:\n" + "\n".join(out.splitlines()[-15:]))
@@ -84,6 +94,7 @@ def main() -> int:
     ap.add_argument("--model", action="append", default=[], help="path model (boleh berulang); default 9B + 27B")
     ap.add_argument("--ronde", type=int, default=3)
     ap.add_argument("--tokens", type=int, default=128)
+    ap.add_argument("--prompt", type=int, default=512, help="panjang prompt; 4096/8192 = adu konteks panjang")
     ap.add_argument("--jeda", type=int, default=20, help="detik pendinginan di antara run")
     ap.add_argument("--mlx-python", default=str(HOME / "mlx-env/bin/python"))
     a = ap.parse_args()
@@ -91,7 +102,7 @@ def main() -> int:
 
     v = run([a.mlx_python, "-c", "import mlx_lm, mlx.core as mx; print(mlx_lm.__version__, mx.__version__)"]).strip()
     print(f"bihaba: {REPO}  |  mlx-lm / mlx: {v.splitlines()[-1] if v else '?'}")
-    print(f"{a.ronde} ronde berselang-seling, prompt 512, decode {a.tokens}, jeda {a.jeda} s\n")
+    print(f"{a.ronde} ronde berselang-seling, prompt {a.prompt}, decode {a.tokens} (setelah prompt), jeda {a.jeda} s\n")
 
     tabel = []
     for model in models:
@@ -100,7 +111,8 @@ def main() -> int:
             urutan = ["bihaba", "mlx"] if r % 2 == 0 else ["mlx", "bihaba"]
             for mesin in urutan:
                 t0 = time.time()
-                res = run_bihaba(model, a.tokens) if mesin == "bihaba" else run_mlx(a.mlx_python, model, a.tokens)
+                res = (run_bihaba(model, a.tokens, a.prompt) if mesin == "bihaba"
+                       else run_mlx(a.mlx_python, model, a.tokens, a.prompt))
                 for k in ("decode", "prefill"):
                     hasil[mesin][k].append(res[k])
                 print(f"   {model.name:<22} ronde {r + 1}  {mesin:<6}  decode {res['decode']}  prefill {res['prefill']}"
