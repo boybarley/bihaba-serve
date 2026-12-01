@@ -1,5 +1,51 @@
 # Changelog
 
+## v1.8.1
+All 5 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the v1.8.0 baseline. The test prompts stay below the 2048-token threshold, so the new attention path is covered by its own A/B check and a manual long-chat check.
+
+### Long-context prefill: causal flash attention
+Profiling prefill after a long history showed attention, not the matmuls, was the bottleneck. On 9B, the share taken by attention when prefilling 512 more tokens grew with the history:
+
+| History | Attention share |
+|---|---|
+| 2048 tokens | 16% |
+| 4096 tokens | 28% |
+| 8192 tokens | 45% (1.3 s at only 0.43 TFLOPS) |
+
+The old kernel computed each prompt token on its own with scalar dot products.
+
+- **`attn_pf_flash256`** is a causal flash kernel for head dim 256.
+  - Each threadgroup handles 32 query positions × 1 head, with 8 simdgroups: 4 query groups × 2 halves of the head dimension. This keeps register use low enough; a 16-row vision variant had been slower because of register pressure.
+  - Partial scores of the two halves are exchanged through threadgroup memory. Online softmax runs on the fragment registers. Key blocks above the tile's last position are skipped.
+  - K/V are prefetched into registers. This is bit-identical and saves 1.4% at 8k.
+- **Default:** on for dense models once position + chunk ≥ 2048 (`BIHABA_PF_FLASH_MIN`). `BIHABA_PF_FLASH=0/1` forces it off or on.
+- **MoE stays on the old kernel.** The logit difference was 0.6–0.7 (vs ≤ 0.016 on dense) because small attention differences shift top-8 expert routing. It needs its own long-chat review before it is enabled.
+
+  Results with `BIHABA_BENCH_PREFILL=1 BIHABA_BENCH_PFCTX=…` (prefill 512 more tokens after the history; tail = 64 more tokens):
+
+  | Model | 2048 history | 4096 history | 8192 history | Tail of 64 after 8192 | Max \|Δlogit\| |
+  |---|---|---|---|---|---|
+  | 9B | +10% | +20% | **+41%** (2917 → 2048 ms) | 372 → 288 ms | 0.016, same top-1 |
+  | 27B | – | +18% | +12% | 1094 → 1050 ms | 0.008, same top-1 |
+
+- **Tried and dropped:** split-K for short tails gave only −4% on a 64-token tail. The tail is dominated by the 64-token matmuls, not attention.
+
+### Multi-conversation session cache
+- **The engine stores the end-of-turn state.** A request with `snap_end` stores the state after the answer in the existing checkpoint LRU, after the `done` line is sent, so the client does not wait. Older end-of-turn snapshots of the same conversation are dropped, while per-message checkpoints stay for edits and regenerations. There are no snapshots for images or cancelled requests.
+- **The server remembers 8 conversations instead of 1** (exact token ids, keyed by messages plus image identity).
+- **Correctness does not depend on the cache.** The engine matches token ids, and an evicted snapshot just means a normal prefill.
+- **`scripts/cek_sesi.py`** (9B, 3824-token conversation):
+
+  | Step | Reused | Prefill |
+  |---|---|---|
+  | A1, first turn, no cache | – | 14.8 s |
+  | A1 → A2, live state | 3834 tokens | 250 ms |
+  | A1 → B1 → A2, from snapshot | 3834 tokens | **236 ms**, answer identical |
+  | B2, from snapshot | – | 197 ms |
+
+### Tools
+`BIHABA_BENCH_PFCTX` (prefill attribution after a history of C tokens, plus an A/B logit check of the attention kernels) and `scripts/cek_sesi.py`.
+
 ## v1.8.0
 All 5 text classes pass `scripts/uji_semua.py` with answers identical to the v1.7.5 baseline, plus the new vision row.
 

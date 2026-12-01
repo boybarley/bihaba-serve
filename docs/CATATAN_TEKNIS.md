@@ -1080,3 +1080,11 @@ Perubahan:
 - Kebenaran tidak bergantung pada cache: engine mencocokkan id token; snapshot tergusur → prefill biasa.
 - `scripts/cek_sesi.py`: A1→A2 (live, acuan) vs A1→B1→A2 (snapshot) → dipakai ulang sama dan jawaban IDENTIK
   (restore = salinan memori persis), lalu B2 dari snapshot B. Tes offline: engine palsu dengan snap_end (A→B→A).
+
+Hasil dev7 (9B): cek_sesi ✓ — A1 3824 token (prefill 14.8 s; mesin sempat terbebani), A1→A2 live: dipakai ulang 3834,
+250 ms; A1→B1→A2 snapshot: 3834, 236 ms, jawaban identik; B2 197 ms; checkpoint 3 (400 MB). uji_semua (mesin bersih)
+LULUS SEMUA identik. (Run pertama gagal 5 kelas −40–70% termasuk transformer yang tidak tersentuh, cold 3851 ms →
+beban/ tekanan memori mesin, bukan kode.)
+
+## 29. Rilis v1.8.1 (2026-12-02)
+Flash attention prefill kausal (dense, konteks ≥ 2048) + prefetch K/V; cache sesi multi-percakapan (snap_end + LRU 8).
