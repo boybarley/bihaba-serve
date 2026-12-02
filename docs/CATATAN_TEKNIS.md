@@ -1219,3 +1219,10 @@ Atribusi juga: MoE decode @3072 split 79.7 → 88.5 tok/s (+11%), greedy 64/64 i
 ### 33.10 1.8.2.dev16: cek_pf_moe.py --uji split
 Jawaban chat panjang MoE (±5000 token prompt, 300 token jawaban) dengan decode attention per head (BIHABA_ATTN_SPLIT=0)
 vs split-sequence (=2048): identik / titik beda, prefill & decode tok/s, kedua jawaban untuk penilaian manusia.
+
+Hasil cek split MoE (top-k 4, ±4960 token prompt, 300 token): decode per head 78.1–78.9 → split 94.7–94.9 tok/s (+20%),
+prefill sama. 3/3 jawaban berpisah (setelah 145 / 44 karakter dst.), mutu setara: P1 keduanya berhalusinasi setara
+(lama "Mamba/RWKV", split mengarang kepanjangan "BiHaBa"; split justru menulis nama proyek benar, lama "bioba-serve"),
+P2 isi sama (GEMM 32×64 + qmv; keduanya salah menjabarkan "MMA"), P3 keduanya benar.
+
+### 33.11 1.8.2.dev17: split decode aktif untuk MoE (konteks ≥ 2048; `BIHABA_ATTN_SPLIT=0` → mati)
