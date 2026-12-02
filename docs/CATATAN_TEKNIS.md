@@ -1195,3 +1195,12 @@ berbagi K/V 98.1 / 53.4 = dev10; Long Bench 1.7B 99.9 vs per head yang juga berg
 ### 33.7 1.8.2.dev13: atribusi prefill dengan panjang bagian bebas (`BIHABA_BENCH_PFSEG`)
 MoE kini prefill per chunk 2048 → atribusi 512 token tidak mewakili (ubin expert lebih penuh). PFSEG=2048 dengan
 PFCTX=0,6144: rincian per kelompok kernel untuk chunk pertama dan chunk terakhir prompt 8k.
+
+Hasil dev13 (MoE, atribusi per chunk 2048): chunk pertama 3249 ms — expert 1420 (44%), proyeksi 1148 (35%), deltanet
+211, attention 172 (5%); chunk terakhir (setelah 6144) 4294 ms — expert 1422, proyeksi 1282, **attention 1281 (30%)**.
+Expert & proyeksi konstan per chunk; attention total 8k ±2.9 s / 5.5 TFLOP ≈ 1.9 TF (hd 128: ±4.3 TF). Selisih ke mlx
+(15.1 vs 13.6 s) ≈ 1.5 s ≈ yang bisa dihemat bila hd 256 seefisien hd 128.
+
+### 33.8 1.8.2.dev14 (uji): attn_pf_flash256_w (`BIHABA_PF_W=1`)
+32 posisi query × 4 perempat (16 sg, 512 thread), blok kunci 16: TG 16.4 KB, 32 FLOP/B (q4: 16). Bila PSO tidak
+sanggup 512 thread → tidak dipakai.

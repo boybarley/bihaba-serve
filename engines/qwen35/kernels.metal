@@ -3479,3 +3479,121 @@ kernel void NAME(device const half* q [[buffer(0)]], device const half* kc [[buf
     attn_split_g_impl<HD, GT>(q, kc, vc, pml, po, p, sm_m, sm_s, sm_o, tg, sg, lane); \
 }
 DECL_ATTN_SPLIT_G(attn_split_g2_256, 256, 2)
+
+// ─── 1.8.2.dev14 (uji): attn_pf_flash256_w — 32 posisi query × 4 perempat dimensi, blok kunci 16, 16 simdgroup.
+// Atribusi MoE chunk 2048 (§33.7): attention ±1.9 TF vs kernel hd 128 ±4.3 TF. q4 memakai tiap blok K/V (32 KB) untuk
+// hanya 16 query (16 FLOP/B); 32 query × blok 32 butuh > 32 KB threadgroup. Di sini blok kunci 16: K/V 16 × 264 half
+// (8.4 KB) + S parsial 16 sg × 8×16 float (8 KB) → 16.4 KB, 32 FLOP/B. Per sg: 8 fragmen Q + 8 akumulator O (seperti q4).
+// S parsial 4 perempat dijumlah urutan tetap ((p0+p1)+(p2+p3)). Tanpa prefetch (1 potongan/thread/blok). BIHABA_PF_W=1.
+[[max_total_threads_per_threadgroup(512)]]
+kernel void attn_pf_flash256_w(
+    device const half* q_buf [[buffer(0)]], device const half* gate_buf [[buffer(1)]],
+    device const half* k_cache [[buffer(2)]], device const half* v_cache [[buffer(3)]],
+    device half* attn_out [[buffer(4)]], constant GQA256Params& p [[buffer(5)]],
+    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half KVs[16 * PF_LD];
+    threadgroup float Sx[16 * 128];
+    const int h = int(tgp.y), m0 = int(tgp.x) * 32;
+    const int qg = int(sg) >> 2, dq = int(sg) & 3;
+    const int kv_h = h / (p.n_heads / p.n_kv_heads);
+    const int q_stride = p.n_heads * 256;
+    const ulong kv_base = ulong(kv_h) * ulong(p.max_seq) * 256UL;
+    const int mlast = min(m0 + 31, p.M - 1);
+    const int kend = p.pos + mlast + 1;
+    const float scale_log2e = (1.0f / 16.0f) * LOG2E;
+    const int qd = int(lane) / 4;
+    const int fm = (qd & 4) + ((int(lane) / 2) % 4), fn = (qd & 2) * 2 + (int(lane) % 2) * 2;
+    const int mrow = m0 + qg * 8 + fm;
+    const int qpos = p.pos + mrow;
+
+    simdgroup_half8x8 qf[8];
+    simdgroup_float8x8 of[8];
+    const device half* qsrc = q_buf + ulong(m0 + qg * 8) * ulong(q_stride) + ulong(h * 256 + dq * 64);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        simdgroup_load(qf[i], qsrc + i * 8, ulong(q_stride));
+        of[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    threadgroup float* smine = Sx + int(sg) * 128;
+    threadgroup float* sgrp = Sx + (qg * 4) * 128;
+    // satu potongan 8 half per thread: baris c/32, kolom (c%32)·8
+    const int crow = int(tid) >> 5, ccol = (int(tid) & 31) << 3;
+    threadgroup half4* cdst = (threadgroup half4*)(KVs + crow * PF_LD + ccol);
+    float m_r = -1e30f, l_r = 0.0f;
+    for (int k0 = 0; k0 < kend; k0 += 16) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            const int t = k0 + crow;
+            if (t < kend) { const device half4* s = (const device half4*)(k_cache + kv_base + ulong(t) * 256UL + ulong(ccol)); cdst[0] = s[0]; cdst[1] = s[1]; }
+            else { cdst[0] = half4(0.0h); cdst[1] = half4(0.0h); }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), s1 = s0;
+        const threadgroup half* kb = KVs + dq * 64;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            simdgroup_half8x8 kf;
+            simdgroup_load(kf, kb + i * 8,             PF_LD, ulong2(0, 0), true); simdgroup_multiply_accumulate(s0, qf[i], kf, s0);
+            simdgroup_load(kf, kb + 8 * PF_LD + i * 8, PF_LD, ulong2(0, 0), true); simdgroup_multiply_accumulate(s1, qf[i], kf, s1);
+        }
+        simdgroup_store(s0, smine, 16); simdgroup_store(s1, smine + 8, 16);
+        threadgroup_barrier(mem_flags::mem_threadgroup);          // S parsial terlihat; semua selesai membaca K
+        {
+            const int t = k0 + crow;
+            if (t < kend) { const device half4* s = (const device half4*)(v_cache + kv_base + ulong(t) * 256UL + ulong(ccol)); cdst[0] = s[0]; cdst[1] = s[1]; }
+            else { cdst[0] = half4(0.0h); cdst[1] = half4(0.0h); }
+        }
+        float x[4];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            simdgroup_float8x8 a, b, c, d;
+            simdgroup_load(a, sgrp + j * 8, 16);       simdgroup_load(b, sgrp + 128 + j * 8, 16);
+            simdgroup_load(c, sgrp + 256 + j * 8, 16); simdgroup_load(d, sgrp + 384 + j * 8, 16);
+            x[2 * j]     = (a.thread_elements()[0] + b.thread_elements()[0]) + (c.thread_elements()[0] + d.thread_elements()[0]);
+            x[2 * j + 1] = (a.thread_elements()[1] + b.thread_elements()[1]) + (c.thread_elements()[1] + d.thread_elements()[1]);
+        }
+        float bm = -1e30f;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int col = k0 + (e >> 1) * 8 + fn + (e & 1);
+            x[e] = col <= qpos ? x[e] * scale_log2e : -1e30f;
+            bm = max(bm, x[e]);
+        }
+        bm = max(bm, simd_shuffle_xor(bm, 1));
+        bm = max(bm, simd_shuffle_xor(bm, 8));
+        const float mn = max(m_r, bm), alpha = exp2(m_r - mn);
+        float sum = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) { x[e] = exp2(x[e] - mn); sum += x[e]; }
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 8);
+        l_r = l_r * alpha + sum; m_r = mn;
+        simdgroup_half8x8 p0, p1;
+        p0.thread_elements()[0] = half(x[0]); p0.thread_elements()[1] = half(x[1]);
+        p1.thread_elements()[0] = half(x[2]); p1.thread_elements()[1] = half(x[3]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);          // V terlihat
+        const threadgroup half* vb = KVs + dq * 64;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            of[i].thread_elements()[0] *= alpha;
+            of[i].thread_elements()[1] *= alpha;
+            simdgroup_half8x8 vf;
+            simdgroup_load(vf, vb + i * 8,             PF_LD); simdgroup_multiply_accumulate(of[i], p0, vf, of[i]);
+            simdgroup_load(vf, vb + 8 * PF_LD + i * 8, PF_LD); simdgroup_multiply_accumulate(of[i], p1, vf, of[i]);
+        }
+    }
+    if (mrow >= p.M) return;
+    const float inv = 1.0f / max(l_r, 1e-12f);
+    const ulong ob = ulong(mrow) * ulong(q_stride) + ulong(h * 256 + dq * 64 + fn);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        #pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const ulong o = ob + ulong(i * 8 + q);
+            const float g = float(gate_buf[o]);
+            attn_out[o] = half((of[i].thread_elements()[q] * inv) / (1.0f + exp(-g)));
+        }
+    }
+}
