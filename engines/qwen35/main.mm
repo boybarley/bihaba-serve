@@ -3051,13 +3051,20 @@ int main(int argc, char** argv) {
                     return 0;
                 }
             }
-            eng.reset_states();
+            // 1.8.3.dev5: terbaik dari 3 ulangan dalam satu proses — 0.3B: 128 token ≈ 0.31 s, satu ulangan bergoyang ±5%
+            // (v1.8.2 vs dev4, binary identik: 381–412 vs 374–414) = sebesar ambang uji. Antar-proses: uji_semua ukur ulang.
             const RepRowsParams rp1{};
             int32_t tok = 9707;
-            auto t0 = std::chrono::high_resolution_clock::now();
-            double gpu_sum = 0.0;
-            for (int i = 0; i < bench_toks; ++i) { eng.run_step_m(&tok, 1, i, &tok, true, rp1); gpu_sum += eng.last_gpu_ms; }
-            double ms1 = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+            double gpu_sum = 0.0, ms1 = 1e30;
+            for (int rep = 0; rep < 3; ++rep) {
+                eng.reset_states();
+                tok = 9707;
+                double gs = 0.0;
+                const auto t0 = std::chrono::high_resolution_clock::now();
+                for (int i = 0; i < bench_toks; ++i) { eng.run_step_m(&tok, 1, i, &tok, true, rp1); gs += eng.last_gpu_ms; }
+                const double m = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+                if (m < ms1) { ms1 = m; gpu_sum = gs; }
+            }
             printf("▸ Live Decode Bench (Greedy M=1):         %d toks in %.1f ms => %.1f tok/s\n", bench_toks, ms1, bench_toks * 1000.0 / ms1);
 
             {   // Roofline: seberapa dekat decode M=1 ke batas fisik bandwidth memori

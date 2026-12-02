@@ -1301,3 +1301,11 @@ Hasil dev3 (9B, 2 ronde): GK16 — 448² 202–206 → **183–186 ms** (mlx-vlm
 (mlx-vlm 795); identik bit 100%. Profil 3072: qkv 5.00 TF, proj 5.04, fc1 4.56, fc2 5.16 (dari 4.2–4.5; mlx 5.6–6.4).
 
 ### 35.4 1.8.3.dev4: GK16 default (`BIHABA_VIS_GK16=0` → ubin 128)
+
+Uji dev4: GAGAL 2× hanya transformer kecil decode (416 → 384, lalu 416 → 389 setelah istirahat ±1 jam), padahal engine
+transformer tidak berubah sejak v1.8.2 (git diff: hanya vision.h/.metal). Bench bergantian 3 ronde, binary stabil
+v1.8.2 vs dev4: 411.6 / 399.3 / 381.0 vs 413.7 / 373.7 / 407.2 — sebaran sama; 128 token 0.3B ≈ 0.31 s bergoyang ±5%
+(= ambang). Acuan 416 dari ujung atas sebaran. Vision di run yang sama: ViT 185 / 178 ms, identik.
+
+### 35.5 1.8.3.dev5: Live Decode Bench = terbaik dari 3 ulangan dalam satu proses (kedua engine)
+Ambang 5% tetap; pengukurannya yang distabilkan. Angka decode bisa sedikit lebih tinggi → acuan disimpan ulang saat rilis.
