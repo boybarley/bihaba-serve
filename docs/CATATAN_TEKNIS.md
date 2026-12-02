@@ -1317,3 +1317,9 @@ banding_vision (3 ronde, median): 448² ViT 180 / 191 ms (−5.8%), TTFT 939 / 1
 ## 36. Rilis v1.8.3 (2026-12-03)
 ViT melampaui mlx-vlm (vis_gemm_k16, §35.3–35.4); Live Decode Bench terbaik dari 3 (§35.5). Sisa: decode bergambar
 (jalur daemon) 54 vs 55–57; decode 1.7B @8k seri.
+
+## 37. Decode bergambar (1.8.4.dev1–)
+banding_vision (daemon): 54 tok/s vs mlx-vlm 55–57; uji_semua --vision-gen (engine langsung, run_step_m M=1, tanpa
+spekulasi): 56.4; bench teks engine: 57 (menang vs mlx 56.1). Kandidat: spekulasi adaptif daemon (max_spec 7, draf
+n-gram berpeluang kecil pada deskripsi gambar), overhead streaming daemon, MRoPE per langkah.
+`scripts/cek_decode_jalur.py`: lewat daemon, gambar/teks × max_spec 7/0 → tok/s engine, tok/step, dinding Python.
