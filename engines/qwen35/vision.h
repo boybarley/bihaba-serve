@@ -156,7 +156,8 @@ struct VisionTower {
     id<MTLComputePipelineState> pso_g128[4] = {nil, nil, nil, nil};
     bool g128 = true;               // GEMM ubin 128 token (default sejak dev21); BIHABA_VIS_G128=0 → vis_gemm64
     id<MTLComputePipelineState> pso_gk16[4] = {nil, nil, nil, nil};
-    bool gk16 = false;              // 1.8.3.dev3 (uji): ubin 64×64, langkah K 16, TG 6 KB (pola steel MLX); BIHABA_VIS_GK16=1
+    bool gk16 = true;               // 1.8.3.dev3: ubin 64×64, langkah K 16, TG 6 KB (pola steel MLX); default sejak dev4
+                                    // (448² 204 → 185 ms, 1024×768 815 → 753, identik bit); BIHABA_VIS_GK16=0 → ubin 128
     int gpf = 1;                    // GEMM: prefetch register ubin K berikutnya (default sejak dev19); BIHABA_VIS_GPF=0 → tanpa
     bool prof = false;              // BIHABA_VIS_PROF=1: waktu GPU per jenis operasi (tiap operasi command buffer sendiri)
     struct Blk { id<MTLBuffer> qkv_w, qkv_b, proj_w, proj_b, fc1_w, fc1_b, fc2_w, fc2_b, n1_w, n1_b, n2_w, n2_b; };

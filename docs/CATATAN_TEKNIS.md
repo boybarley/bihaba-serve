@@ -1296,3 +1296,8 @@ Hasil dev2 — per operasi, total 27 blok (mlx 0.32.5 addmm/sdpa vs profil bihab
 ### 35.3 1.8.3.dev3 (uji): vis_gemm_k16 (`BIHABA_VIS_GK16=1`)
 Ubin 64×64, langkah K 16, TG 6 KB (pola steel MLX: okupansi tinggi), prefetch register 1+1 potongan, epilog register.
 Identik bit dengan vis_gemm64/128 (urutan akumulasi sama).
+
+Hasil dev3 (9B, 2 ronde): GK16 — 448² 202–206 → **183–186 ms** (mlx-vlm 189), 1024×768 813–817 → **752–753 ms**
+(mlx-vlm 795); identik bit 100%. Profil 3072: qkv 5.00 TF, proj 5.04, fc1 4.56, fc2 5.16 (dari 4.2–4.5; mlx 5.6–6.4).
+
+### 35.4 1.8.3.dev4: GK16 default (`BIHABA_VIS_GK16=0` → ubin 128)
