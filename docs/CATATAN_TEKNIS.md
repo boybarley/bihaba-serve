@@ -1252,3 +1252,9 @@ Atribusi chunk 2048: expert 1420 ms (37%), proyeksi 1282 (33%), attention 808 (2
 per expert → t16 men-dequant bobot expert yang sama ±4× per chunk. moe_swiglu_t32 / moe_down_t32: 4 sg (2 paruh token ×
 2 paruh baris, tiap sg 16 × 16 seperti t16), 128 thread, loader bobot 1 kata per thread; tabel ubin dari moe_group32.
 Urutan akumulasi per elemen sama → identik bit (dicek `BIHABA_MOE_T32_AB=1` di Long Bench).
+
+Hasil dev20 (MoE): 8192 t16 14082 → t32 13390 ms (+5.2%, ≈ 612 tok/s > mlx 602), identik bit; 512 t16 915 → t32 954 ms
+(−4.1%, ±16 token per expert → ubin setengah kosong), identik bit.
+
+### 33.15 1.8.2.dev21: ubin expert otomatis — t32 bila M·top_k ≥ 32·E (rata-rata ≥ 32 token per expert per chunk)
+`BIHABA_MOE_T32=0/1` memaksa. Prompt pendek / uji tetap t16 (perilaku sama).

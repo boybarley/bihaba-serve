@@ -495,9 +495,11 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_moe_group = nil, pso_moe_sw_g4 = nil, pso_moe_dn_g4 = nil;
     id<MTLBuffer> b_g_cnt = nil, b_g_off = nil, b_g_pairs = nil, b_g_tiles = nil;
     id<MTLComputePipelineState> pso_moe_sw_t16 = nil, pso_moe_dn_t16 = nil;   // 1.7.1.dev3: MMA ubin 16 (mode 2)
-    // 1.8.2.dev20: ubin 32 token (identik bit dengan t16), BIHABA_MOE_T32=1 (uji)
+    // 1.8.2.dev20: ubin 32 token (identik bit dengan t16). 1.8.2.dev21: otomatis bila rata-rata token per expert
+    // (M·top_k / E) ≥ 32 — 8k chunk 2048: +5.2%; prompt 512 (±16/expert): t32 −4.1% → t16. BIHABA_MOE_T32=0/1 memaksa.
     id<MTLComputePipelineState> pso_moe_sw_t32 = nil, pso_moe_dn_t32 = nil, pso_moe_group32 = nil;
-    bool moe_t32 = false;
+    bool moe_t32 = true;     // izin (otomatis per chunk)
+    int moe_t32_force = -1;  // -1 otomatis, 0 mati, 1 selalu
     // 1.7.4: shared expert dijadwalkan bersamaan dengan moe_group / expert swiglu; default sejak 1.7.4.dev4
     // (MoE prefill +2.2%, bit-identik). env BIHABA_MOE_OVERLAP=0 → jadwal lama
     bool moe_overlap = true;
@@ -1210,7 +1212,8 @@ struct Qwen35Engine {
         pso_moe_sw_t32 = make_pso(dev, lib, "moe_swiglu_t32",    false, bf);
         pso_moe_dn_t32 = make_pso(dev, lib, "moe_down_t32",      false, bf);
         pso_moe_group32 = make_pso(dev, lib, "moe_group32",      false, bf);
-        if (const char* t3 = getenv("BIHABA_MOE_T32")) moe_t32 = atoi(t3) != 0 && pso_moe_sw_t32 && pso_moe_dn_t32 && pso_moe_group32;
+        moe_t32 = pso_moe_sw_t32 && pso_moe_dn_t32 && pso_moe_group32;
+        if (const char* t3 = getenv("BIHABA_MOE_T32")) moe_t32_force = atoi(t3) != 0 ? 1 : 0;
         if (const char* ov = getenv("BIHABA_MOE_OVERLAP")) moe_overlap = atoi(ov) != 0;
         pso_moe_sw1[2] = make_pso(dev, lib, "moe_swiglu_2b",     false, bf);
         pso_moe_sw1[3] = make_pso(dev, lib, "moe_swiglu_3b",     false, bf);
@@ -1810,7 +1813,8 @@ struct Qwen35Engine {
             // 1.7.0.dev10: prefill → expert berkelompok (bobot expert dibaca sekali per ≤4 token), bit-identik
             if (grp) {
                 TopKParams gp{M, num_experts, top_k};
-                const bool t32 = moe_t32 && moe_group == 2 && pso_moe_sw_t16 && (L.moe_gp.K % 32) == 0 && (L.moe_dp.K % 32) == 0;
+                const bool dense_tiles = moe_t32_force == 1 || (moe_t32_force < 0 && M * top_k >= 32 * num_experts);
+                const bool t32 = moe_t32 && dense_tiles && moe_group == 2 && pso_moe_sw_t16 && (L.moe_gp.K % 32) == 0 && (L.moe_dp.K % 32) == 0;
                 set_pso(e, t32 ? pso_moe_group32 : pso_moe_group);
                 [e setBuffer:b_top_ids offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
                 [e setBuffer:b_g_off offset:0 atIndex:2];   [e setBuffer:b_g_pairs offset:0 atIndex:3];
@@ -3006,9 +3010,9 @@ int main(int argc, char** argv) {
                     if (const char* tv = getenv("BIHABA_MOE_T32_AB")) if (atoi(tv) > 0 && eng.is_moe && eng.pso_moe_sw_t32) {
                         // ubin expert 16 vs 32 token: harus identik bit (logit token terakhir prompt L) + waktu prefill
                         std::vector<float> lg[2]; double tv2[2];
-                        const bool s0 = eng.moe_t32;
+                        const int s0 = eng.moe_t32_force;
                         for (int v = 0; v < 2; ++v) {
-                            eng.moe_t32 = v == 1;
+                            eng.moe_t32_force = v;
                             eng.reset_states(); int q = 0; int32_t o = 0;
                             const auto c = std::chrono::high_resolution_clock::now();
                             eng.prefill_range(lp, 0, lp.size(), q, true, false, &o, nullptr, nullptr);
@@ -3016,7 +3020,7 @@ int main(int argc, char** argv) {
                             const __fp16* Lg = (const __fp16*)[eng.b_logits contents];
                             lg[v].assign(Lg, Lg + eng.vocab);
                         }
-                        eng.moe_t32 = s0;
+                        eng.moe_t32_force = s0;
                         int nd = 0; for (int i = 0; i < eng.vocab; ++i) nd += lg[0][size_t(i)] != lg[1][size_t(i)];
                         printf("▸ A/B ubin expert @%d: t16 %.1f ms | t32 %.1f ms (%+.1f%%) | logit beda %d/%d%s\n",
                                L, tv2[0], tv2[1], 100.0 * (tv2[0] / tv2[1] - 1.0), nd, eng.vocab, nd == 0 ? " (identik bit)" : "");
