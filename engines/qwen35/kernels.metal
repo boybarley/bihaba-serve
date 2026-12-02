@@ -3418,7 +3418,46 @@ inline void attn_split_g_impl(device const half* q_buf, device const half* k_cac
         ms[j] = -1e30f; se[j] = 0.0f;
     }
     const ulong base = ulong(kv_h) * ulong(p.max_seq) * ulong(HD) + ulong(lane) * ulong(E);
-    for (int t = t0; t < t1; ++t) {
+    // 1.8.2.dev11: U token per langkah — skor (dot + simd_sum) U×GT dihitung berdampingan (latensi tumpang tindih),
+    // lalu pembaruan softmax daring tetap BERURUTAN per token → aritmetika identik dengan satu token per langkah.
+    constexpr int U = (HD <= 128) ? 4 : 2;
+    int t = t0;
+    for (; t + U <= t1; t += U) {
+        float sc[U][GT];
+        #pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const ulong ko = base + ulong(t + u) * ulong(HD);
+            float kv[E];
+            #pragma unroll
+            for (int e = 0; e < E; ++e) kv[e] = float(k_cache[ko + e]);
+            #pragma unroll
+            for (int j = 0; j < GT; ++j) {
+                float d = 0.0f;
+                #pragma unroll
+                for (int e = 0; e < E; ++e) d += q[j][e] * kv[e];
+                sc[u][j] = simd_sum(d);
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const ulong ko = base + ulong(t + u) * ulong(HD);
+            float kv[E];
+            #pragma unroll
+            for (int e = 0; e < E; ++e) kv[e] = float(v_cache[ko + e]);
+            #pragma unroll
+            for (int j = 0; j < GT; ++j) {
+                const float s = sc[u][j];
+                const float nm = max(ms[j], s);
+                const float al = (se[j] > 0.0f) ? exp2(ms[j] - nm) : 0.0f;
+                const float w = exp2(s - nm);
+                se[j] = se[j] * al + w;
+                ms[j] = nm;
+                #pragma unroll
+                for (int e = 0; e < E; ++e) o[j][e] = o[j][e] * al + w * kv[e];
+            }
+        }
+    }
+    for (; t < t1; ++t) {                                 // sisa < U token: satu per langkah (aritmetika sama)
         const ulong ko = base + ulong(t) * ulong(HD);
         float kv[E];
         #pragma unroll

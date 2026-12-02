@@ -1183,3 +1183,10 @@ GT 2 — GT 4 × hd 256 butuh 32 KB+ threadgroup). Baris K/V dimuat sekali untuk
 Aritmetika per head sama persis → identik bit; merge tidak berubah. `BIHABA_SPLIT_G=0` → per head.
 `BIHABA_SPLIT_G_AB=1` di Long Bench: 32 token greedy + logit top-8 per head vs berbagi (harus identik bit) + tok/s.
 MoE tetap tanpa split (kebijakan §24.3) → tidak terpengaruh.
+
+Hasil dev10 (8192, Long Bench): 1.7B decode 98.5 tok/s (A/B per head 93.3 → berbagi 98.1, +5.2%, identik bit;
+mlx 100.5 → −2%); 9B 53.6 (A/B 52.5 → 53.3, +1.4%, identik bit; mlx 53.5 → seri). uji_semua LULUS identik.
+
+### 33.6 1.8.2.dev11: attn_split_g — U token per langkah (4 untuk hd ≤ 128, 2 untuk hd 256)
+Skor U×GT (dot + simd_sum) dihitung berdampingan, pembaruan softmax tetap berurutan per token → aritmetika sama;
+dicek oleh BIHABA_SPLIT_G_AB=1 (vs attn_split_impl per head, identik bit).
