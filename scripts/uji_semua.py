@@ -39,7 +39,7 @@ ENV = dict(os.environ, BIHABA_SERVE_HOME=str(REPO), BIHABA_SHADER_DIR=str(REPO /
 ANGKA = {   # nama metrik → regex dari output bench (semakin besar semakin baik)
     "decode":   r"Live Decode Bench \(Greedy M=1\):.*=> ([\d.]+) tok/s",
     # chunk aktif = baris Prefill Bench terakhir (128 / 512 per kelas, 1.7.0.dev15)
-    "prefill":  r"Prefill Bench \(512 tok, chunk *(?:128|256|512)\):.*=> ([\d.]+) tok/s",
+    "prefill":  r"Prefill Bench \(512 tok, chunk *\d+\):.*=> ([\d.]+) tok/s",
     "spek":     r"Live Speculative Bench.*=> ([\d.]+) tok/s",
 }
 

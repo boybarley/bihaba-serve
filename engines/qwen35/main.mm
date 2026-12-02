@@ -309,7 +309,10 @@ static void check_qtensor(const char* name, int bits, int gs, int K, int N) {
 
 struct Qwen35Engine {
     static constexpr int MAX_M = 8;     // batas verifikasi spekulatif (draft ≤ 7)
-    static constexpr int MAX_P = 512;   // batas chunk prefill (1.7.0.dev11: 128 → 512; default --prefill-chunk tetap 128)
+    // batas chunk prefill. 1.7.0.dev11: 128 → 512. 1.8.2.dev8: 512 → 2048 — MoE: tiap expert rata-rata hanya
+    // M·top_k/256 token per chunk (512 → 16 = satu ubin t16, banyak ubin parsial); 8k: chunk 128/256/512 = 340/413/471
+    // tok/s, belum jenuh (§33.3). Default --prefill-chunk per kelas di daemon.default_prefill_chunk.
+    static constexpr int MAX_P = 2048;
     int prefill_chunk = 128;            // --prefill-chunk (1..512); default tetap 128; 8 = perilaku lama
     uint64_t model_fp = 0;              // sidik jari model untuk validasi .tstate
 
@@ -2088,7 +2091,7 @@ struct Qwen35Engine {
         };
         // 1.7.3.dev3: BIHABA_BENCH_KERNELS=2 → microbench PREFILL (M=512) per tensor, pembanding scripts/bench_mlx_kernels.py --m 512
         if (const char* kv = getenv("BIHABA_BENCH_KERNELS"); kv && atoi(kv) == 2) {
-            const int M = MAX_P, RP = 10;
+            const int M = 512, RP = 10;   // tetap 512 (pembanding bench_mlx_kernels.py --m 512), bukan MAX_P
             auto timeitP = [&](auto&& fn) {
                 double best = 1e30;
                 for (int t = 0; t < 4; ++t) {

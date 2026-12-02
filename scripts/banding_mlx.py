@@ -30,7 +30,7 @@ DEFAULT_MODELS = [HOME / "models/Qwythos-9B-Claude", HOME / "models/qwen3.8-27b"
 
 RX_BIHABA = {
     "decode":  r"Live Decode Bench \(Greedy M=1\):.*=> ([\d.]+) tok/s",
-    "prefill": r"Prefill Bench \(512 tok, chunk *(?:128|256|512)\):.*=> ([\d.]+) tok/s",
+    "prefill": r"Prefill Bench \(512 tok, chunk *\d+\):.*=> ([\d.]+) tok/s",
 }
 RX_LONG = {
     "decode":  r"Long Bench @\d+:.*\| decode .*=> ([\d.]+) tok/s",

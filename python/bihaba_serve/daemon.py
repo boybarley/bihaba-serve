@@ -157,7 +157,9 @@ def default_prefill_chunk(info) -> int:
     dense 9B 275 → 285, 27B 78 → 81 (1.7.0.dev19). Transformer 512 sejak 1.7.3.dev4: 1.7B 1142 → 1266 tok/s
     (chunk 128 → 512, prefill check 32/32 identik). Tetap per kelas agar tiap kelas bisa disetel sendiri."""
     if getattr(info, "engine", "") == "qwen35":
-        return 512
+        # 1.8.2.dev8: MoE 2048 (expert per chunk lebih penuh; 8k: 128/256/512 = 340/413/471 tok/s, belum jenuh).
+        # Dense tetap 512: 9B datar (272/286/289) dan 27B: satu chunk 2048 ≈ 22 s di satu command buffer.
+        return 2048 if getattr(info, "is_moe", False) else 512
     return 512
 
 def ckpt_point(ids: list[int], header: list[int]) -> int | None:

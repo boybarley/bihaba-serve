@@ -1145,3 +1145,19 @@ Estimasi efisiensi attention prefill 8k dari nol: hd 128 (1.7B) ±1.8 s / 7.7 TF
 4.4 TFLOP ≈ 1.3 TF. Struktur sama; beda: per simdgroup 16 fragmen Q + 16 akumulator O (hd 256) vs 8 + 8, TG 25 vs 17 KB.
 q4: TG 16 posisi × 1 head, 8 sg = 2 kelompok query × 4 perempat (64) → 8 + 8 fragmen; S parsial dijumlah urutan tetap
 ((p0+p1)+(p2+p3)). Grid ⌈M/16⌉ × heads. A/B Long Bench / atribusi: jalankan dengan BIHABA_PF_Q4=1.
+
+Hasil dev7 (8192, A/B flash): q4 — 9B 29172 → 28215 ms (279 → 289 tok/s), MoE 17716 → 17299 ms (461 → 471);
+top1 sama, |Δ| 9B 0.009, MoE 0.137. Menang tipis; belum cukup (mlx 297 / 602).
+Sensitivitas chunk (8192, q4): MoE 128/256/512 = **340/413/471** tok/s (+21%, +14%: belum jenuh); 9B 272/286/289 (datar).
+Hitungan: MoE non-attention di 512 ±719 tok/s → 11.4 s untuk 8k, sedangkan mlx total 13.6 s < 8192/548 (laju mlx di 512)
+→ laju mlx naik di prompt panjang: prefill_step_size mlx-lm 2048. Expert MoE: chunk 512 × top-8 / 256 expert = rata-rata
+16 token per expert = satu ubin t16 (banyak ubin parsial); chunk 2048 → ±64.
+
+### 33.3 1.8.2.dev8: MAX_P 512 → 2048; chunk default MoE 2048
+- Buffer berskala MAX_P (±+300 MB); tidak ada array threadgroup yang berskala M; moe_group (1 TG, P ≤ MAX_P·16),
+  b_g_tiles (1 + MAX_P + 512 + 16 ≥ M·top_k/16 + E) dan b_g_pairs tetap cukup. Microbench kernel tetap M = 512.
+- Default chunk: MoE 2048; dense tetap 512 (9B datar; 27B satu chunk 2048 ≈ 22 s dalam satu command buffer).
+- Regex Prefill Bench (uji_semua, banding_mlx) menerima chunk berapa pun (MoE kini mencetak "chunk 2048"; prompt
+  512 tetap satu chunk → angka & jawaban uji tidak berubah).
+- Konsekuensi: titik grid checkpoint = kelipatan chunk → MoE melanjutkan dari checkpoint grid me-prefill ulang ≤ 2047
+  token (dulu ≤ 511). Giliran lanjutan biasa (state live / snapshot akhir giliran) tidak terpengaruh.
