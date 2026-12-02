@@ -1,5 +1,43 @@
 # Changelog
 
+## v1.8.2
+**Long context now leads or ties mlx-lm on all 8 cells.** `banding_mlx.py --prompt 8192` is new; it prefills an 8192-token prompt, then decodes 128 tokens after it. All earlier comparisons used a 512-token prompt and hid a different picture at 8k.
+
+| Model | Prefill 8k at the start | Prefill 8k in v1.8.2 | Decode @8k at the start | Decode @8k in v1.8.2 |
+|---|---|---|---|---|
+| 1.7B | 367 vs 1110 (−67%) | **1151 vs 1111 (+3.6%)** | 97.4 vs 100.5 (−3.1%) | 100.4 vs 100.2 (tie) |
+| 9B | 280 vs 297 (−5.8%) | **300 vs 297 (+1.0%)** | 52.9 vs 53.3 (−0.7%) | **53.5 vs 53.2 (+0.6%)** |
+| 35B-A3B MoE | 461 vs 602 (−23%) | **614 vs 602 (+2.0%)** | 64.7 vs 64.8 (tie) | **84.1 vs 64.7 (+30.1%)** |
+| 27B | 82 vs 84 (−2.3%) | **88 vs 84 (+4.7%)** | 17.5 vs 17.5 (tie) | **17.8 vs 17.6 (+1.3%)** |
+
+All 5 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the baseline. Every change below is either bit-identical or went through policy B: an automatic logit check plus a manual long-chat review.
+
+### Prefill
+- **Flash prefill in the transformer engine.** `tr_attn_pf_flash` (head dims 64/128/256) is a port of the qwen35 kernel. It is on from 2048 tokens of context. At 8k on 1.7B, prefill goes from 22.3 s to 7.3 s, with the same top-1 and max |Δlogit| 0.016.
+- **2048-token prefill chunks.** `MAX_P` goes from 512 to 2048 in both engines, matching mlx-lm's `prefill_step_size`. MoE: with 512-token chunks each expert got about 16 tokens per chunk (8k: chunk 512/1024/2048 = 471/511/542 tok/s). Transformer 1.7B @8k: chunk 128/256/512 = 940/982/1065 tok/s. Dense qwen35 stays at 512: 9B is flat, and a 2048-token 27B chunk would be about 22 s in one command buffer.
+- **Head-dim-256 attention tile.** `attn_pf_flash256_w` covers 32 query positions × 4 quarters of the head dimension, with 16-key blocks and 512 threads. That is 16.4 KB of threadgroup memory and 32 FLOP/byte, up from 16 for the previous 16-query tile. Register prefetch is included and bit-identical. At 8k: MoE prefill 15.1 → 14.3 s, 9B 289 → 297 tok/s.
+- **Flash prefill for MoE.** It is on from 2048 tokens. In a long-chat review against the old kernel, the answers were of equal quality, with prefill 7–13% faster.
+- **32-token MoE expert tiles.** `moe_swiglu_t32`/`moe_down_t32` are bit-identical to the 16-token tiles and dequantize each expert's weights half as often. They are picked automatically when a chunk averages at least 32 tokens per expert (8k: +5.2%). Short prompts keep the 16-token tiles, which are 4% faster there.
+
+### Decode at long context
+- **GQA-shared split decode.** `attn_split_g` lets one threadgroup serve 2–4 query heads that share a K/V head, so each K/V row is read once. It is bit-identical, 1.7B gets +5.2% at 8k, and 9B gets +1.4%.
+- **Split decode for MoE.** It was disabled since v1.7.6 because routing amplifies small differences. In a long-chat review of 3 questions on a 5k-token document, the answers were of equal quality, and decode went from 78 to 95 tok/s. At 8k it is +30% vs mlx-lm.
+
+### Tests and tooling
+- **`uji_semua.py` is robust to bimodal GPU timing.** The same 16 speculative steps take 892 or 930 ms depending on the process. The test now saves its baseline as the best of 2 processes and re-measures up to 2× before failing. The 5% threshold is unchanged.
+- **CI on `macos-15`.** `.github/workflows/ci.yml` builds both engines, compiles all shaders with `scripts/cek_shader.m`, and runs the offline tests plus the Metal lint. It compiles through the runtime Metal API, the same way the engine does; since Xcode 26, `xcrun metal` needs a separate toolchain download.
+- **New A/B benchmarks** (`BIHABA_BENCH_LONG`):
+  - `BIHABA_BENCH_LONG=L` runs the Long Bench, with three A/B checks: `BIHABA_PF_AB`, `BIHABA_SPLIT_G_AB` and `BIHABA_MOE_T32_AB`.
+  - Prefill attribution per kernel group: `BIHABA_BENCH_PFCTX` (attribute after a C-token history) and `BIHABA_BENCH_PFSEG` (length of the attributed segment).
+- **Long-chat review scripts:** `scripts/cek_pf_moe.py [--uji split]` and `scripts/cek_sesi.py`.
+
+### Tried and dropped
+These were all slower or not bit-identical, and the details are in the engineering notes:
+- split-K for short prefill tails;
+- 16-query prefill rows;
+- smaller split-decode blocks (128: −5%, 64: −14%);
+- multi-token ILP in split decode, which was not bit-identical and gave no gain.
+
 ## v1.8.1
 All 5 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the v1.8.0 baseline. The test prompts stay below the 2048-token threshold, so the new attention path is covered by its own A/B check and a manual long-chat check.
 

@@ -1258,3 +1258,12 @@ Hasil dev20 (MoE): 8192 t16 14082 → t32 13390 ms (+5.2%, ≈ 612 tok/s > mlx 6
 
 ### 33.15 1.8.2.dev21: ubin expert otomatis — t32 bila M·top_k ≥ 32·E (rata-rata ≥ 32 token per expert per chunk)
 `BIHABA_MOE_T32=0/1` memaksa. Prompt pendek / uji tetap t16 (perilaku sama).
+
+Hasil dev21 (MoE 8192, 3 ronde): prefill **614 / 602 (+2.0%)**, decode 84.1 / 64.7 (+30.1%). uji_semua LULUS identik.
+Peta 8k lengkap: 8/8 sel menang atau seri (1.7B decode seri +0.2%).
+
+## 34. Rilis v1.8.2 (2026-12-02)
+Konteks panjang: dari kalah di hampir semua sel 8k (pagi) menjadi menang/seri 8/8 (§33). Isi sejak v1.8.1: flash prefill
+MoE (§31), uji tahan bimodal (§30), CI (§32), Long Bench + banding --prompt (§33), flash prefill transformer (§33.1),
+MAX_P 2048 (§33.3, §33.13), q4 → W + prefetch (§33.2, §33.8–9), split decode berbagi K/V (§33.5), split decode MoE
+(§33.11), ubin expert t32 otomatis (§33.14–15).

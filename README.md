@@ -40,6 +40,22 @@ Measured with [`scripts/banding_mlx.py`](scripts/banding_mlx.py): both engines i
 
 bihaba leads all 8 cells on the median. In 7 of them the ranges do not overlap. For 27B decode, one of the three bihaba rounds measured 18.0, so that range overlaps mlx-lm's. Both engines run on the GPU only (checked with `powermetrics`: GPU about 31–36 W, Neural Engine 0 mW during mlx-lm runs), so every difference is kernel work.
 
+### Long context: 8k-token prompt vs mlx-lm 0.32.2
+Measured with `scripts/banding_mlx.py --prompt 8192`. Each run prefills an 8192-token prompt from scratch, then decodes 128 tokens after it (`mlx_lm.benchmark -p 8192 -g 128`). The protocol is the same as above: alternating order, 3 rounds, 20 s cooldown. Values are medians in tok/s, with the min–max range.
+
+| Model | Metric | bihaba v1.8.2 | mlx-lm 0.32.2 | Difference |
+|---|---|---|---|---|
+| **35B-A3B MoE** (native top-8) | Decode @8k | **84.1** (84.1–84.4) | 64.7 (64.6–64.9) | **+30.1%** |
+| | Prefill 8k | **614** (614–614) | 602 (602–602) | **+2.0%** |
+| **Bihaba-AI-1.7B** (6-bit) | Decode @8k | **100.4** (100.2–100.5) | 100.2 (99.9–100.5) | +0.2% (tie) |
+| | Prefill 8k | **1151** (1150–1151) | 1111 (1110–1111) | **+3.6%** |
+| **Qwen3.8-27B** (4-bit) | Decode @8k | **17.8** (17.8–18.2) | 17.6 (17.5–17.6) | **+1.3%** |
+| | Prefill 8k | **88** (87–88) | 84.1 (84.1–84.1) | **+4.7%** |
+| **Qwythos-9B** (4-bit, DeltaNet) | Decode @8k | **53.5** (53.4–53.6) | 53.2 (53.2–53.3) | **+0.6%** |
+| | Prefill 8k | **300** (300–300) | 297 (297–297) | **+1.0%** |
+
+At the start of v1.8.2 development this comparison was mostly a loss. Prefill was behind on all four models (1.7B by 67%, MoE by 23%) and decode was behind or tied. v1.8.2 closed the gap: flash prefill in the transformer engine, 2048-token prefill chunks, a wider hd-256 attention tile, GQA-shared split decode, split decode for MoE, and 32-token expert tiles.
+
 ### Vision: head-to-head with mlx-vlm
 Qwythos-9B with an image, measured with [`scripts/banding_vision.py`](scripts/banding_vision.py): the same image and question in both engines, 3 rounds with a 20 s cooldown. Values are medians, with the min–max range.
 
@@ -186,6 +202,11 @@ The engines talk to the Python control plane through a single NDJSON stdin/stdou
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.8.2:** leads or ties mlx-lm on all 8 cells at an 8k-token context:
+  - MoE decode +30%;
+  - prefill +1–5% on every model.
+
+  Also: flash prefill for the transformer engine and MoE, 2048-token prefill chunks, GQA-shared split decode, 32-token MoE expert tiles, a GitHub Actions CI, and a test suite that is robust to bimodal GPU timing.
 - **v1.8.1:** causal flash attention for long-context prefill on dense models (9B: +10% at 2k, +20% at 4k, +41% at 8k of history; 27B: +12–18%). Multi-conversation session cache: resuming any of the last 8 conversations reuses its full history.
 - **v1.8.0:** image input for Qwen3.5 dense and MoE models. A native Metal vision encoder beats mlx-vlm on time to first token (−28% at 448², −9% at 1024×768). Image conversations reuse state on follow-up turns. Dense decode uses split attention from 2048 tokens of context (9B +8% at 4k, +12% at 8k). Fixed an installer bug that paired a new binary with old shaders.
 - **v1.7.5:** the host now spin-waits on each command buffer instead of sleeping, which removes the wake-up latency between tokens. Decode rises 3–7% in every class (1.7B 140 → 150, MoE 100 → 107 tok/s) and output is bit-identical. bihaba now leads mlx-lm in all 8 cells.
