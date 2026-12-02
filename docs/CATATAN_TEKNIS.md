@@ -1191,3 +1191,7 @@ mlx 100.5 → −2%); 9B 53.6 (A/B 52.5 → 53.3, +1.4%, identik bit; mlx 53.5 �
 Split decode dengan skor U token per langkah (ILP), pembaruan softmax tetap berurutan: **BEDA** (tidak identik bit —
 fast-math menggabungkan perkalian-tambah berbeda setelah kode disusun ulang) dan tanpa keuntungan terukur (kolom
 berbagi K/V 98.1 / 53.4 = dev10; Long Bench 1.7B 99.9 vs per head yang juga bergeser 93.3 → 95.7 = noise). Dikembalikan.
+
+### 33.7 1.8.2.dev13: atribusi prefill dengan panjang bagian bebas (`BIHABA_BENCH_PFSEG`)
+MoE kini prefill per chunk 2048 → atribusi 512 token tidak mewakili (ubin expert lebih penuh). PFSEG=2048 dengan
+PFCTX=0,6144: rincian per kelompok kernel untuk chunk pertama dan chunk terakhir prompt 8k.

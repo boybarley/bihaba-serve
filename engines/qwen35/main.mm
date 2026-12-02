@@ -2274,11 +2274,13 @@ struct Qwen35Engine {
             for (const char* q = cv; *q; ) { ctxs.push_back(atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
         }
         const int vmax = std::min(vocab, 150000);
-        std::vector<int32_t> pp(512);
+        int seg = 512;   // 1.8.2.dev13: BIHABA_BENCH_PFSEG — panjang bagian yang diatribusi (MoE: 2048 = chunk default)
+        if (const char* sv = getenv("BIHABA_BENCH_PFSEG")) seg = std::max(64, std::min(atoi(sv), int(MAX_P)));
+        std::vector<int32_t> pp(static_cast<size_t>(seg));
         for (size_t i = 0; i < pp.size(); ++i) pp[i] = int32_t((i * 7919u + 13u) % uint32_t(vmax));
         std::vector<int32_t> tail64(pp.begin(), pp.begin() + 64);
         for (const int C : ctxs) {
-            if (C + 512 > max_seq) { printf("▸ Atribusi prefill: konteks %d dilewati (max_seq %d; pakai --max-seq %d)\n", C, max_seq, C + 512); continue; }
+            if (C + seg > max_seq) { printf("▸ Atribusi prefill: konteks %d dilewati (max_seq %d; pakai --max-seq %d)\n", C, max_seq, C + seg); continue; }
             std::vector<int32_t> hist(size_t(std::max(C, 0)));
             for (size_t i = 0; i < hist.size(); ++i) hist[i] = int32_t((i * 104729u + 7u) % uint32_t(vmax));
             // riwayat C token (tidak diukur, jalur produksi), lalu bagian yang diukur dengan mode instrumen
@@ -2310,8 +2312,8 @@ struct Qwen35Engine {
                 for (int g = 0; g < G_N; ++g) ng[g] = n_disp_grp[g];
                 reset_states(); }
             const double a = run(0, pp), e = run(3, pp);
-            printf("▸ Atribusi prefill [%s] (512 tok setelah konteks %d, chunk %d): total %.1f ms = %.0f tok/s | tanpa barrier %.1f ms (barrier+drain %.0f%%)\n",
-                   is_moe ? "qwen35 MoE" : "qwen35 dense", C, prefill_chunk, a, 512000.0 / a, e, 100.0 * (a - e) / a);
+            printf("▸ Atribusi prefill [%s] (%d tok setelah konteks %d, chunk %d): total %.1f ms = %.0f tok/s | tanpa barrier %.1f ms (barrier+drain %.0f%%)\n",
+                   is_moe ? "qwen35 MoE" : "qwen35 dense", seg, C, prefill_chunk, a, seg * 1000.0 / a, e, 100.0 * (a - e) / a);
             for (int g = 0; g < G_N; ++g) {
                 if (ng[g] == 0) continue;
                 ovh_grp = g; const double f = run(4, pp); ovh_grp = -1;
@@ -2338,7 +2340,7 @@ struct Qwen35Engine {
                     tt[v] = C > 0 ? run(0, tail64) : 0.0;
                 }
                 pf_flash = sv_f; pf_pre = sv_p; pf_min = sv_min;
-                printf("       A/B 512 tok: lama %.1f | flash %.1f ms (%+.0f%%) | +prefetch %.1f ms", tm[0], tm[1], 100.0 * (tm[0] / tm[1] - 1.0), tm[2]);
+                printf("       A/B %d tok: lama %.1f | flash %.1f ms (%+.0f%%) | +prefetch %.1f ms", seg, tm[0], tm[1], 100.0 * (tm[0] / tm[1] - 1.0), tm[2]);
                 if (C > 0) printf(" || ekor 64: lama %.1f | flash %.1f | +prefetch %.1f ms", tt[0], tt[1], tt[2]);
                 printf("\n");
                 for (int v = 1; v < NV; ++v) {
