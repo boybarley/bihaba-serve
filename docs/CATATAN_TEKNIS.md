@@ -1242,3 +1242,13 @@ tren run sebelumnya 413/407/400/395 → dugaan panas setelah berjam-jam benchmar
 ke dev17 kecuali MAX_P.
 
 ### 33.13 1.8.2.dev19: transformer MAX_P 512 → 2048, chunk default 2048
+
+Hasil dev19 (1.7B, 8192, 3 ronde): **prefill 1151 / 1111 (+3.6%)**, decode 100.4 / 100.2 (+0.2%, rentang tumpang tindih
+= seri). Transformer kecil kembali 414 (kegagalan dev18 = panas). Stabil ter-push (78ef68e).
+Peta 8k: 27B ✓✓, 9B ✓✓, 1.7B prefill ✓ / decode seri, MoE decode ✓ (+30%) / **prefill −2.8%** (tersisa).
+
+### 33.14 1.8.2.dev20 (uji): ubin expert 32 token (`BIHABA_MOE_T32=1`)
+Atribusi chunk 2048: expert 1420 ms (37%), proyeksi 1282 (33%), attention 808 (21%). Chunk 2048 × top-8 / 256 ≈ 64 token
+per expert → t16 men-dequant bobot expert yang sama ±4× per chunk. moe_swiglu_t32 / moe_down_t32: 4 sg (2 paruh token ×
+2 paruh baris, tiap sg 16 × 16 seperti t16), 128 thread, loader bobot 1 kata per thread; tabel ubin dari moe_group32.
+Urutan akumulasi per elemen sama → identik bit (dicek `BIHABA_MOE_T32_AB=1` di Long Bench).
