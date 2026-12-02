@@ -1167,3 +1167,19 @@ Top1 sama. Decode 16 token terbaca 60.6 / 62.9 (sebelumnya 64.7–64.9) — samp
 uji_semua LULUS identik.
 
 ### 33.4 1.8.2.dev9: q4 default untuk attention prefill hd 256 (`BIHABA_PF_Q4=0` → 2 paruh)
+
+Adu 8192 setelah dev6–dev9 (3 ronde, median, decode 128 token):
+| Model | prefill bihaba / mlx | decode bihaba / mlx |
+|---|---|---|
+| MoE | 543 / 602 (−9.7%, dari −23%) | 64.6 / 64.7 (seri; chunk 2048 tidak menurunkan decode) |
+| 9B | 289 / 297 (−2.7%, dari −5.8%) | 52.8 / 53.5 (−1.3%) |
+| 1.7B | 1092 / 1111 (−1.7%, dari −67%) | 97.1 / 100.5 (−3.4%) |
+Decode panjang: 1.7B di 8k membaca ±940 MB K/V per token; mlx +2.4 ms/token vs konteks pendek (≈ batas bandwidth),
+bihaba +3.6 ms (padahal 0.8 ms lebih cepat di konteks pendek) → split decode ±65% bandwidth.
+
+### 33.5 1.8.2.dev10: attn_split_g — split decode berbagi K/V antar head GQA
+TG mengerjakan GT head query yang berbagi head K/V (transformer: GT 4 bila hd ≤ 128 & G%4 = 0, selain itu 2; qwen35:
+GT 2 — GT 4 × hd 256 butuh 32 KB+ threadgroup). Baris K/V dimuat sekali untuk GT head, GT rantai bebas berdampingan.
+Aritmetika per head sama persis → identik bit; merge tidak berubah. `BIHABA_SPLIT_G=0` → per head.
+`BIHABA_SPLIT_G_AB=1` di Long Bench: 32 token greedy + logit top-8 per head vs berbagi (harus identik bit) + tok/s.
+MoE tetap tanpa split (kebijakan §24.3) → tidak terpengaruh.

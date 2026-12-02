@@ -3386,3 +3386,96 @@ kernel void attn_pf_flash256_q4(
         }
     }
 }
+
+// ─── 1.8.2.dev10: attn_split_g — split decode yang berbagi K/V antar head query sekelompok GQA.
+// Adu 8k (§33.5): decode kalah 1–3% dari mlx; attn_split_impl membaca K/V per head query (GQA: G head membaca baris
+// yang sama G kali) dan satu rantai serial per token (dot → simd_sum → exp2 → update). Di sini satu TG mengerjakan GT
+// head query yang berbagi head K/V: baris K dan V dimuat SEKALI untuk GT head, GT rantai bebas berjalan berdampingan.
+// Aritmetika per head (urutan dot per e, simd_sum, pembaruan, penggabungan 8 sg) sama persis dengan attn_split_impl
+// → identik bit; partisi blok & tata letak parsial sama → attn_merge_* tidak berubah. Grid (n_kv_heads·(G/GT), n_blk, M).
+template <int HD, int GT>
+inline void attn_split_g_impl(device const half* q_buf, device const half* k_cache, device const half* v_cache,
+                              device float* part_ml, device float* part_o, constant AttnSplitParams& p,
+                              threadgroup float* sm_m, threadgroup float* sm_s, threadgroup float* sm_o,
+                              uint3 tg, uint sg, uint lane)
+{
+    constexpr int E = HD / 32;
+    const int G = p.n_heads / p.n_kv_heads, ng = G / GT;
+    const int kv_h = int(tg.x) / ng, h0 = kv_h * G + (int(tg.x) % ng) * GT;
+    const int b = int(tg.y), m = int(tg.z);
+    if (kv_h >= p.n_kv_heads || b >= p.n_blk || m >= p.M) return;
+    const int seq_len = p.pos + m + 1;
+    const int bl = (seq_len + p.n_blk - 1) / p.n_blk;
+    const int b0 = min(b * bl, seq_len), b1 = min(b0 + bl, seq_len);
+    const int sl = ((b1 - b0) + 7) >> 3, t0 = b0 + int(sg) * sl, t1 = min(t0 + sl, b1);
+    const float scale = rsqrt(float(HD)) * LOG2E;
+    float q[GT][E], o[GT][E], ms[GT], se[GT];
+    #pragma unroll
+    for (int j = 0; j < GT; ++j) {
+        const int qb = (m * p.n_heads + h0 + j) * HD + int(lane) * E;
+        #pragma unroll
+        for (int e = 0; e < E; ++e) { q[j][e] = float(q_buf[qb + e]) * scale; o[j][e] = 0.0f; }
+        ms[j] = -1e30f; se[j] = 0.0f;
+    }
+    const ulong base = ulong(kv_h) * ulong(p.max_seq) * ulong(HD) + ulong(lane) * ulong(E);
+    for (int t = t0; t < t1; ++t) {
+        const ulong ko = base + ulong(t) * ulong(HD);
+        float kv[E];
+        #pragma unroll
+        for (int e = 0; e < E; ++e) kv[e] = float(k_cache[ko + e]);
+        float w[GT], al[GT];
+        #pragma unroll
+        for (int j = 0; j < GT; ++j) {
+            float d = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < E; ++e) d += q[j][e] * kv[e];
+            const float s = simd_sum(d);
+            const float nm = max(ms[j], s);
+            al[j] = (se[j] > 0.0f) ? exp2(ms[j] - nm) : 0.0f;
+            w[j] = exp2(s - nm);
+            se[j] = se[j] * al[j] + w[j];
+            ms[j] = nm;
+        }
+        #pragma unroll
+        for (int e = 0; e < E; ++e) kv[e] = float(v_cache[ko + e]);
+        #pragma unroll
+        for (int j = 0; j < GT; ++j) {
+            #pragma unroll
+            for (int e = 0; e < E; ++e) o[j][e] = o[j][e] * al[j] + w[j] * kv[e];
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < GT; ++j) {
+        if (lane == 0) { sm_m[j * 8 + int(sg)] = ms[j]; sm_s[j * 8 + int(sg)] = se[j]; }
+        #pragma unroll
+        for (int e = 0; e < E; ++e) sm_o[(j * 8 + int(sg)) * HD + int(lane) * E + e] = o[j][e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(sg) < GT) {                                   // sg j menggabungkan 8 sg untuk head h0 + j
+        const int j = int(sg);
+        float gm = -1e30f;
+        for (int s = 0; s < 8; ++s) if (sm_s[j * 8 + s] > 0.0f) gm = max(gm, sm_m[j * 8 + s]);
+        float gs = 0.0f, acc[E];
+        #pragma unroll
+        for (int e = 0; e < E; ++e) acc[e] = 0.0f;
+        for (int s = 0; s < 8; ++s) if (sm_s[j * 8 + s] > 0.0f) {
+            const float ws = exp2(sm_m[j * 8 + s] - gm);
+            gs += sm_s[j * 8 + s] * ws;
+            #pragma unroll
+            for (int e = 0; e < E; ++e) acc[e] += sm_o[(j * 8 + s) * HD + int(lane) * E + e] * ws;
+        }
+        const int pi = (m * p.n_heads + h0 + j) * p.n_blk + b;
+        if (lane == 0) { part_ml[pi * 2] = gm; part_ml[pi * 2 + 1] = gs; }
+        #pragma unroll
+        for (int e = 0; e < E; ++e) part_o[ulong(pi) * HD + int(lane) * E + e] = acc[e];
+    }
+}
+#define DECL_ATTN_SPLIT_G(NAME, HD, GT) \
+kernel void NAME(device const half* q [[buffer(0)]], device const half* kc [[buffer(1)]], device const half* vc [[buffer(2)]], \
+    device float* pml [[buffer(3)]], device float* po [[buffer(4)]], constant AttnSplitParams& p [[buffer(5)]], \
+    uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
+{ \
+    threadgroup float sm_m[8 * GT], sm_s[8 * GT], sm_o[8 * GT * HD]; \
+    attn_split_g_impl<HD, GT>(q, kc, vc, pml, po, p, sm_m, sm_s, sm_o, tg, sg, lane); \
+}
+DECL_ATTN_SPLIT_G(attn_split_g2_256, 256, 2)

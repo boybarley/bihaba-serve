@@ -335,6 +335,9 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_bw = nil;
     // Attention decode split-sequence: dipakai bila konteks ≥ attn_split_min (env BIHABA_ATTN_SPLIT=0 → mati)
     id<MTLComputePipelineState> pso_attn_split = nil, pso_attn_merge = nil;
+    // 1.8.2.dev10: split decode berbagi K/V antar 2 head query (GQA), identik bit; BIHABA_SPLIT_G=0 → per head
+    id<MTLComputePipelineState> pso_attn_split_g = nil;
+    bool split_g = true;
     id<MTLBuffer> b_part_ml = nil, b_part_o = nil;
     // 1.7.6.dev5 (kebijakan B): dense aktif mulai konteks 2048 (9B +8% @4k, +12% @8k; 27B +5% @4k, +9% @8k;
     // greedy identik 64/64, maks |Δ logit top1| ≤ 0.39). MoE MATI: greedy menyimpang di token 2–16 dan |Δ logit| s.d. 2.84
@@ -1101,6 +1104,9 @@ struct Qwen35Engine {
         pso_argmax        = make_pso(dev, lib, "argmax_full",             false, bf);
         pso_bw            = make_pso(dev, lib, "bw_probe",                false, bf);
         pso_attn_split    = make_pso(dev, lib, "attn_split_256",          false, bf);
+        pso_attn_split_g  = make_pso(dev, lib, "attn_split_g2_256",       false, bf);
+        if (const char* sg = getenv("BIHABA_SPLIT_G")) split_g = atoi(sg) != 0;
+        if (!pso_attn_split_g || n_kv_heads <= 0 || (n_heads / n_kv_heads) % 2 != 0) split_g = false;
         pso_attn_merge    = make_pso(dev, lib, "attn_merge_256_gated",    false, bf);
         if (const char* cv = getenv("BIHABA_CKPT_MB")) ckpt_budget = size_t(std::max(0, atoi(cv))) << 20;
         if (const char* kv = getenv("BIHABA_SPLITK")) splitk_min = std::max(0, atoi(kv));
@@ -1701,10 +1707,11 @@ struct Qwen35Engine {
                 // Konteks panjang: bagi sekuens ke n_blk threadgroup per head (≈256 token per blok), lalu gabungkan.
                 const int nblk = std::min(int(ATTN_MAX_BLK), (pos + M + 255) / 256);
                 AttnSplitParams ap{M, n_heads, n_kv_heads, pos, max_seq, nblk};
-                set_pso(e, pso_attn_split);
+                set_pso(e, split_g ? pso_attn_split_g : pso_attn_split);
                 [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:k_caches[l] offset:0 atIndex:1]; [e setBuffer:v_caches[l] offset:0 atIndex:2];
                 [e setBuffer:b_part_ml offset:0 atIndex:3]; [e setBuffer:b_part_o offset:0 atIndex:4]; [e setBytes:&ap length:sizeof(ap) atIndex:5];
-                [e dispatchThreadgroups:MTLSizeMake(n_heads, nblk, M) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake(split_g ? NSUInteger(n_heads / 2) : NSUInteger(n_heads), nblk, M)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 bar(e);
                 set_pso(e, pso_attn_merge);
                 [e setBuffer:b_part_ml offset:0 atIndex:0]; [e setBuffer:b_part_o offset:0 atIndex:1]; [e setBuffer:b_gate offset:0 atIndex:2];
@@ -2971,6 +2978,28 @@ int main(int argc, char** argv) {
                         }
                         printf("▸ A/B prefill @%d: lama %.1f ms | flash %.1f ms (%+.0f%%) | top1 %s | logit beda %d/%d, maks |Δ| %.4f\n",
                                L, tv[0], tv[1], 100.0 * (tv[0] / tv[1] - 1.0), a0 == a1 ? "sama" : "BEDA", nd, eng.vocab, mx);
+                    }
+                    if (const char* gv = getenv("BIHABA_SPLIT_G_AB")) if (atoi(gv) > 0 && eng.pso_attn_split_g) {
+                        // split decode per head vs berbagi K/V (GQA): harus identik bit — 32 token greedy + nilai logit top-64
+                        std::vector<int32_t> sq[2]; std::vector<float> tv[2]; double dms[2];
+                        const bool sg0 = eng.split_g;
+                        for (int v = 0; v < 2; ++v) {
+                            eng.split_g = v == 1;
+                            eng.reset_states(); int q = 0; int32_t o = 0;
+                            eng.prefill_range(lp, 0, lp.size(), q, true, false, &o, nullptr, nullptr);
+                            int32_t i64[64]; float v64[64];
+                            const auto c = std::chrono::high_resolution_clock::now();
+                            for (int i = 0; i < 32; ++i) {
+                                eng.run_step_m(&o, 1, q, &o, true, rpl, nullptr, true, i64, v64);
+                                sq[v].push_back(o); for (int k = 0; k < 8; ++k) tv[v].push_back(v64[k]); q++;
+                            }
+                            dms[v] = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - c).count();
+                        }
+                        eng.split_g = sg0;
+                        const bool same = sq[0] == sq[1] && tv[0] == tv[1];
+                        printf("▸ A/B split decode @%d: per head %.1f tok/s | berbagi K/V %.1f tok/s (%+.1f%%) | %s\n",
+                               L, 32000.0 / dms[0], 32000.0 / dms[1], 100.0 * (dms[0] / dms[1] - 1.0),
+                               same ? "identik bit (32 token + logit top-8)" : "BEDA");
                     }
                     fflush(stdout);
                     return 0;
