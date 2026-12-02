@@ -59,16 +59,16 @@ At the start of v1.8.2 development this comparison was mostly a loss. Prefill wa
 ### Vision: head-to-head with mlx-vlm
 Qwythos-9B with an image, measured with [`scripts/banding_vision.py`](scripts/banding_vision.py): the same image and question in both engines, 3 rounds with a 20 s cooldown. Values are medians, with the min–max range.
 
-| Image (patches) | Metric | bihaba v1.8.0 | mlx-vlm | Difference |
+| Image (patches) | Metric | bihaba v1.8.3 | mlx-vlm | Difference |
 |---|---|---|---|---|
-| 1024×768 (3072) | Time to first token | **3404 ms** (3397–3418) | 3756 ms (3729–3759) | **−9.4%** |
-| | Vision encoder | 812 ms (808–819) | **795 ms** (794–800) | +2.1% |
-| | Decode | 54 tok/s | 55 tok/s | −2% |
-| 448×448 (784) | Time to first token | **950 ms** (947–966) | 1325 ms (1322–1325) | **−28%** |
-| | Vision encoder | 202 ms (202–205) | **189 ms** (188–190) | +6.9% |
-| | Decode | 55 tok/s | 57 tok/s | −3% |
+| 1024×768 (3072) | Time to first token | **3346 ms** (3346–3354) | 3728 ms (3725–3729) | **−10.2%** |
+| | Vision encoder | **751 ms** (749–756) | 811 ms (802–811) | **−7.4%** |
+| | Decode | 54 tok/s (54–54) | 55 tok/s (55–55) | −1.8% |
+| 448×448 (784) | Time to first token | **939 ms** (936–945) | 1323 ms (1322–1331) | **−29%** |
+| | Vision encoder | **180 ms** (179–187) | 191 ms (191–192) | **−5.8%** |
+| | Decode | 54 tok/s (54–55) | 56 tok/s (56–57) | −3.6% |
 
-Time to first token (encoder plus prompt prefill) is what a user waits for, and bihaba leads there. The vision encoder alone is still 2–7% behind. The encoder's image embedding matches mlx-vlm with cosine similarity 0.99994, and the test suite checks it on every build.
+bihaba leads on time to first token (encoder plus prompt prefill, which is what a user waits for) and, since v1.8.3, on the vision encoder alone. Decode in an image conversation is still 2–4% behind. That number goes through the full server path, while text-only decode (engine benchmark, table above) leads, so that gap is the next target. The encoder's image embedding matches mlx-vlm with cosine similarity 0.99994, and the test suite checks it on every build.
 
 ### Full test suite (`scripts/uji_semua.py`)
 Every build is gated by this suite: greedy output, prefill correctness and chat answers must match the saved baseline, and no speed number may drop by more than 5%.
@@ -202,6 +202,7 @@ The engines talk to the Python control plane through a single NDJSON stdin/stdou
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.8.3:** the vision encoder is now faster than mlx-vlm: 448² 180 vs 191 ms, 1024×768 751 vs 811 ms. Its GEMM uses 64×64 tiles with a K step of 16 and 6 KB of threadgroup memory, and is bit-identical to the old kernel. Benchmarks are steadier: decode is the best of 3 runs.
 - **v1.8.2:** leads or ties mlx-lm on all 8 cells at an 8k-token context:
   - MoE decode +30%;
   - prefill +1–5% on every model.

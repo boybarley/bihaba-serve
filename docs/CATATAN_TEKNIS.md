@@ -1309,3 +1309,11 @@ v1.8.2 vs dev4: 411.6 / 399.3 / 381.0 vs 413.7 / 373.7 / 407.2 — sebaran sama;
 
 ### 35.5 1.8.3.dev5: Live Decode Bench = terbaik dari 3 ulangan dalam satu proses (kedua engine)
 Ambang 5% tetap; pengukurannya yang distabilkan. Angka decode bisa sedikit lebih tinggi → acuan disimpan ulang saat rilis.
+
+Hasil dev5: uji_semua LULUS (transformer kecil 413 tanpa ukur ulang); acuan disimpan ulang; stabil 65e6562.
+banding_vision (3 ronde, median): 448² ViT 180 / 191 ms (−5.8%), TTFT 939 / 1323 (−29%), decode 54 / 56;
+1024×768 ViT 751 / 811 (−7.4%), TTFT 3346 / 3728 (−10.2%), decode 54 / 55.
+
+## 36. Rilis v1.8.3 (2026-12-03)
+ViT melampaui mlx-vlm (vis_gemm_k16, §35.3–35.4); Live Decode Bench terbaik dari 3 (§35.5). Sisa: decode bergambar
+(jalur daemon) 54 vs 55–57; decode 1.7B @8k seri.

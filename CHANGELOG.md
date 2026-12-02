@@ -1,5 +1,41 @@
 # Changelog
 
+## v1.8.3
+All 5 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the baseline, and the vision encoder output stays bit-identical (cosine vs mlx-vlm 0.999937).
+
+### The vision encoder overtakes mlx-vlm
+`scripts/bench_mlx_vit.py` (new) times MLX on the exact ViT shapes. It showed MLX's fp16 GEMM about 40% faster than ours. At 3072 patches MLX ran at 6.2–6.4 TFLOPS against our 4.2–4.5; at 784 patches it ran at 4.1–4.6 against our 2.6–2.8. Our attention was equal or better.
+
+`vis_gemm_k16` takes the same approach as MLX's GEMM ("steel"):
+- 64×64 tiles with a K step of 16;
+- 6 KB of threadgroup memory instead of 15–18 KB, so many threadgroups fit on a core and occupancy, rather than prefetching alone, hides memory latency;
+- register prefetch and a register epilogue;
+- the same per-element accumulation order, so the output is bit-identical.
+
+| Image | Vision encoder, v1.8.2 | Vision encoder, v1.8.3 | mlx-vlm |
+|---|---|---|---|
+| 448² | 202 ms | **180 ms** | 191 ms |
+| 1024×768 | 812 ms | **751 ms** | 811 ms |
+
+`scripts/banding_vision.py`, 3 rounds, medians:
+
+| Image | Time to first token, bihaba / mlx-vlm |
+|---|---|
+| 448² | **939 / 1323 ms (−29%)** |
+| 1024×768 | **3346 / 3728 ms (−10%)** |
+
+`BIHABA_VIS_GK16=0` restores the previous 128-token tiles.
+
+### Steadier benchmarks
+- **Live Decode Bench is the best of 3 repetitions** in one process, in both engines. A 128-token decode on the 0.3B model lasts about 0.31 s, and a single run varied by ±5%, the size of the test threshold. Two identical binaries (v1.8.2 and the dev build) measured 381–412 and 374–414 tok/s. The threshold stays at 5%; only the measurement was made steadier.
+
+### Tried and dropped
+- Choosing 64-token GEMM tiles for narrow GEMMs on small images made no difference beyond noise.
+
+### Still behind
+- **Decode in an image conversation:** 54 vs 55–57 tok/s. It is measured through the daemon, whereas text decode is measured by the engine benchmark, where bihaba leads.
+- **1.7B decode at 8k context:** a tie (+0.2%).
+
 ## v1.8.2
 **Long context now leads or ties mlx-lm on all 8 cells.** `banding_mlx.py --prompt 8192` is new; it prefills an 8192-token prompt, then decodes 128 tokens after it. All earlier comparisons used a 512-token prompt and hid a different picture at 8k.
 
