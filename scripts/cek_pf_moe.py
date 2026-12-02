@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Flash attention prefill pada MoE: bandingkan jawaban chat panjang kernel lama vs flash (kebijakan B langkah 3).
+"""MoE di konteks panjang: bandingkan jawaban chat kernel lama vs baru (kebijakan B langkah 3).
 
-  python3 scripts/cek_pf_moe.py ~/models/Bihaba-bagus-pakai [--top-k 4]
+  python3 scripts/cek_pf_moe.py ~/models/Bihaba-bagus-pakai [--top-k 4]               # flash prefill (§31)
+  python3 scripts/cek_pf_moe.py ~/models/Bihaba-bagus-pakai --uji split [--top-k 4]   # split decode (§33.10)
+
+--uji split: prefill sama (flash), decode attention per head (BIHABA_ATTN_SPLIT=0) vs split-sequence (=2048);
+jawaban 300 token supaya decode panjang di atas ambang.
 
 Dokumen panjang (±4000 token, di atas ambang flash 2048) + beberapa pertanyaan, greedy, mode non-thinking.
 Engine dijalankan dua kali: BIHABA_PF_FLASH=0 (kernel lama) dan =1 (flash). Ditampilkan: identik / titik beda
@@ -37,8 +41,11 @@ def run(d, messages, n):
     return "".join(text), stats
 
 
-def jalan(info, flash: bool, extra: dict, n: int):
-    os.environ["BIHABA_PF_FLASH"] = "1" if flash else "0"
+def jalan(info, baru: bool, extra: dict, n: int, uji: str):
+    if uji == "split":
+        os.environ["BIHABA_ATTN_SPLIT"] = "2048" if baru else "0"
+    else:
+        os.environ["BIHABA_PF_FLASH"] = "1" if baru else "0"
     d = EngineDaemon(info, REPO, enable_thinking=False, **extra)
     hasil = []
     try:
@@ -56,24 +63,27 @@ def main() -> int:
     extra = {}
     if "--top-k" in sys.argv:
         extra["top_k_moe"] = int(sys.argv[sys.argv.index("--top-k") + 1])
+    uji = sys.argv[sys.argv.index("--uji") + 1] if "--uji" in sys.argv else "flash"
     info = detect_model(mdir)
-    n = 160
-    lama = jalan(info, False, extra, n)
-    baru = jalan(info, True, extra, n)
-    os.environ.pop("BIHABA_PF_FLASH", None)
+    n = 300 if uji == "split" else 160
+    lama = jalan(info, False, extra, n, uji)
+    baru = jalan(info, True, extra, n, uji)
+    os.environ.pop("BIHABA_PF_FLASH", None); os.environ.pop("BIHABA_ATTN_SPLIT", None)
+    nama = "split" if uji == "split" else "flash"
     sama_semua = True
     for q, (ta, sa), (tb, sb) in zip(QUESTIONS, lama, baru):
         same = ta == tb
         sama_semua &= same
         i = next((k for k in range(min(len(ta), len(tb))) if ta[k] != tb[k]), min(len(ta), len(tb)))
         print(f"\n▸ {q}  [{sa.get('prompt_tokens')} token prompt]")
-        print(f"  prefill lama {sa.get('prefill_ms', 0):.0f} ms | flash {sb.get('prefill_ms', 0):.0f} ms | "
+        print(f"  prefill lama {sa.get('prefill_ms', 0):.0f} ms | {nama} {sb.get('prefill_ms', 0):.0f} ms | "
+              f"decode lama {sa.get('tps', 0):.1f} | {nama} {sb.get('tps', 0):.1f} tok/s | "
               + ("✓ identik" if same else f"≠ sama {i} karakter pertama"))
         print(f"  ── lama : {ta.strip()}")
         if not same:
-            print(f"  ── flash: {tb.strip()}")
+            print(f"  ── {nama}: {tb.strip()}")
     print("\n" + ("✓ semua jawaban identik" if sama_semua else
-                  "≠ ada jawaban berbeda — nilai: apakah jawaban flash benar dan masuk akal? (kebijakan B langkah 3)"))
+                  f"≠ ada jawaban berbeda — nilai: apakah jawaban {nama} benar dan masuk akal? (kebijakan B langkah 3)"))
     return 0
 
 

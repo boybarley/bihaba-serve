@@ -1210,3 +1210,12 @@ Hasil dev14 (8192, A/B flash): W — MoE 15082 → 14272 ms (540 → 574 tok/s; 
 
 ### 33.9 1.8.2.dev15: W default + prefetch register (`attn_pf_flash256_w_pf`)
 `BIHABA_PF_W=0` → q4; `BIHABA_PF_PRE=0` → W tanpa prefetch. Atribusi A/B "flash+prefetch vs flash" mengecek identik bit.
+
+Hasil dev15: atribusi MoE chunk terakhir 8k — attention 1281 → 808 ms; W+prefetch vs W identik bit (0/248320).
+uji_semua LULUS identik. Adu 8192 (3 ronde): MoE prefill 585 / 602 (−2.9%), decode 64.6 / 64.8 (seri);
+**27B prefill 88 / 84 (+4.7%), decode 17.8 / 17.6 (+1.3%)**.
+Atribusi juga: MoE decode @3072 split 79.7 → 88.5 tok/s (+11%), greedy 64/64 identik, |Δ top1| 1.63 — mati sejak §24.3.
+
+### 33.10 1.8.2.dev16: cek_pf_moe.py --uji split
+Jawaban chat panjang MoE (±5000 token prompt, 300 token jawaban) dengan decode attention per head (BIHABA_ATTN_SPLIT=0)
+vs split-sequence (=2048): identik / titik beda, prefill & decode tok/s, kedua jawaban untuk penilaian manusia.
