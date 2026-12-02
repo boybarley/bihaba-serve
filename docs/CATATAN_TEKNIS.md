@@ -1275,3 +1275,11 @@ Gambar kecil kalah paling jauh: ubin GEMM 128 token pada N = 784 → proj/fc2 ha
 ### 35.1 1.8.3.dev1 (uji): ubin GEMM per operasi (`BIHABA_VIS_G64MIN`)
 GEMM yang dengan ubin 128 memberi < G64MIN threadgroup memakai ubin 64 (vis_gemm64). Kedua ubin identik bit
 (§25.17). Default 0 (= perilaku v1.8.2) sampai diukur.
+
+Hasil dev1: G64MIN 0/256/512/1024 → 448² 203–214 ms, 1024×768 819–839 ms (dalam noise, 2 ronde); identik bit.
+**Negatif** → dibuang di dev2. Profil 448² (N = 784, mode profil 257 ms): qkv 53.5 (3.15 TF), atensi 20.9 (3.67),
+proj 21.2 (2.65), fc1 73.4 (2.86), fc2 76.7 (2.74) — semua jauh di bawah N = 3072 (4.2–5.6 TF).
+
+### 35.2 1.8.3.dev2: scripts/bench_mlx_vit.py
+Microbench MLX bentuk ViT yang sama (addmm fp16 qkv/proj/fc1/fc2, sdpa 16 × 72 tanpa masker) untuk N = 784 dan 3072,
+total × 27 blok + TF — dibandingkan per operasi dengan profil bihaba.
