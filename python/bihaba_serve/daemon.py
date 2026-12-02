@@ -160,7 +160,8 @@ def default_prefill_chunk(info) -> int:
         # 1.8.2.dev8: MoE 2048 (expert per chunk lebih penuh; 8k: 128/256/512 = 340/413/471 tok/s, belum jenuh).
         # Dense tetap 512: 9B datar (272/286/289) dan 27B: satu chunk 2048 ≈ 22 s di satu command buffer.
         return 2048 if getattr(info, "is_moe", False) else 512
-    return 512
+    # 1.8.2.dev19: transformer 2048 (1.7B @8k: 128/256/512 = 940/982/1065 tok/s, belum jenuh)
+    return 2048
 
 def ckpt_point(ids: list[int], header: list[int]) -> int | None:
     """Posisi tepat SETELAH header asisten terakhir (<|im_start|>assistant\n): di titik ini riwayat kanonik

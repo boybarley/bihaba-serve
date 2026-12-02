@@ -1234,3 +1234,11 @@ Peta 8k: 27B ✓✓, 9B ✓✓, MoE decode ✓ / prefill −2.8%, 1.7B prefill �
 ### 33.12 1.8.2.dev18 (uji): blok split decode transformer (`BIHABA_SPLIT_BLK`)
 ATTN_MAX_BLK 32 → 128 (buffer parsial); default tetap 256 token/blok (n_blk ≤ 32, identik dengan dulu). Uji 128/64:
 lebih banyak TG, rantai serial per simdgroup lebih pendek (256/8 = 32 token → 16 / 8). Bukan identik bit (partisi beda).
+
+Hasil dev18 (1.7B, 8192): chunk 128/256/512 → prefill 940/982/1065 tok/s (belum jenuh); split_blk 256/128/64 → decode
+100.0 / 95.3 / 86.0 tok/s (**negatif**: blok lebih kecil lebih lambat) — dibuang di dev19. Decode 1.7B @8k kini
+100.0–100.2 (mlx 100.5). Uji stabil dev18 GAGAL transformer kecil decode 412 → 385 (konteks pendek: split tidak aktif;
+tren run sebelumnya 413/407/400/395 → dugaan panas setelah berjam-jam benchmark); dev19 mengembalikan transformer persis
+ke dev17 kecuali MAX_P.
+
+### 33.13 1.8.2.dev19: transformer MAX_P 512 → 2048, chunk default 2048

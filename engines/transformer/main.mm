@@ -277,7 +277,9 @@ static void check_qtensor(const char* name, int bits, int gs, int K, int N) {
 
 struct TransformerEngine {
     static constexpr int MAX_M = 8;     // batas verifikasi spekulatif (draft ≤ 7)
-    static constexpr int MAX_P = 512;   // batas chunk prefill (1.7.3.dev3: 128 → 512, buffer saja; default chunk tetap 128 dari Python)
+    // batas chunk prefill: 1.7.3.dev3 128 → 512; 1.8.2.dev19 512 → 2048 (1.7B @8k chunk 128/256/512 = 940/982/1065 tok/s,
+    // belum jenuh; mlx prefill_step_size 2048). Hanya buffer yang berskala MAX_P.
+    static constexpr int MAX_P = 2048;
     int prefill_chunk = 128;            // --prefill-chunk (1..512); 8 = perilaku lama
     uint64_t model_fp = 0;              // sidik jari model untuk validasi .tstate
 
@@ -306,8 +308,7 @@ struct TransformerEngine {
     int pf_min = 2048;
     id<MTLBuffer> b_part_ml = nil, b_part_o = nil;
     int attn_split_min = 1024;
-    static constexpr int ATTN_MAX_BLK = 128;   // 1.8.2.dev18: 32 → 128 (uji blok lebih kecil, BIHABA_SPLIT_BLK)
-    int split_blk = 256;                        // token per blok split decode (default tetap 256 → n_blk ≤ 32 seperti dulu)
+    static constexpr int ATTN_MAX_BLK = 32;
     double last_gpu_ms = 0.0;           // durasi GPU command buffer run_step terakhir
 
     // ─── Fase 0: instrumen overhead (ovh_mode=0 di luar bench_overhead → jalur produksi tidak berubah) ───
@@ -747,7 +748,6 @@ struct TransformerEngine {
                     pso_attn_split_g = make_pso(dev, lib, nm, false, bf);
                 }
                 if (const char* sg = getenv("BIHABA_SPLIT_G")) split_g = atoi(sg) != 0;
-                if (const char* sb = getenv("BIHABA_SPLIT_BLK")) split_blk = std::max(32, std::min(1024, atoi(sb)));
                 if (!pso_attn_split_g) split_g = false;
             }
             const char* fn = head_dim == 64 ? "tr_attn_pf_flash_64" : (head_dim == 128 ? "tr_attn_pf_flash_128" : "tr_attn_pf_flash_256");
@@ -1014,8 +1014,7 @@ struct TransformerEngine {
 
         if (M <= MAX_M && pos + M >= attn_split_min && pso_attn_split) {
             // Konteks panjang: bagi sekuens ke n_blk threadgroup per head (≈256 token per blok), lalu gabungkan.
-            const int nblk = std::min(std::min(int(ATTN_MAX_BLK), split_blk == 256 ? 32 : int(ATTN_MAX_BLK)),
-                                      (pos + M + split_blk - 1) / split_blk);
+            const int nblk = std::min(int(ATTN_MAX_BLK), (pos + M + 255) / 256);
             AttnSplitParams ap{M, n_heads, n_kv_heads, pos, max_seq, nblk};
             set_pso(e, split_g ? pso_attn_split_g : pso_attn_split);
             [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:k_caches[l] offset:0 atIndex:1]; [e setBuffer:v_caches[l] offset:0 atIndex:2];
