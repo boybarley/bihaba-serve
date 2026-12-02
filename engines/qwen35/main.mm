@@ -453,7 +453,8 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_sw1w = nil, pso_dn_in4_m1w = nil, pso_full_qkv4_m1w = nil;
     // 1.8.4.dev4: w16 untuk M = 2..3 (verifikasi spekulatif), per baris identik bit dengan M = 1; BIHABA_W16M=1 (uji)
     id<MTLComputePipelineState> pso_qmv_w16m[4] = {nil, nil, nil, nil}, pso_qmv_w16m_add[4] = {nil, nil, nil, nil}, pso_sw_w16m[4] = {nil, nil, nil, nil};
-    bool w16m = false, w16m_diag = false; int w16m_qrows = 8, w16m_swrows = 4;
+    bool w16m = false, w16m_diag = false; int w16m_r4_n = 65536, w16m_swrows = 4;
+    id<MTLComputePipelineState> pso_qmv_w16m4[4] = {nil, nil, nil, nil}, pso_qmv_w16m4_add[4] = {nil, nil, nil, nil};
     bool w16_fused = true;
     static bool w16_ok(const QTensor& t) { return t.bits == 4 && (t.K % 32) == 0 && (t.w % 16) == 0 && t.gs_shift >= 5; }
     int splitk_min = 8192;
@@ -1210,15 +1211,19 @@ struct Qwen35Engine {
                           for (int mm = 2; mm <= 3; ++mm) {
                               // dev8: saklar terpisah. BIHABA_W16M_QR = 4 (default) | 2 baris bobot qmv per simdgroup;
                               // BIHABA_W16M_SW = 0 (default, tanpa hoist x, R=1) | 1 (hoist R=1) | 2 (hoist R=2)
-                              int qr = 4, sw = 0;
-                              if (const char* v = getenv("BIHABA_W16M_QR")) qr = atoi(v) == 2 ? 2 : 4;
+                              // dev9: qmv R=2 untuk N < w16m_r4_n, R=4 untuk N besar (lm_head); sweep dev8: Head R4 2.71 vs R2 2.87 ms,
+                              // tensor lain R2 lebih cepat. BIHABA_W16M_QR=2|4 memaksa satu varian untuk semua.
+                              int sw = 0;
+                              if (const char* v = getenv("BIHABA_W16M_QR")) w16m_r4_n = atoi(v) == 2 ? (1 << 30) : 0;
                               if (const char* v = getenv("BIHABA_W16M_SW")) sw = std::max(0, std::min(2, atoi(v)));
-                              const std::string q = "qmv_4b_w16m" + std::to_string(mm) + (qr == 4 ? "_r4" : ""),
+                              const std::string q2 = "qmv_4b_w16m" + std::to_string(mm), q4 = q2 + "_r4",
                                                 w = "dense_swiglu_4b_w16m" + std::to_string(mm) + (sw == 0 ? "_nx" : sw == 2 ? "_r2" : "");
-                              w16m_qrows = qr * 4; w16m_swrows = sw == 2 ? 8 : 4;
-                              pso_qmv_w16m[mm] = make_pso(dev, lib, q.c_str(), false, bf); pso_qmv_w16m_add[mm] = make_pso(dev, lib, q.c_str(), true, bf);
+                              w16m_swrows = sw == 2 ? 8 : 4;
+                              pso_qmv_w16m[mm] = make_pso(dev, lib, q2.c_str(), false, bf); pso_qmv_w16m_add[mm] = make_pso(dev, lib, q2.c_str(), true, bf);
+                              pso_qmv_w16m4[mm] = make_pso(dev, lib, q4.c_str(), false, bf); pso_qmv_w16m4_add[mm] = make_pso(dev, lib, q4.c_str(), true, bf);
                               pso_sw_w16m[mm] = make_pso(dev, lib, w.c_str(), false, bf);
                           }
+                          w16m = !is_moe;   // dev9: default untuk kelas dense (MoE tetap jalur lama, seperti w16_fused)
                           if (const char* wm = getenv("BIHABA_W16M")) w16m = atoi(wm) != 0;
                           if (const char* wd = getenv("BIHABA_W16M_DIAG")) w16m_diag = atoi(wd) != 0; }
             pso_qmvm[b]     = make_pso(dev, lib, qmvm_n[i], false, bf);
@@ -1550,7 +1555,9 @@ struct Qwen35Engine {
             rows_per_tg = (M > MAX_M) ? 64 : 32;
             if (M > MAX_M && gemm64 && qt.bits == 4 && pso_mm64[0]) g64 = true, pso = pso_mm64[add_res ? 1 : 0];
         } else if (w16m && (M == 2 || M == 3) && qt.bits == 4 && qmv_var == 1 && pso_qmv_w16m[M] && w16_ok(qt)) {
-            pso = add_res ? pso_qmv_w16m_add[M] : pso_qmv_w16m[M]; rows_per_tg = w16m_qrows;   // 4 sg × R baris
+            const bool r4 = qt.N >= w16m_r4_n && pso_qmv_w16m4[M];
+            pso = r4 ? (add_res ? pso_qmv_w16m4_add[M] : pso_qmv_w16m4[M]) : (add_res ? pso_qmv_w16m_add[M] : pso_qmv_w16m[M]);
+            rows_per_tg = r4 ? 16 : 8;   // 4 sg × R baris
         } else {
             pso = add_res ? pso_qmvm_add[qt.bits] : pso_qmvm[qt.bits]; rows_per_tg = 4;
             if (w16m_diag && (M == 2 || M == 3)) {   // dev6: tensor M=2..3 yang tidak lewat w16m, beserta alasannya
@@ -2546,7 +2553,7 @@ struct Qwen35Engine {
         int32_t d_in[8] = {16, 11, 220, 17, 11, 220, 18, 11}, d_out[8];
         const RepRowsParams no_rp{};
         for (int w = 0; w < 2; ++w) { run_step_m(d_in, 4, 32, d_out, true, no_rp); pending_dn_commit = 0; }
-        for (int m : {1, 2, 4, 6, 8}) {
+        for (int m : {1, 2, 3, 4, 6, 8}) {   // dev9: n3 diukur (dulu interpolasi n2–n4; w16m membuat M=3 jauh di bawah garis itu)
             std::vector<double> ts;
             for (int it = 0; it < 5; ++it) {
                 auto a = std::chrono::high_resolution_clock::now();
@@ -2557,7 +2564,7 @@ struct Qwen35Engine {
             std::sort(ts.begin(), ts.end());
             cost[m] = ts[ts.size() / 2];
         }
-        for (int m = 3; m <= 7; m += 2) cost[m] = 0.5 * (cost[m-1] + cost[m+1]);
+        for (int m = 5; m <= 7; m += 2) cost[m] = 0.5 * (cost[m-1] + cost[m+1]);
         reset_states();
     }
 
@@ -2601,7 +2608,7 @@ struct Qwen35Engine {
         printf("   M=8 (3D-MMA) : DeltaNet=%.2fms | FullAttn-256=%.2fms | %s=%.2fms | Head(%dK)=%.2fms  (sum=%.2fms)\n",
                t_dn8, t_fa8, is_moe ? "MoE(256-Exp)" : "Dense-FFN", t_ff8, vocab / 1000, t_hd8, t_dn8 + t_fa8 + t_ff8 + t_hd8);
         printf("▸ Zero-Copy Speculative Chunked Step Latency (M=1..8):\n   ");
-        for (int m : {1, 2, 4, 6, 8}) {
+        for (int m : {1, 2, 3, 4, 6, 8}) {
             printf("n%d=%.2fms(%.2f×, ceil %.0f tok/s)  ", m, cost[m], cost[m] / cost[1], m * 1000.0 / cost[m]);
         }
         printf("\n\n");
