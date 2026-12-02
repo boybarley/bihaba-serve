@@ -1226,3 +1226,11 @@ prefill sama. 3/3 jawaban berpisah (setelah 145 / 44 karakter dst.), mutu setara
 P2 isi sama (GEMM 32×64 + qmv; keduanya salah menjabarkan "MMA"), P3 keduanya benar.
 
 ### 33.11 1.8.2.dev17: split decode aktif untuk MoE (konteks ≥ 2048; `BIHABA_ATTN_SPLIT=0` → mati)
+
+Hasil dev17 (8192, 3 ronde): **MoE decode 84.2 / 64.7 (+30.2%)**, prefill 585 / 602 (−2.8%); **9B decode 53.5 / 53.2
+(+0.6%), prefill 300 / 297 (+1.0%)** — rentang tidak tumpang tindih. uji_semua LULUS identik.
+Peta 8k: 27B ✓✓, 9B ✓✓, MoE decode ✓ / prefill −2.8%, 1.7B prefill −1.7% / decode −2.0%.
+
+### 33.12 1.8.2.dev18 (uji): blok split decode transformer (`BIHABA_SPLIT_BLK`)
+ATTN_MAX_BLK 32 → 128 (buffer parsial); default tetap 256 token/blok (n_blk ≤ 32, identik dengan dulu). Uji 128/64:
+lebih banyak TG, rantai serial per simdgroup lebih pendek (256/8 = 32 token → 16 / 8). Bukan identik bit (partisi beda).
