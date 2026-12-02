@@ -1187,6 +1187,7 @@ MoE tetap tanpa split (kebijakan §24.3) → tidak terpengaruh.
 Hasil dev10 (8192, Long Bench): 1.7B decode 98.5 tok/s (A/B per head 93.3 → berbagi 98.1, +5.2%, identik bit;
 mlx 100.5 → −2%); 9B 53.6 (A/B 52.5 → 53.3, +1.4%, identik bit; mlx 53.5 → seri). uji_semua LULUS identik.
 
-### 33.6 1.8.2.dev11: attn_split_g — U token per langkah (4 untuk hd ≤ 128, 2 untuk hd 256)
-Skor U×GT (dot + simd_sum) dihitung berdampingan, pembaruan softmax tetap berurutan per token → aritmetika sama;
-dicek oleh BIHABA_SPLIT_G_AB=1 (vs attn_split_impl per head, identik bit).
+### 33.6 1.8.2.dev11 → dibatalkan di dev12 (negatif)
+Split decode dengan skor U token per langkah (ILP), pembaruan softmax tetap berurutan: **BEDA** (tidak identik bit —
+fast-math menggabungkan perkalian-tambah berbeda setelah kode disusun ulang) dan tanpa keuntungan terukur (kolom
+berbagi K/V 98.1 / 53.4 = dev10; Long Bench 1.7B 99.9 vs per head yang juga bergeser 93.3 → 95.7 = noise). Dikembalikan.
