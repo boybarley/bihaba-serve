@@ -2679,6 +2679,27 @@ DECL_QMV_W16(qmv_4b_w16r2, 2)
 // ─── 1.8.4.dev4 (uji): qmv 4-bit w16 untuk M = 2..3 (verifikasi spekulatif) — bobot dibaca SEKALI untuk MM baris.
 // §37: n2 33.7 ms ≈ 1.93 × n1 17.4 ms karena M = 2..3 memakai qmv_4b_m lama. Aritmetika per (baris bobot, baris input)
 // sama persis dengan qmv_4b_w16_impl M = 1 (urutan dot_4bit_word, simd_sum) → tiap baris identik bit dengan decode M = 1.
+// dev6: dequant sekali per word, dipakai MM baris. Ekspresi identik dengan dot_4bit_word → hasil identik bit.
+struct Deq4w { half2 d[16]; };
+inline void deq_4bit_uint4(const uint4 wv, const half2 hs, const half2 hb, thread Deq4w& o) {
+    const half2 c1024 = half2(1024.0h);
+    const uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
+    for (int j = 0; j < 4; ++j)
+        for (int t = 0; t < 4; ++t)
+            o.d[j * 4 + t] = fma(hs, as_type<half2>(((ws[j] >> (4 * t)) & 0x000F000Fu) | 0x64006400u) - c1024, hb);
+}
+inline float dot_deq_word(thread const Deq4w& q, const int j, const device half4* xp) {
+    const half4 lo = xp[0], hi = xp[1];
+    half2 acc = half2(lo.x, hi.x) * q.d[j * 4 + 0];
+    acc = fma(half2(lo.y, hi.y), q.d[j * 4 + 1], acc);
+    acc = fma(half2(lo.z, hi.z), q.d[j * 4 + 2], acc);
+    acc = fma(half2(lo.w, hi.w), q.d[j * 4 + 3], acc);
+    return float(acc.x) + float(acc.y);
+}
+inline float dot_deq_uint4(thread const Deq4w& q, const device half4* xp) {
+    return dot_deq_word(q, 0, xp) + dot_deq_word(q, 1, xp + 2) + dot_deq_word(q, 2, xp + 4) + dot_deq_word(q, 3, xp + 6);
+}
+
 template <int R, int MM>
 inline void qmv_4b_w16m_impl(device const half* x, device const uint32_t* w, device const ushort* scales,
                              device const ushort* biases, device half* out, constant QMVMultiParams& p,
@@ -2698,11 +2719,9 @@ inline void qmv_4b_w16m_impl(device const half* x, device const uint32_t* w, dev
             const uint4 wv = *((const device uint4*)(w + wo));
             const half2 hs = half2(load_sb_h(scales, ulong(rr[r]) * kg + ulong(g)));
             const half2 hb = half2(load_sb_h(biases, ulong(rr[r]) * kg + ulong(g)));
-            for (int m = 0; m < MM; ++m) {
-                const device half4* xp = (const device half4*)(x + ulong(m) * ulong(K) + ulong(gk));
-                acc[r][m] += dot_4bit_word(wv.x, hs, hb, xp) + dot_4bit_word(wv.y, hs, hb, xp + 2)
-                           + dot_4bit_word(wv.z, hs, hb, xp + 4) + dot_4bit_word(wv.w, hs, hb, xp + 6);
-            }
+            Deq4w q; deq_4bit_uint4(wv, hs, hb, q);
+            for (int m = 0; m < MM; ++m)
+                acc[r][m] += dot_deq_uint4(q, (const device half4*)(x + ulong(m) * ulong(K) + ulong(gk)));
         }
     }
     for (int r = 0; r < R; ++r) {
@@ -2746,12 +2765,11 @@ inline void dense_swiglu_4b_w16m_impl(device const half* x,
         const uint4 uv = *((const device uint4*)(wu + wo + wi));
         const half2 hsg = half2(load_sb_h(sg_a, so + g)), hbg = half2(load_sb_h(bg_a, so + g));
         const half2 hsu = half2(load_sb_h(su_a, so + g)), hbu = half2(load_sb_h(bu_a, so + g));
+        Deq4w qg, qu; deq_4bit_uint4(gv, hsg, hbg, qg); deq_4bit_uint4(uv, hsu, hbu, qu);
         for (int m = 0; m < MM; ++m) {
             const device half4* xp = (const device half4*)(x + ulong(m) * ulong(K) + ulong(gk));
-            ag[m] += dot_4bit_word(gv.x, hsg, hbg, xp) + dot_4bit_word(gv.y, hsg, hbg, xp + 2)
-                   + dot_4bit_word(gv.z, hsg, hbg, xp + 4) + dot_4bit_word(gv.w, hsg, hbg, xp + 6);
-            au[m] += dot_4bit_word(uv.x, hsu, hbu, xp) + dot_4bit_word(uv.y, hsu, hbu, xp + 2)
-                   + dot_4bit_word(uv.z, hsu, hbu, xp + 4) + dot_4bit_word(uv.w, hsu, hbu, xp + 6);
+            ag[m] += dot_deq_uint4(qg, xp);
+            au[m] += dot_deq_uint4(qu, xp);
         }
     }
     for (int m = 0; m < MM; ++m) {

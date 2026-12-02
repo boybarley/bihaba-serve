@@ -453,7 +453,7 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_sw1w = nil, pso_dn_in4_m1w = nil, pso_full_qkv4_m1w = nil;
     // 1.8.4.dev4: w16 untuk M = 2..3 (verifikasi spekulatif), per baris identik bit dengan M = 1; BIHABA_W16M=1 (uji)
     id<MTLComputePipelineState> pso_qmv_w16m[4] = {nil, nil, nil, nil}, pso_qmv_w16m_add[4] = {nil, nil, nil, nil}, pso_sw_w16m[4] = {nil, nil, nil, nil};
-    bool w16m = false;
+    bool w16m = false, w16m_diag = false;
     bool w16_fused = true;
     static bool w16_ok(const QTensor& t) { return t.bits == 4 && (t.K % 32) == 0 && (t.w % 16) == 0 && t.gs_shift >= 5; }
     int splitk_min = 8192;
@@ -1212,7 +1212,8 @@ struct Qwen35Engine {
                               pso_qmv_w16m[mm] = make_pso(dev, lib, q.c_str(), false, bf); pso_qmv_w16m_add[mm] = make_pso(dev, lib, q.c_str(), true, bf);
                               pso_sw_w16m[mm] = make_pso(dev, lib, w.c_str(), false, bf);
                           }
-                          if (const char* wm = getenv("BIHABA_W16M")) w16m = atoi(wm) != 0; }
+                          if (const char* wm = getenv("BIHABA_W16M")) w16m = atoi(wm) != 0;
+                          if (const char* wd = getenv("BIHABA_W16M_DIAG")) w16m_diag = atoi(wd) != 0; }
             pso_qmvm[b]     = make_pso(dev, lib, qmvm_n[i], false, bf);
             pso_qmvm_add[b] = make_pso(dev, lib, qmvm_n[i], true,  bf);
             pso_sw[b]       = make_pso(dev, lib, sw_n[i],   false, bf);
@@ -1545,6 +1546,12 @@ struct Qwen35Engine {
             pso = add_res ? pso_qmv_w16m_add[M] : pso_qmv_w16m[M]; rows_per_tg = 8;   // 4 sg × 2 baris, seperti w16r2
         } else {
             pso = add_res ? pso_qmvm_add[qt.bits] : pso_qmvm[qt.bits]; rows_per_tg = 4;
+            if (w16m_diag && (M == 2 || M == 3)) {   // dev6: tensor M=2..3 yang tidak lewat w16m, beserta alasannya
+                static int n_diag = 0;
+                if (n_diag++ < 24)
+                    fprintf(stderr, "[w16m-diag] M=%d N=%d K=%d bits=%d gs_shift=%d w_off%%16=%d qmv_var=%d add_res=%d\n",
+                            M, qt.N, qt.K, qt.bits, qt.gs_shift, int(qt.w % 16), qmv_var, int(add_res));
+            }
         }
         set_pso(e, pso);
         [e setBuffer:inp offset:ioff atIndex:0];
