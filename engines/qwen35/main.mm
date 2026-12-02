@@ -453,7 +453,7 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_sw1w = nil, pso_dn_in4_m1w = nil, pso_full_qkv4_m1w = nil;
     // 1.8.4.dev4: w16 untuk M = 2..3 (verifikasi spekulatif), per baris identik bit dengan M = 1; BIHABA_W16M=1 (uji)
     id<MTLComputePipelineState> pso_qmv_w16m[4] = {nil, nil, nil, nil}, pso_qmv_w16m_add[4] = {nil, nil, nil, nil}, pso_sw_w16m[4] = {nil, nil, nil, nil};
-    bool w16m = false, w16m_diag = false;
+    bool w16m = false, w16m_diag = false; int w16m_qrows = 8, w16m_swrows = 4;
     bool w16_fused = true;
     static bool w16_ok(const QTensor& t) { return t.bits == 4 && (t.K % 32) == 0 && (t.w % 16) == 0 && t.gs_shift >= 5; }
     int splitk_min = 8192;
@@ -1208,7 +1208,11 @@ struct Qwen35Engine {
                           pso_qmv_w16[1] = make_pso(dev, lib, "qmv_4b_w16r2", false, bf); pso_qmv_w16_add[1] = make_pso(dev, lib, "qmv_4b_w16r2", true, bf);
                           pso_sw1w = make_pso(dev, lib, "dense_swiglu_4b_m1w", false, bf);
                           for (int mm = 2; mm <= 3; ++mm) {
-                              const std::string q = "qmv_4b_w16m" + std::to_string(mm), w = "dense_swiglu_4b_w16m" + std::to_string(mm);
+                              // dev7: BIHABA_W16M=2 → varian lebar (qmv R=4, SwiGLU R=2); 1 → qmv R=2, SwiGLU R=1
+                              const char* wm0 = getenv("BIHABA_W16M"); const bool wide = wm0 && atoi(wm0) == 2;
+                              const std::string q = "qmv_4b_w16m" + std::to_string(mm) + (wide ? "_r4" : ""),
+                                                w = "dense_swiglu_4b_w16m" + std::to_string(mm) + (wide ? "_r2" : "");
+                              w16m_qrows = wide ? 16 : 8; w16m_swrows = wide ? 8 : 4;
                               pso_qmv_w16m[mm] = make_pso(dev, lib, q.c_str(), false, bf); pso_qmv_w16m_add[mm] = make_pso(dev, lib, q.c_str(), true, bf);
                               pso_sw_w16m[mm] = make_pso(dev, lib, w.c_str(), false, bf);
                           }
@@ -1543,7 +1547,7 @@ struct Qwen35Engine {
             rows_per_tg = (M > MAX_M) ? 64 : 32;
             if (M > MAX_M && gemm64 && qt.bits == 4 && pso_mm64[0]) g64 = true, pso = pso_mm64[add_res ? 1 : 0];
         } else if (w16m && (M == 2 || M == 3) && qt.bits == 4 && qmv_var == 1 && pso_qmv_w16m[M] && w16_ok(qt)) {
-            pso = add_res ? pso_qmv_w16m_add[M] : pso_qmv_w16m[M]; rows_per_tg = 8;   // 4 sg × 2 baris, seperti w16r2
+            pso = add_res ? pso_qmv_w16m_add[M] : pso_qmv_w16m[M]; rows_per_tg = w16m_qrows;   // 4 sg × R baris
         } else {
             pso = add_res ? pso_qmvm_add[qt.bits] : pso_qmvm[qt.bits]; rows_per_tg = 4;
             if (w16m_diag && (M == 2 || M == 3)) {   // dev6: tensor M=2..3 yang tidak lewat w16m, beserta alasannya
@@ -1578,6 +1582,7 @@ struct Qwen35Engine {
             : ((w16m && (M == 2 || M == 3) && w16_fused && gp.bits == 4 && pso_sw_w16m[M] && w16_ok(gp) && w16_ok(up)) ? pso_sw_w16m[M]
             : ((M == 1 && use_sw1 && pso_sw1[gp.bits]) ? pso_sw1[gp.bits] : pso_sw[gp.bits])));
         int rows_per_tg = use_mma ? (M > MAX_M ? 64 : 32) : 4;
+        if (!use_mma && pso == pso_sw_w16m[M < 4 ? M : 0] && M >= 2) rows_per_tg = w16m_swrows;
         const bool g64 = use_mma && M > MAX_M && gemm64 && gp.bits == 4 && pso_swm64;
         if (g64) { pso = pso_swm64; rows_per_tg = 32; }
         set_pso(e, pso);

@@ -2700,6 +2700,20 @@ inline float dot_deq_uint4(thread const Deq4w& q, const device half4* xp) {
     return dot_deq_word(q, 0, xp) + dot_deq_word(q, 1, xp + 2) + dot_deq_word(q, 2, xp + 4) + dot_deq_word(q, 3, xp + 6);
 }
 
+// dev7: x untuk MM baris dimuat SEKALI per iterasi ke register, dipakai R baris bobot (dev4–6 memuat ulang x per baris
+// bobot → lalu lintas x 8× bobot di M=2). Aritmetika per (baris bobot, baris input) tetap = dot_4bit_word → identik bit.
+inline float dot_deq_reg(thread const Deq4w& q, thread const half4* xv) {
+    float s = 0.0f;
+    for (int j = 0; j < 4; ++j) {
+        const half4 lo = xv[2 * j], hi = xv[2 * j + 1];
+        half2 acc = half2(lo.x, hi.x) * q.d[j * 4 + 0];
+        acc = fma(half2(lo.y, hi.y), q.d[j * 4 + 1], acc);
+        acc = fma(half2(lo.z, hi.z), q.d[j * 4 + 2], acc);
+        acc = fma(half2(lo.w, hi.w), q.d[j * 4 + 3], acc);
+        s = (j == 0) ? (float(acc.x) + float(acc.y)) : s + (float(acc.x) + float(acc.y));
+    }
+    return s;
+}
 template <int R, int MM>
 inline void qmv_4b_w16m_impl(device const half* x, device const uint32_t* w, device const ushort* scales,
                              device const ushort* biases, device half* out, constant QMVMultiParams& p,
@@ -2714,14 +2728,17 @@ inline void qmv_4b_w16m_impl(device const half* x, device const uint32_t* w, dev
         const int gk = k0 + int(lane) * 32;
         if (gk >= K) break;
         const int wi = gk >> 3, g = gk >> gsh;
+        half4 xv[MM][8];
+        for (int m = 0; m < MM; ++m) {
+            const device half4* xp = (const device half4*)(x + ulong(m) * ulong(K) + ulong(gk));
+            for (int i = 0; i < 8; ++i) xv[m][i] = xp[i];
+        }
         for (int r = 0; r < R; ++r) {
-            const ulong wo = ulong(rr[r]) * kw + ulong(wi);
-            const uint4 wv = *((const device uint4*)(w + wo));
+            const uint4 wv = *((const device uint4*)(w + ulong(rr[r]) * kw + ulong(wi)));
             const half2 hs = half2(load_sb_h(scales, ulong(rr[r]) * kg + ulong(g)));
             const half2 hb = half2(load_sb_h(biases, ulong(rr[r]) * kg + ulong(g)));
             Deq4w q; deq_4bit_uint4(wv, hs, hb, q);
-            for (int m = 0; m < MM; ++m)
-                acc[r][m] += dot_deq_uint4(q, (const device half4*)(x + ulong(m) * ulong(K) + ulong(gk)));
+            for (int m = 0; m < MM; ++m) acc[r][m] += dot_deq_reg(q, xv[m]);
         }
     }
     for (int r = 0; r < R; ++r) {
@@ -2735,57 +2752,66 @@ inline void qmv_4b_w16m_impl(device const half* x, device const uint32_t* w, dev
         }
     }
 }
-#define DECL_QMV_W16M(NAME, MM) \
+#define DECL_QMV_W16M(NAME, R, MM) \
 kernel void NAME(device const half* x [[buffer(0)]], device const uint32_t* w [[buffer(1)]], \
     device const ushort* scales [[buffer(2)]], device const ushort* biases [[buffer(3)]], \
     device half* out [[buffer(4)]], constant QMVMultiParams& p [[buffer(5)]], \
     uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
-{ qmv_4b_w16m_impl<2, MM>(x, w, scales, biases, out, p, tg_x, sg, lane); }
-DECL_QMV_W16M(qmv_4b_w16m2, 2)
-DECL_QMV_W16M(qmv_4b_w16m3, 3)
+{ qmv_4b_w16m_impl<R, MM>(x, w, scales, biases, out, p, tg_x, sg, lane); }
+DECL_QMV_W16M(qmv_4b_w16m2, 2, 2)
+DECL_QMV_W16M(qmv_4b_w16m3, 2, 3)
+DECL_QMV_W16M(qmv_4b_w16m2_r4, 4, 2)
+DECL_QMV_W16M(qmv_4b_w16m3_r4, 4, 3)
 
 // SwiGLU dense 4-bit w16 untuk M = 2..3: per baris sama persis dengan dense_swiglu_4b_m1w (identik bit per baris input).
-template <int MM>
+template <int R, int MM>
 inline void dense_swiglu_4b_w16m_impl(device const half* x,
     device const uint32_t* wg, device const ushort* sg_a, device const ushort* bg_a,
     device const uint32_t* wu, device const ushort* su_a, device const ushort* bu_a,
     device half* out, constant QMVMultiParams& p, uint tg_x, uint sg, uint lane)
 {
     const int K = p.K, N = p.N, gsh = p.gs_shift;
-    const int row = int(tg_x) * 4 + int(sg);
-    if (row >= N) return;
-    const ulong kw = ulong(K >> 3), wo = ulong(row) * kw, kg = ulong(K >> gsh), so = ulong(row) * kg;
-    float ag[MM], au[MM];
-    for (int m = 0; m < MM; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+    const int row0 = (int(tg_x) * 4 + int(sg)) * R;
+    if (row0 >= N) return;
+    const ulong kw = ulong(K >> 3), kg = ulong(K >> gsh);
+    int rr[R]; float ag[R][MM], au[R][MM];
+    for (int r = 0; r < R; ++r) { rr[r] = min(row0 + r, N - 1); for (int m = 0; m < MM; ++m) { ag[r][m] = 0.0f; au[r][m] = 0.0f; } }
     for (int k0 = 0; k0 < K; k0 += 1024) {
         const int gk = k0 + int(lane) * 32;
         if (gk >= K) break;
         const int wi = gk >> 3, g = gk >> gsh;
-        const uint4 gv = *((const device uint4*)(wg + wo + wi));
-        const uint4 uv = *((const device uint4*)(wu + wo + wi));
-        const half2 hsg = half2(load_sb_h(sg_a, so + g)), hbg = half2(load_sb_h(bg_a, so + g));
-        const half2 hsu = half2(load_sb_h(su_a, so + g)), hbu = half2(load_sb_h(bu_a, so + g));
-        Deq4w qg, qu; deq_4bit_uint4(gv, hsg, hbg, qg); deq_4bit_uint4(uv, hsu, hbu, qu);
+        half4 xv[MM][8];
         for (int m = 0; m < MM; ++m) {
             const device half4* xp = (const device half4*)(x + ulong(m) * ulong(K) + ulong(gk));
-            ag[m] += dot_deq_uint4(qg, xp);
-            au[m] += dot_deq_uint4(qu, xp);
+            for (int i = 0; i < 8; ++i) xv[m][i] = xp[i];
+        }
+        for (int r = 0; r < R; ++r) {
+            const ulong wo = ulong(rr[r]) * kw + ulong(wi), so = ulong(rr[r]) * kg + ulong(g);
+            const uint4 gv = *((const device uint4*)(wg + wo));
+            const uint4 uv = *((const device uint4*)(wu + wo));
+            Deq4w qg, qu;
+            deq_4bit_uint4(gv, half2(load_sb_h(sg_a, so)), half2(load_sb_h(bg_a, so)), qg);
+            deq_4bit_uint4(uv, half2(load_sb_h(su_a, so)), half2(load_sb_h(bu_a, so)), qu);
+            for (int m = 0; m < MM; ++m) { ag[r][m] += dot_deq_reg(qg, xv[m]); au[r][m] += dot_deq_reg(qu, xv[m]); }
         }
     }
-    for (int m = 0; m < MM; ++m) {
-        const float gsum = simd_sum(ag[m]), usum = simd_sum(au[m]);
-        if (lane == 0) out[ulong(m) * ulong(N) + ulong(row)] = half((gsum / (1.0f + exp(-gsum))) * usum);
-    }
+    for (int r = 0; r < R; ++r)
+        for (int m = 0; m < MM; ++m) {
+            const float gsum = simd_sum(ag[r][m]), usum = simd_sum(au[r][m]);
+            if (lane == 0 && row0 + r < N) out[ulong(m) * ulong(N) + ulong(row0 + r)] = half((gsum / (1.0f + exp(-gsum))) * usum);
+        }
 }
-#define DECL_SW_W16M(NAME, MM) \
+#define DECL_SW_W16M(NAME, R, MM) \
 kernel void NAME(device const half* x [[buffer(0)]], \
     device const uint32_t* wg [[buffer(1)]], device const ushort* sg_a [[buffer(2)]], device const ushort* bg_a [[buffer(3)]], \
     device const uint32_t* wu [[buffer(4)]], device const ushort* su_a [[buffer(5)]], device const ushort* bu_a [[buffer(6)]], \
     device half* out [[buffer(7)]], constant QMVMultiParams& p [[buffer(8)]], \
     uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
-{ dense_swiglu_4b_w16m_impl<MM>(x, wg, sg_a, bg_a, wu, su_a, bu_a, out, p, tg_x, sg, lane); }
-DECL_SW_W16M(dense_swiglu_4b_w16m2, 2)
-DECL_SW_W16M(dense_swiglu_4b_w16m3, 3)
+{ dense_swiglu_4b_w16m_impl<R, MM>(x, wg, sg_a, bg_a, wu, su_a, bu_a, out, p, tg_x, sg, lane); }
+DECL_SW_W16M(dense_swiglu_4b_w16m2, 1, 2)
+DECL_SW_W16M(dense_swiglu_4b_w16m3, 1, 3)
+DECL_SW_W16M(dense_swiglu_4b_w16m2_r2, 2, 2)
+DECL_SW_W16M(dense_swiglu_4b_w16m3_r2, 2, 3)
 
 // ─── 1.7.2.dev2: proyeksi fusi M=1 versi w16 (opt-in BIHABA_W16_FUSED=1, kebijakan B) ───
 // Sama dengan versi m1 lama, hanya lebar baca per lane 16 byte (uint4) dan langkah K 1024.
