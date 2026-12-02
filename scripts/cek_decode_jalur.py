@@ -51,11 +51,11 @@ def main() -> int:
         try:
             run(d, [{"role": "user", "content": "Halo"}], 8)            # pemanasan
             for nama, msgs in (("gambar", m_img), ("teks  ", m_txt)):
-                for r in range(2):
+                for r in range(3):
                     d.clear_state()
                     st, wall = run(d, msgs)
                     print(f"max_spec={spec} {nama} #{r + 1}: decode engine {st.get('tps', 0):5.1f} tok/s | "
-                          f"tok/step {st.get('tok_per_step', 0):.2f} | dinding Python {wall:5.2f} ms/token "
+                          f"tok/step {st.get('tok_per_step', 0):.2f} (draf {st.get('accepted', '?')}/{st.get('proposed', '?')}) | dinding Python {wall:5.2f} ms/token "
                           f"({1000.0 / wall if wall else 0:5.1f} tok/s) | {st.get('tokens')} token")
         finally:
             d.close()

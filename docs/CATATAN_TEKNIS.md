@@ -1323,3 +1323,12 @@ banding_vision (daemon): 54 tok/s vs mlx-vlm 55–57; uji_semua --vision-gen (en
 spekulasi): 56.4; bench teks engine: 57 (menang vs mlx 56.1). Kandidat: spekulasi adaptif daemon (max_spec 7, draf
 n-gram berpeluang kecil pada deskripsi gambar), overhead streaming daemon, MRoPE per langkah.
 `scripts/cek_decode_jalur.py`: lewat daemon, gambar/teks × max_spec 7/0 → tok/s engine, tok/step, dinding Python.
+
+Hasil dev1 (9B, daemon, 64 token greedy): max_spec 7 → gambar 53.8–54.1, teks 54.1 tok/s; max_spec 0 → gambar
+55.7–56.4, teks 56.6–56.9; tok/step 1.00 di semua run. Penyebab: OrderAlpha disetel ulang tiap permintaan; prior orde
+3–4 = 0.85 → choose_best_k memilih k = 7 pada kecocokan pertama (n8 ±55 ms vs n1 ±17.4 ms: et 4.85 / 55 > 1 / 17.4);
+ditolak → rugi ±38 ms; 1–2 kali per permintaan ≈ 5% dari 64 token. Juga dialami teks; larut di jawaban panjang.
+
+### 37.1 1.8.4.dev2: OrderAlpha daemon dibawa antar-permintaan (peluruhan ×0.8 per permintaan), kedua engine
+Bench (stream_stdout = false) tetap memakai OrderAlpha segar → angka spek uji deterministik. Statistik "done" kini
+memuat proposed / accepted (draf diajukan / diterima).

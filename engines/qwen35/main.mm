@@ -283,7 +283,12 @@ struct OrderAlpha {
         return std::min(0.995, std::max(0.05, a));
     }
     void update(int o, int acc, bool rejected) { A[o] = 0.9 * A[o] + acc; R[o] = 0.9 * R[o] + (rejected ? 1.0 : 0.0); }
+    void forget(double f) { for (int o = 0; o < 5; ++o) { A[o] *= f; R[o] *= f; } }   // kembali pelan ke prior
 };
+// 1.8.4.dev2: estimasi penerimaan per orde DIBAWA antar-permintaan daemon (§37). Dulu disetel ulang tiap permintaan →
+// tiap permintaan mengulang 1–2 percobaan k = 7 yang ditolak (±38 ms masing-masing): decode 64 token 54 vs 56.5 tok/s
+// (max_spec 7 vs 0, tok/step 1.00), juga untuk teks. Peluruhan ×0.8 per permintaan → konten berulang dicoba lagi.
+static OrderAlpha g_daemon_oa;
 
 static inline uint64_t fnv1a(uint64_t h, const void* data, size_t n) {
     const uint8_t* p = (const uint8_t*)data;
@@ -2676,7 +2681,9 @@ static SpecStats generate_adaptive(
     st.tokens.push_back(nxt);
     if (stream_stdout) { printf("{\"tok\":%d}\n", nxt); fflush(stdout); }
 
-    OrderAlpha oa;
+    OrderAlpha oa_local;
+    if (stream_stdout) g_daemon_oa.forget(0.8);
+    OrderAlpha& oa = stream_stdout ? g_daemon_oa : oa_local;   // daemon: dibawa antar-permintaan; bench: segar (deterministik)
     int32_t batch[8], out_ids[8];
     auto td0 = std::chrono::high_resolution_clock::now();
 
@@ -3411,9 +3418,9 @@ int main(int argc, char** argv) {
                 SpecStats st = generate_adaptive(eng, pids, prefix_len, mt, sp_k, sc, cost, true);
                 int n_dec = std::max(0, int(st.tokens.size()) - 1);
                 double tps = (st.decode_ms > 0.0) ? (n_dec * 1000.0 / st.decode_ms) : 0.0;
-                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"vit_ms\":%.1f,\"prompt_toks\":%zu,\"vis_reuse\":%s}\n",
+                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"proposed\":%d,\"accepted\":%d,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"vit_ms\":%.1f,\"prompt_toks\":%zu,\"vis_reuse\":%s}\n",
                        n_dec, st.decode_ms, st.prefill_ms, st.reused, eng.ram_snap.pos, tps, double(n_dec) / std::max(st.steps, 1),
-                       eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6, vit_ms, pids.size(), vis_compat ? "true" : "false");
+                       st.proposed, st.accepted, eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6, vit_ms, pids.size(), vis_compat ? "true" : "false");
                 fflush(stdout);
                 // setelah "done" terkirim (tidak menambah latensi klien); tidak untuk gambar (token pad sama untuk gambar berbeda)
                 if ([req[@"snap_end"] boolValue] && !has_img && !vis_tainted && !g_cancel.load(std::memory_order_relaxed))
