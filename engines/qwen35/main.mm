@@ -287,7 +287,7 @@ struct OrderAlpha {
 };
 // 1.8.4.dev2: estimasi penerimaan per orde DIBAWA antar-permintaan daemon (§37). Dulu disetel ulang tiap permintaan →
 // tiap permintaan mengulang 1–2 percobaan k = 7 yang ditolak (±38 ms masing-masing): decode 64 token 54 vs 56.5 tok/s
-// (max_spec 7 vs 0, tok/step 1.00), juga untuk teks. Peluruhan ×0.8 per permintaan → konten berulang dicoba lagi.
+// (max_spec 7 vs 0, tok/step 1.00), juga untuk teks. Peluruhan ×0.95 per permintaan (dev3; ×0.8 terlalu cepat: satu penolakan → 0.68, ambang k = 7 ±0.71, setelah satu permintaan kembali 0.708) → satu percobaan gagal per ±30 permintaan; draf yang diterima menaikkan estimasi lagi.
 static OrderAlpha g_daemon_oa;
 
 static inline uint64_t fnv1a(uint64_t h, const void* data, size_t n) {
@@ -2682,7 +2682,7 @@ static SpecStats generate_adaptive(
     if (stream_stdout) { printf("{\"tok\":%d}\n", nxt); fflush(stdout); }
 
     OrderAlpha oa_local;
-    if (stream_stdout) g_daemon_oa.forget(0.8);
+    if (stream_stdout) g_daemon_oa.forget(0.95);
     OrderAlpha& oa = stream_stdout ? g_daemon_oa : oa_local;   // daemon: dibawa antar-permintaan; bench: segar (deterministik)
     int32_t batch[8], out_ids[8];
     auto td0 = std::chrono::high_resolution_clock::now();

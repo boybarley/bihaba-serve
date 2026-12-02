@@ -1332,3 +1332,10 @@ ditolak → rugi ±38 ms; 1–2 kali per permintaan ≈ 5% dari 64 token. Juga d
 ### 37.1 1.8.4.dev2: OrderAlpha daemon dibawa antar-permintaan (peluruhan ×0.8 per permintaan), kedua engine
 Bench (stream_stdout = false) tetap memakai OrderAlpha segar → angka spek uji deterministik. Statistik "done" kini
 memuat proposed / accepted (draf diajukan / diterima).
+
+Hasil dev2 (daemon, 3 run per kombinasi): max_spec 7 gambar draf 0/7, 0/7, 0/0 → 54.5, 54.7, 56.7 tok/s; teks 0/0, 0/0,
+0/7 → 56.9, 57.1, 55.0; max_spec 0: 55.9–57.1. uji_semua LULUS identik (keputusan spekulasi tidak mengubah jawaban).
+Satu penolakan: α orde 3 = (0 + 3.4) / (1 + 4) = 0.68 < ambang k = 7 (±0.71: et / n8 > 1 / n1); ×0.8 → R 0.8 → 0.708
+→ dicoba lagi setelah 1 permintaan.
+
+### 37.2 1.8.4.dev3: peluruhan ×0.95 per permintaan (±30 permintaan sebelum mencoba lagi setelah satu penolakan)

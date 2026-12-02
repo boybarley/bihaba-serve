@@ -1367,7 +1367,7 @@ static SpecStats generate_adaptive(
     if (stream_stdout) { printf("{\"tok\":%d}\n", nxt); fflush(stdout); }
 
     OrderAlpha oa_local;
-    if (stream_stdout) g_daemon_oa.forget(0.8);
+    if (stream_stdout) g_daemon_oa.forget(0.95);
     OrderAlpha& oa = stream_stdout ? g_daemon_oa : oa_local;   // daemon: dibawa antar-permintaan; bench: segar
     int32_t batch[8], out_ids[8];
     auto td0 = std::chrono::high_resolution_clock::now();
