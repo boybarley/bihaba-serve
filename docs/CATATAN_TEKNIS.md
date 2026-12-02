@@ -1283,3 +1283,16 @@ proj 21.2 (2.65), fc1 73.4 (2.86), fc2 76.7 (2.74) — semua jauh di bawah N = 3
 ### 35.2 1.8.3.dev2: scripts/bench_mlx_vit.py
 Microbench MLX bentuk ViT yang sama (addmm fp16 qkv/proj/fc1/fc2, sdpa 16 × 72 tanpa masker) untuk N = 784 dan 3072,
 total × 27 blok + TF — dibandingkan per operasi dengan profil bihaba.
+
+Hasil dev2 — per operasi, total 27 blok (mlx 0.32.5 addmm/sdpa vs profil bihaba):
+| N | qkv | atensi | proj | fc1 | fc2 |
+|---|---|---|---|---|---|
+| 784 mlx | 46.2 (3.64 TF) | 25.1 (3.04) | 23.0 (2.44) | 51.4 (4.08) | 45.6 (4.61) |
+| 784 bihaba | 51.7 (3.26) | **21.4 (3.57)** | **21.6 (2.60)** | 75.3 (2.79) | 79.5 (2.64) |
+| 3072 mlx | 103.5 (6.38) | 210.1 (5.59) | 39.4 (5.59) | 132.3 (6.22) | 129.5 (6.35) |
+| 3072 bihaba | 146.0 (4.52) | 212.4 (5.53) | 50.1 (4.39) | 195.9 (4.20) | 182.8 (4.50) |
+→ GEMM fp16 MLX ±40% lebih cepat; atensi setara/lebih baik. Total kita tetap dekat karena elementwise sudah difusi.
+
+### 35.3 1.8.3.dev3 (uji): vis_gemm_k16 (`BIHABA_VIS_GK16=1`)
+Ubin 64×64, langkah K 16, TG 6 KB (pola steel MLX: okupansi tinggi), prefetch register 1+1 potongan, epilog register.
+Identik bit dengan vis_gemm64/128 (urutan akumulasi sama).

@@ -674,3 +674,93 @@ void vis_gemm128_t(device const half* A [[buffer(0)]], device const half* W [[bu
     v64_store_r(c32, mr + 24, nc + 16, p, bias, Cf, Ch, fm, fn); v64_store_r(c33, mr + 24, nc + 24, p, bias, Cf, Ch, fm, fn);
 }
 template [[host_name("vis_gemm128")]]     [[kernel]] decltype(vis_gemm128_t<64>)  vis_gemm128_t<64>;
+
+// ─── 1.8.3.dev3 (uji): vis_gemm_k16 — ubin 64×64, langkah K 16, threadgroup ±6 KB (pola steel GEMM MLX).
+// bench_mlx_vit (§35.2): GEMM fp16 MLX 6.2–6.4 TF di N = 3072 (kita 4.2–4.5) dan 4.1–4.6 TF di N = 784 (kita 2.6–2.8);
+// atensi kita setara/lebih baik. Ubin kita memakai 15–18 KB threadgroup (1–2 TG per core, latensi ditutup prefetch);
+// di sini 64 × 24 half × 2 = 6 KB → banyak TG per core, latensi ditutup okupansi; prefetch register tetap (1 potongan
+// A + 1 W per thread). 4 sg 2×2 masing-masing 32×32 (16 akumulator). Urutan akumulasi per elemen sama (k naik per 8)
+// → identik bit dengan vis_gemm64/128. Epilog register (v64_store_r). Pilih: BIHABA_VIS_GK16=1.
+constant constexpr int VK_LD = 24;   // 16 + 8 half
+
+inline void vk_fetch(const device half* src, int ld, int rows, int K, int k0, int r, int kc, int vec, thread half4& x0, thread half4& x1) {
+    const int k = k0 + kc;
+    if (vec && r < rows && k + 8 <= K) {
+        const device half4* s = (const device half4*)(src + long(r) * ld + k);
+        x0 = s[0]; x1 = s[1];
+    } else {
+        half t[8];
+        for (int i = 0; i < 8; ++i) t[i] = (r < rows && k + i < K) ? src[long(r) * ld + k + i] : half(0.0h);
+        x0 = half4(t[0], t[1], t[2], t[3]); x1 = half4(t[4], t[5], t[6], t[7]);
+    }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void vis_gemm_k16(device const half* A [[buffer(0)]], device const half* W [[buffer(1)]],
+                         device const half* bias [[buffer(2)]], device float* Cf [[buffer(3)]], device half* Ch [[buffer(4)]],
+                         constant VisGemmP& p [[buffer(5)]], constant int& vec [[buffer(6)]],
+                         uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half As[64 * VK_LD], Ws[64 * VK_LD];
+    const int n0 = int(tgp.x) * 64, m0 = int(tgp.y) * 64;
+    const int rowsA = min(64, p.M - m0), rowsW = min(64, p.N - n0);
+    const device half* Ab = A + long(m0) * p.lda;
+    const device half* Wb = W + long(n0) * p.ldw;
+    const int sm = int(sg) >> 1, sn = int(sg) & 1;
+    const threadgroup half* ap = As + (sm * 32) * VK_LD;
+    const threadgroup half* bp = Ws + (sn * 32) * VK_LD;
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = c00, c02 = c00, c03 = c00, c10 = c00, c11 = c00, c12 = c00, c13 = c00;
+    simdgroup_float8x8 c20 = c00, c21 = c00, c22 = c00, c23 = c00, c30 = c00, c31 = c00, c32 = c00, c33 = c00;
+    const bool act = sm * 32 < rowsA && sn * 32 < rowsW;
+    const int lr = int(tid) >> 1, lk = (int(tid) & 1) * 8;      // 64 baris × 2 potongan 8 half = 128 potongan
+    threadgroup half4* da = (threadgroup half4*)(As + lr * VK_LD + lk);
+    threadgroup half4* dw = (threadgroup half4*)(Ws + lr * VK_LD + lk);
+    half4 a0, a1, w0, w1;
+    vk_fetch(Ab, p.lda, rowsA, p.K, 0, lr, lk, vec, a0, a1);
+    vk_fetch(Wb, p.ldw, rowsW, p.K, 0, lr, lk, vec, w0, w1);
+    for (int k0 = 0; k0 < p.K; k0 += 16) {
+        da[0] = a0; da[1] = a1; dw[0] = w0; dw[1] = w1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + 16 < p.K) {
+            vk_fetch(Ab, p.lda, rowsA, p.K, k0 + 16, lr, lk, vec, a0, a1);
+            vk_fetch(Wb, p.ldw, rowsW, p.K, k0 + 16, lr, lk, vec, w0, w1);
+        }
+        if (act) {
+            #pragma unroll
+            for (int kk = 0; kk < 16; kk += 8) {
+                simdgroup_half8x8 x0, x1, x2, x3, y0, y1, y2, y3;
+                simdgroup_load(x0, ap + kk, VK_LD);
+                simdgroup_load(x1, ap + 8 * VK_LD + kk, VK_LD);
+                simdgroup_load(x2, ap + 16 * VK_LD + kk, VK_LD);
+                simdgroup_load(x3, ap + 24 * VK_LD + kk, VK_LD);
+                simdgroup_load(y0, bp + kk, VK_LD, ulong2(0, 0), true);
+                simdgroup_load(y1, bp + 8 * VK_LD + kk, VK_LD, ulong2(0, 0), true);
+                simdgroup_load(y2, bp + 16 * VK_LD + kk, VK_LD, ulong2(0, 0), true);
+                simdgroup_load(y3, bp + 24 * VK_LD + kk, VK_LD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(c00, x0, y0, c00); simdgroup_multiply_accumulate(c01, x0, y1, c01);
+                simdgroup_multiply_accumulate(c02, x0, y2, c02); simdgroup_multiply_accumulate(c03, x0, y3, c03);
+                simdgroup_multiply_accumulate(c10, x1, y0, c10); simdgroup_multiply_accumulate(c11, x1, y1, c11);
+                simdgroup_multiply_accumulate(c12, x1, y2, c12); simdgroup_multiply_accumulate(c13, x1, y3, c13);
+                simdgroup_multiply_accumulate(c20, x2, y0, c20); simdgroup_multiply_accumulate(c21, x2, y1, c21);
+                simdgroup_multiply_accumulate(c22, x2, y2, c22); simdgroup_multiply_accumulate(c23, x2, y3, c23);
+                simdgroup_multiply_accumulate(c30, x3, y0, c30); simdgroup_multiply_accumulate(c31, x3, y1, c31);
+                simdgroup_multiply_accumulate(c32, x3, y2, c32); simdgroup_multiply_accumulate(c33, x3, y3, c33);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (!act) return;
+    const int qd = int(lane) / 4;
+    const int fm = (qd & 4) + ((int(lane) / 2) % 4), fn = (qd & 2) * 2 + (int(lane) % 2) * 2;
+    const int mr = m0 + sm * 32, nc = n0 + sn * 32;
+    v64_store_r(c00, mr,      nc, p, bias, Cf, Ch, fm, fn); v64_store_r(c01, mr,      nc + 8, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c02, mr,      nc + 16, p, bias, Cf, Ch, fm, fn); v64_store_r(c03, mr,      nc + 24, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c10, mr + 8,  nc, p, bias, Cf, Ch, fm, fn); v64_store_r(c11, mr + 8,  nc + 8, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c12, mr + 8,  nc + 16, p, bias, Cf, Ch, fm, fn); v64_store_r(c13, mr + 8,  nc + 24, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c20, mr + 16, nc, p, bias, Cf, Ch, fm, fn); v64_store_r(c21, mr + 16, nc + 8, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c22, mr + 16, nc + 16, p, bias, Cf, Ch, fm, fn); v64_store_r(c23, mr + 16, nc + 24, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c30, mr + 24, nc, p, bias, Cf, Ch, fm, fn); v64_store_r(c31, mr + 24, nc + 8, p, bias, Cf, Ch, fm, fn);
+    v64_store_r(c32, mr + 24, nc + 16, p, bias, Cf, Ch, fm, fn); v64_store_r(c33, mr + 24, nc + 24, p, bias, Cf, Ch, fm, fn);
+}
