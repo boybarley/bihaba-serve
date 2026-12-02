@@ -3485,8 +3485,11 @@ DECL_ATTN_SPLIT_G(attn_split_g2_256, 256, 2)
 // hanya 16 query (16 FLOP/B); 32 query × blok 32 butuh > 32 KB threadgroup. Di sini blok kunci 16: K/V 16 × 264 half
 // (8.4 KB) + S parsial 16 sg × 8×16 float (8 KB) → 16.4 KB, 32 FLOP/B. Per sg: 8 fragmen Q + 8 akumulator O (seperti q4).
 // S parsial 4 perempat dijumlah urutan tetap ((p0+p1)+(p2+p3)). Tanpa prefetch (1 potongan/thread/blok). BIHABA_PF_W=1.
-[[max_total_threads_per_threadgroup(512)]]
-kernel void attn_pf_flash256_w(
+// 1.8.2.dev15: templat PRE — prefetch register (V blok ini selama Q·Kᵀ, K blok berikutnya selama softmax + P·V);
+// matematika sama → identik bit dengan PRE = false. Default: _w_pf.
+template <bool PRE>
+[[kernel, max_total_threads_per_threadgroup(512)]]
+void attn_pf_flash256_w_t(
     device const half* q_buf [[buffer(0)]], device const half* gate_buf [[buffer(1)]],
     device const half* k_cache [[buffer(2)]], device const half* v_cache [[buffer(3)]],
     device half* attn_out [[buffer(4)]], constant GQA256Params& p [[buffer(5)]],
@@ -3522,14 +3525,24 @@ kernel void attn_pf_flash256_w(
     const int crow = int(tid) >> 5, ccol = (int(tid) & 31) << 3;
     threadgroup half4* cdst = (threadgroup half4*)(KVs + crow * PF_LD + ccol);
     float m_r = -1e30f, l_r = 0.0f;
+    half4 r0 = half4(0.0h), r1 = half4(0.0h);
+    if (PRE && crow < kend) {
+        const device half4* s = (const device half4*)(k_cache + kv_base + ulong(crow) * 256UL + ulong(ccol)); r0 = s[0]; r1 = s[1];
+    }
     for (int k0 = 0; k0 < kend; k0 += 16) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        {
+        if (PRE) { cdst[0] = r0; cdst[1] = r1; }
+        else {
             const int t = k0 + crow;
             if (t < kend) { const device half4* s = (const device half4*)(k_cache + kv_base + ulong(t) * 256UL + ulong(ccol)); cdst[0] = s[0]; cdst[1] = s[1]; }
             else { cdst[0] = half4(0.0h); cdst[1] = half4(0.0h); }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (PRE) {                                                // V blok ini: muatan berjalan selama MMA Q·Kᵀ
+            const int t = k0 + crow;
+            if (t < kend) { const device half4* s = (const device half4*)(v_cache + kv_base + ulong(t) * 256UL + ulong(ccol)); r0 = s[0]; r1 = s[1]; }
+            else { r0 = half4(0.0h); r1 = half4(0.0h); }
+        }
         simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), s1 = s0;
         const threadgroup half* kb = KVs + dq * 64;
         #pragma unroll
@@ -3540,7 +3553,12 @@ kernel void attn_pf_flash256_w(
         }
         simdgroup_store(s0, smine, 16); simdgroup_store(s1, smine + 8, 16);
         threadgroup_barrier(mem_flags::mem_threadgroup);          // S parsial terlihat; semua selesai membaca K
-        {
+        if (PRE) {
+            cdst[0] = r0; cdst[1] = r1;
+            const int t = k0 + 16 + crow;                          // K blok berikutnya
+            if (t < kend) { const device half4* s = (const device half4*)(k_cache + kv_base + ulong(t) * 256UL + ulong(ccol)); r0 = s[0]; r1 = s[1]; }
+            else { r0 = half4(0.0h); r1 = half4(0.0h); }
+        } else {
             const int t = k0 + crow;
             if (t < kend) { const device half4* s = (const device half4*)(v_cache + kv_base + ulong(t) * 256UL + ulong(ccol)); cdst[0] = s[0]; cdst[1] = s[1]; }
             else { cdst[0] = half4(0.0h); cdst[1] = half4(0.0h); }
@@ -3597,3 +3615,5 @@ kernel void attn_pf_flash256_w(
         }
     }
 }
+template [[host_name("attn_pf_flash256_w")]]    [[kernel]] decltype(attn_pf_flash256_w_t<false>) attn_pf_flash256_w_t<false>;
+template [[host_name("attn_pf_flash256_w_pf")]] [[kernel]] decltype(attn_pf_flash256_w_t<true>)  attn_pf_flash256_w_t<true>;

@@ -469,8 +469,10 @@ struct Qwen35Engine {
     bool pf_pre = true;
     id<MTLComputePipelineState> pso_pf_q4 = nil;   // 1.8.2.dev7: dimensi head dibagi 4; default sejak dev9 (BIHABA_PF_Q4=0 → 2 paruh)
     bool pf_q4 = true;
-    id<MTLComputePipelineState> pso_pf_w = nil;    // 1.8.2.dev14: 32 query × 4 perempat × blok kunci 16, 512 thread (BIHABA_PF_W=1, uji)
-    bool pf_w = false;
+    // 1.8.2.dev14: 32 query × 4 perempat × blok kunci 16, 512 thread — default sejak dev15 (BIHABA_PF_W=0 → q4);
+    // _pf = prefetch register (ikut pf_pre / BIHABA_PF_PRE).
+    id<MTLComputePipelineState> pso_pf_w = nil, pso_pf_w_pre = nil;
+    bool pf_w = true;
     // Default aktif bila pos + M ≥ pf_min (2048). 1.8.2.dev3: juga MoE (cek chat §31: jawaban setara, prefill −7..−13%).
     //   BIHABA_PF_FLASH=0/1 memaksa mati/nyala (semua kelas), BIHABA_PF_FLASH_MIN mengganti ambang.
     bool pf_flash = false;
@@ -1166,7 +1168,10 @@ struct Qwen35Engine {
         pf_q4 = pso_pf_q4 != nil;
         if (const char* q4 = getenv("BIHABA_PF_Q4")) pf_q4 = atoi(q4) != 0 && pso_pf_q4;
         pso_pf_w          = make_pso(dev, lib, "attn_pf_flash256_w",      false, bf);
+        pso_pf_w_pre      = make_pso(dev, lib, "attn_pf_flash256_w_pf",   false, bf);
         if (pso_pf_w && [pso_pf_w maxTotalThreadsPerThreadgroup] < 512) pso_pf_w = nil;   // register terlalu banyak
+        if (pso_pf_w_pre && [pso_pf_w_pre maxTotalThreadsPerThreadgroup] < 512) pso_pf_w_pre = nil;
+        pf_w = pso_pf_w != nil;
         if (const char* pw = getenv("BIHABA_PF_W")) pf_w = atoi(pw) != 0 && pso_pf_w;
         if (const char* pp = getenv("BIHABA_PF_PRE")) pf_pre = atoi(pp) != 0 && pso_pf_flash_pre;
         pf_flash = pso_pf_flash != nil;
@@ -1725,7 +1730,8 @@ struct Qwen35Engine {
                 bar(e);
             } else if (pf_flash && M > MAX_M && pos + M >= pf_min) {
                 GQA256Params gp{M, n_heads, n_kv_heads, pos, max_seq};
-                set_pso(e, pf_w ? pso_pf_w : (pf_q4 ? pso_pf_q4 : (pf_pre ? pso_pf_flash_pre : pso_pf_flash)));
+                set_pso(e, pf_w ? ((pf_pre && pso_pf_w_pre) ? pso_pf_w_pre : pso_pf_w)
+                                : (pf_q4 ? pso_pf_q4 : (pf_pre ? pso_pf_flash_pre : pso_pf_flash)));
                 [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:b_gate offset:0 atIndex:1];
                 [e setBuffer:k_caches[l] offset:0 atIndex:2]; [e setBuffer:v_caches[l] offset:0 atIndex:3];
                 [e setBuffer:b_att offset:0 atIndex:4]; [e setBytes:&gp length:sizeof(gp) atIndex:5];

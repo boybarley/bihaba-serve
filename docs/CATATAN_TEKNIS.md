@@ -1204,3 +1204,9 @@ Expert & proyeksi konstan per chunk; attention total 8k ±2.9 s / 5.5 TFLOP ≈ 
 ### 33.8 1.8.2.dev14 (uji): attn_pf_flash256_w (`BIHABA_PF_W=1`)
 32 posisi query × 4 perempat (16 sg, 512 thread), blok kunci 16: TG 16.4 KB, 32 FLOP/B (q4: 16). Bila PSO tidak
 sanggup 512 thread → tidak dipakai.
+
+Hasil dev14 (8192, A/B flash): W — MoE 15082 → 14272 ms (540 → 574 tok/s; mlx 602 → −4.7%), 9B 28221 → 27367 ms
+(289 → 297; mlx 297 → seri). top1 sama; |Δ| MoE 0.138, 9B 0.012.
+
+### 33.9 1.8.2.dev15: W default + prefetch register (`attn_pf_flash256_w_pf`)
+`BIHABA_PF_W=0` → q4; `BIHABA_PF_PRE=0` → W tanpa prefetch. Atribusi A/B "flash+prefetch vs flash" mengecek identik bit.
