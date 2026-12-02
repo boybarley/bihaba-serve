@@ -2813,6 +2813,49 @@ DECL_SW_W16M(dense_swiglu_4b_w16m3, 1, 3)
 DECL_SW_W16M(dense_swiglu_4b_w16m2_r2, 2, 2)
 DECL_SW_W16M(dense_swiglu_4b_w16m3_r2, 2, 3)
 
+// dev8: varian SwiGLU tanpa hoist x (bentuk dev6, terukur tercepat: FFN M=2 15.6 ms vs hoist R=1 16.0 / R=2 18.7)
+template <int MM>
+inline void dense_swiglu_4b_w16m_nx_impl(device const half* x,
+    device const uint32_t* wg, device const ushort* sg_a, device const ushort* bg_a,
+    device const uint32_t* wu, device const ushort* su_a, device const ushort* bu_a,
+    device half* out, constant QMVMultiParams& p, uint tg_x, uint sg, uint lane)
+{
+    const int K = p.K, N = p.N, gsh = p.gs_shift;
+    const int row = int(tg_x) * 4 + int(sg);
+    if (row >= N) return;
+    const ulong kw = ulong(K >> 3), wo = ulong(row) * kw, kg = ulong(K >> gsh), so = ulong(row) * kg;
+    float ag[MM], au[MM];
+    for (int m = 0; m < MM; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+    for (int k0 = 0; k0 < K; k0 += 1024) {
+        const int gk = k0 + int(lane) * 32;
+        if (gk >= K) break;
+        const int wi = gk >> 3, g = gk >> gsh;
+        const uint4 gv = *((const device uint4*)(wg + wo + wi));
+        const uint4 uv = *((const device uint4*)(wu + wo + wi));
+        Deq4w qg, qu;
+        deq_4bit_uint4(gv, half2(load_sb_h(sg_a, so + g)), half2(load_sb_h(bg_a, so + g)), qg);
+        deq_4bit_uint4(uv, half2(load_sb_h(su_a, so + g)), half2(load_sb_h(bu_a, so + g)), qu);
+        for (int m = 0; m < MM; ++m) {
+            const device half4* xp = (const device half4*)(x + ulong(m) * ulong(K) + ulong(gk));
+            ag[m] += dot_deq_uint4(qg, xp);
+            au[m] += dot_deq_uint4(qu, xp);
+        }
+    }
+    for (int m = 0; m < MM; ++m) {
+        const float gsum = simd_sum(ag[m]), usum = simd_sum(au[m]);
+        if (lane == 0) out[ulong(m) * ulong(N) + ulong(row)] = half((gsum / (1.0f + exp(-gsum))) * usum);
+    }
+}
+#define DECL_SW_W16M_NX(NAME, MM) \
+kernel void NAME(device const half* x [[buffer(0)]], \
+    device const uint32_t* wg [[buffer(1)]], device const ushort* sg_a [[buffer(2)]], device const ushort* bg_a [[buffer(3)]], \
+    device const uint32_t* wu [[buffer(4)]], device const ushort* su_a [[buffer(5)]], device const ushort* bu_a [[buffer(6)]], \
+    device half* out [[buffer(7)]], constant QMVMultiParams& p [[buffer(8)]], \
+    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
+{ dense_swiglu_4b_w16m_nx_impl<MM>(x, wg, sg_a, bg_a, wu, su_a, bu_a, out, p, tg_x, sg, lane); }
+DECL_SW_W16M_NX(dense_swiglu_4b_w16m2_nx, 2)
+DECL_SW_W16M_NX(dense_swiglu_4b_w16m3_nx, 3)
+
 // ─── 1.7.2.dev2: proyeksi fusi M=1 versi w16 (opt-in BIHABA_W16_FUSED=1, kebijakan B) ───
 // Sama dengan versi m1 lama, hanya lebar baca per lane 16 byte (uint4) dan langkah K 1024.
 inline void dual_row_w16(device const half* x, device const uint32_t* wp, device const ushort* sp, device const ushort* bp,

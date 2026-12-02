@@ -1208,11 +1208,14 @@ struct Qwen35Engine {
                           pso_qmv_w16[1] = make_pso(dev, lib, "qmv_4b_w16r2", false, bf); pso_qmv_w16_add[1] = make_pso(dev, lib, "qmv_4b_w16r2", true, bf);
                           pso_sw1w = make_pso(dev, lib, "dense_swiglu_4b_m1w", false, bf);
                           for (int mm = 2; mm <= 3; ++mm) {
-                              // dev7: BIHABA_W16M=2 → varian lebar (qmv R=4, SwiGLU R=2); 1 → qmv R=2, SwiGLU R=1
-                              const char* wm0 = getenv("BIHABA_W16M"); const bool wide = wm0 && atoi(wm0) == 2;
-                              const std::string q = "qmv_4b_w16m" + std::to_string(mm) + (wide ? "_r4" : ""),
-                                                w = "dense_swiglu_4b_w16m" + std::to_string(mm) + (wide ? "_r2" : "");
-                              w16m_qrows = wide ? 16 : 8; w16m_swrows = wide ? 8 : 4;
+                              // dev8: saklar terpisah. BIHABA_W16M_QR = 4 (default) | 2 baris bobot qmv per simdgroup;
+                              // BIHABA_W16M_SW = 0 (default, tanpa hoist x, R=1) | 1 (hoist R=1) | 2 (hoist R=2)
+                              int qr = 4, sw = 0;
+                              if (const char* v = getenv("BIHABA_W16M_QR")) qr = atoi(v) == 2 ? 2 : 4;
+                              if (const char* v = getenv("BIHABA_W16M_SW")) sw = std::max(0, std::min(2, atoi(v)));
+                              const std::string q = "qmv_4b_w16m" + std::to_string(mm) + (qr == 4 ? "_r4" : ""),
+                                                w = "dense_swiglu_4b_w16m" + std::to_string(mm) + (sw == 0 ? "_nx" : sw == 2 ? "_r2" : "");
+                              w16m_qrows = qr * 4; w16m_swrows = sw == 2 ? 8 : 4;
                               pso_qmv_w16m[mm] = make_pso(dev, lib, q.c_str(), false, bf); pso_qmv_w16m_add[mm] = make_pso(dev, lib, q.c_str(), true, bf);
                               pso_sw_w16m[mm] = make_pso(dev, lib, w.c_str(), false, bf);
                           }
