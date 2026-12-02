@@ -2568,6 +2568,11 @@ struct Qwen35Engine {
         double t_ff = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) enc_layer_ffn(e, 1, l); });
         double t_hd = tm([&](id<MTLComputeCommandEncoder> e){ enc_qmv(e, 1, b_xn, lm_head, b_logits, false); });
 
+        // 1.8.4.dev5: baris M=2 (verifikasi draft 1 token) — mencari komponen penyebab n2 ≈ 1.8 × n1
+        double t_dn2 = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) if (layers[l].type==0) enc_layer_attn(e, 2, l, 128); });
+        double t_fa2 = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) if (layers[l].type==1) enc_layer_attn(e, 2, l, 128); });
+        double t_ff2 = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) enc_layer_ffn(e, 2, l); });
+        double t_hd2 = tm([&](id<MTLComputeCommandEncoder> e){ enc_qmv(e, 2, b_xn, lm_head, b_logits, false); });
         double t_dn8 = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) if (layers[l].type==0) enc_layer_attn(e, 8, l, 128); });
         double t_fa8 = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) if (layers[l].type==1) enc_layer_attn(e, 8, l, 128); });
         double t_ff8 = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) enc_layer_ffn(e, 8, l); });
@@ -2576,6 +2581,8 @@ struct Qwen35Engine {
         printf("\n▸ bihaba-serve GPU X-Ray Profile (ALL %dL @ M=1 & M=8 3D-MoE+MMA, pos=128, topK=%d):\n", n_layers, top_k);
         printf("   M=1 (Burst)  : DeltaNet=%.2fms | FullAttn-256=%.2fms | %s=%.2fms | Head(%dK)=%.2fms  (sum=%.2fms)\n",
                t_dn, t_fa, is_moe ? "MoE(256-Exp)" : "Dense-FFN", t_ff, vocab / 1000, t_hd, t_dn + t_fa + t_ff + t_hd);
+        printf("   M=2 (Verify) : DeltaNet=%.2fms | FullAttn-256=%.2fms | %s=%.2fms | Head(%dK)=%.2fms  (sum=%.2fms)\n",
+               t_dn2, t_fa2, is_moe ? "MoE(256-Exp)" : "Dense-FFN", t_ff2, vocab / 1000, t_hd2, t_dn2 + t_fa2 + t_ff2 + t_hd2);
         printf("   M=8 (3D-MMA) : DeltaNet=%.2fms | FullAttn-256=%.2fms | %s=%.2fms | Head(%dK)=%.2fms  (sum=%.2fms)\n",
                t_dn8, t_fa8, is_moe ? "MoE(256-Exp)" : "Dense-FFN", t_ff8, vocab / 1000, t_hd8, t_dn8 + t_fa8 + t_ff8 + t_hd8);
         printf("▸ Zero-Copy Speculative Chunked Step Latency (M=1..8):\n   ");
