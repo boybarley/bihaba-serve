@@ -1267,3 +1267,11 @@ Konteks panjang: dari kalah di hampir semua sel 8k (pagi) menjadi menang/seri 8/
 MoE (§31), uji tahan bimodal (§30), CI (§32), Long Bench + banding --prompt (§33), flash prefill transformer (§33.1),
 MAX_P 2048 (§33.3, §33.13), q4 → W + prefetch (§33.2, §33.8–9), split decode berbagi K/V (§33.5), split decode MoE
 (§33.11), ubin expert t32 otomatis (§33.14–15).
+
+## 35. ViT vision: mengejar mlx-vlm (1.8.3.dev1–)
+Sisa kekalahan v1.8.2: ViT murni 448² 202 vs 189 ms (+7%), 1024×768 812 vs 795 (+2%); TTFT sudah menang.
+Gambar kecil kalah paling jauh: ubin GEMM 128 token pada N = 784 → proj/fc2 hanya 7 × 18 = 126 TG untuk 32 core.
+
+### 35.1 1.8.3.dev1 (uji): ubin GEMM per operasi (`BIHABA_VIS_G64MIN`)
+GEMM yang dengan ubin 128 memberi < G64MIN threadgroup memakai ubin 64 (vis_gemm64). Kedua ubin identik bit
+(§25.17). Default 0 (= perilaku v1.8.2) sampai diukur.

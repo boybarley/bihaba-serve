@@ -155,6 +155,8 @@ struct VisionTower {
     bool freg = true;               // atensi: softmax di register (vis_flash_r); BIHABA_VIS_FREG=0 → vis_flash
     id<MTLComputePipelineState> pso_g128[4] = {nil, nil, nil, nil};
     bool g128 = true;               // GEMM ubin 128 token (default sejak dev21); BIHABA_VIS_G128=0 → vis_gemm64
+    int g64min = 0;                 // 1.8.3.dev1 (uji): GEMM yang dengan ubin 128 hanya memberi < g64min TG → ubin 64
+                                    // (gambar kecil: proj/fc2 448² = 7 × 18 = 126 TG). Identik bit. BIHABA_VIS_G64MIN
     int gpf = 1;                    // GEMM: prefetch register ubin K berikutnya (default sejak dev19); BIHABA_VIS_GPF=0 → tanpa
     bool prof = false;              // BIHABA_VIS_PROF=1: waktu GPU per jenis operasi (tiap operasi command buffer sendiri)
     struct Blk { id<MTLBuffer> qkv_w, qkv_b, proj_w, proj_b, fc1_w, fc1_b, fc2_w, fc2_b, n1_w, n1_b, n2_w, n2_b; };
@@ -308,6 +310,7 @@ struct VisionTower {
                     if (!pso_g64[ep]) fast = false;
                 }
                 if (const char* g = getenv("BIHABA_VIS_G128")) g128 = atoi(g) != 0;
+                if (const char* g = getenv("BIHABA_VIS_G64MIN")) g64min = std::max(0, atoi(g));
                 for (int ep = 0; ep < 4 && g128; ++ep) {
                     MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
                     [fc setConstantValue:&ep type:MTLDataTypeInt atIndex:0];
@@ -374,7 +377,8 @@ struct VisionTower {
         GemmP p{M, N, K, lda, ldw, ldc, 0, 0, 0, alpha, bias ? 1 : 0};
         if (fast && epi < 4) {
             const int vec = (lda % 4 == 0 && ldw % 4 == 0 && aoff % 8 == 0 && woff % 8 == 0) ? 1 : 0;
-            [e setComputePipelineState:(g128 ? pso_g128[epi] : pso_g64[epi])];
+            const bool use128 = g128 && ((N + 63) / 64) * ((M + 127) / 128) >= g64min;
+            [e setComputePipelineState:(use128 ? pso_g128[epi] : pso_g64[epi])];
             [e setBuffer:A offset:aoff atIndex:0];
             [e setBuffer:W offset:woff atIndex:1];
             [e setBuffer:(bias ? bias : A) offset:0 atIndex:2];
@@ -382,7 +386,7 @@ struct VisionTower {
             [e setBuffer:C offset:coff atIndex:4];
             [e setBytes:&p length:sizeof(p) atIndex:5];
             [e setBytes:&vec length:sizeof(vec) atIndex:6];
-            if (g128) [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 63) / 64), NSUInteger((M + 127) / 128), 1)
+            if (use128) [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 63) / 64), NSUInteger((M + 127) / 128), 1)
                                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             else      [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 63) / 64), NSUInteger((M + 63) / 64), 1)
                                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
