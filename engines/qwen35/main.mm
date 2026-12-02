@@ -2939,6 +2939,30 @@ int main(int argc, char** argv) {
                     const double dc = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - b).count();
                     printf("▸ Long Bench @%d: prefill %.1f ms => %.0f tok/s | decode %d toks in %.1f ms => %.1f tok/s\n",
                            L, pf, L * 1000.0 / pf, bench_toks, dc, bench_toks * 1000.0 / dc);
+                    if (const char* av = getenv("BIHABA_PF_AB")) if (atoi(av) > 0 && eng.pso_pf_flash) {
+                        // kebijakan B: logit token terakhir prompt L, attention prefill lama vs flash (ambang dinolkan)
+                        std::vector<float> lg[2]; double tv[2];
+                        const bool sf = eng.pf_flash; const int sm = eng.pf_min;
+                        for (int v = 0; v < 2; ++v) {
+                            eng.pf_flash = v == 1; eng.pf_min = 0;
+                            eng.reset_states(); int q = 0; int32_t o = 0;
+                            const auto c = std::chrono::high_resolution_clock::now();
+                            eng.prefill_range(lp, 0, lp.size(), q, true, false, &o, nullptr, nullptr);
+                            tv[v] = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - c).count();
+                            const __fp16* Lg = (const __fp16*)[eng.b_logits contents];
+                            lg[v].assign(Lg, Lg + eng.vocab);
+                        }
+                        eng.pf_flash = sf; eng.pf_min = sm;
+                        int a0 = 0, a1 = 0, nd = 0; float mx = 0.0f;
+                        for (int i = 0; i < eng.vocab; ++i) {
+                            if (lg[0][size_t(i)] > lg[0][size_t(a0)]) a0 = i;
+                            if (lg[1][size_t(i)] > lg[1][size_t(a1)]) a1 = i;
+                            const float d = std::fabs(lg[0][size_t(i)] - lg[1][size_t(i)]);
+                            nd += d != 0.0f; mx = std::max(mx, d);
+                        }
+                        printf("▸ A/B prefill @%d: lama %.1f ms | flash %.1f ms (%+.0f%%) | top1 %s | logit beda %d/%d, maks |Δ| %.4f\n",
+                               L, tv[0], tv[1], 100.0 * (tv[0] / tv[1] - 1.0), a0 == a1 ? "sama" : "BEDA", nd, eng.vocab, mx);
+                    }
                     fflush(stdout);
                     return 0;
                 }

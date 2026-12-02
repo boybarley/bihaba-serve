@@ -191,7 +191,7 @@ static int kernel_group(const char* fn) {
     if (pre("dense_swiglu")) return G_FFN;
     if (pre("qmv_") || pre("qmm_") || pre("q35_qkv_proj") || pre("deltanet_in_proj")) return G_PROJ;
     if (pre("q35_qknorm_rope") || pre("tr_qknorm_rope")) return G_ROPE;
-    if (pre("gqa_attention") || pre("attn_split") || pre("attn_merge")) return G_ATTN;
+    if (pre("gqa_attention") || pre("attn_split") || pre("attn_merge") || pre("tr_attn_pf")) return G_ATTN;
     if (pre("deltanet_")) return G_DN;
     if (pre("moe_router") || pre("moe_topk")) return G_ROUTER;
     if (pre("moe_swiglu") || pre("moe_down")) return G_EXPERT;
@@ -296,6 +296,10 @@ struct TransformerEngine {
     id<MTLComputePipelineState> pso_bw = nil;
     // Attention decode split-sequence: dipakai bila konteks ≥ attn_split_min (env BIHABA_ATTN_SPLIT=0 → mati)
     id<MTLComputePipelineState> pso_attn_split = nil, pso_attn_merge = nil;
+    // 1.8.2.dev6: attention prefill flash kausal (M > MAX_M, pos + M ≥ pf_min). BIHABA_PF_FLASH=0/1, BIHABA_PF_FLASH_MIN.
+    id<MTLComputePipelineState> pso_pf_flash = nil;
+    bool pf_flash = false;
+    int pf_min = 2048;
     id<MTLBuffer> b_part_ml = nil, b_part_o = nil;
     int attn_split_min = 1024;
     static constexpr int ATTN_MAX_BLK = 32;
@@ -730,6 +734,11 @@ struct TransformerEngine {
             const char* mn = head_dim == 64 ? "attn_merge_64" : (head_dim == 128 ? "attn_merge_128" : "attn_merge_256");
             pso_attn_split = make_pso(dev, lib, sn, false, bf);
             pso_attn_merge = make_pso(dev, lib, mn, false, bf);
+            const char* fn = head_dim == 64 ? "tr_attn_pf_flash_64" : (head_dim == 128 ? "tr_attn_pf_flash_128" : "tr_attn_pf_flash_256");
+            pso_pf_flash = make_pso(dev, lib, fn, false, bf);
+            pf_flash = pso_pf_flash != nil;
+            if (const char* pf = getenv("BIHABA_PF_FLASH")) pf_flash = atoi(pf) != 0 && pso_pf_flash;
+            if (const char* pm = getenv("BIHABA_PF_FLASH_MIN")) pf_min = std::max(0, atoi(pm));
         }
         if (const char* sv = getenv("BIHABA_SW1")) use_sw1 = atoi(sv) != 0;
         if (const char* av = getenv("BIHABA_ATTN_SPLIT")) { const int v = atoi(av); attn_split_min = v <= 0 ? (1 << 30) : v; }
@@ -1000,6 +1009,14 @@ struct TransformerEngine {
             [e setBuffer:b_part_ml offset:0 atIndex:0]; [e setBuffer:b_part_o offset:0 atIndex:1]; [e setBuffer:b_q offset:0 atIndex:2];
             [e setBuffer:b_att offset:0 atIndex:3]; [e setBytes:&ap length:sizeof(ap) atIndex:4];
             [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            bar(e);
+        } else if (pf_flash && M > MAX_M && pos + M >= pf_min) {
+            TrGQAParams gp{M, n_heads, n_kv_heads, pos, max_seq};
+            set_pso(e, pso_pf_flash);
+            [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:k_caches[l] offset:0 atIndex:1];
+            [e setBuffer:v_caches[l] offset:0 atIndex:2]; [e setBuffer:b_att offset:0 atIndex:3];
+            [e setBytes:&gp length:sizeof(gp) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake((M + 31) / 32, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             bar(e);
         } else {
             TrGQAParams gp{M, n_heads, n_kv_heads, pos, max_seq};
@@ -1451,6 +1468,30 @@ int main(int argc, char** argv) {
                     const double dc = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - b).count();
                     printf("▸ Long Bench @%d: prefill %.1f ms => %.0f tok/s | decode %d toks in %.1f ms => %.1f tok/s\n",
                            L, pf, L * 1000.0 / pf, bench_toks, dc, bench_toks * 1000.0 / dc);
+                    if (const char* av = getenv("BIHABA_PF_AB")) if (atoi(av) > 0 && eng.pso_pf_flash) {
+                        // kebijakan B: logit token terakhir prompt L, attention prefill lama vs flash (ambang dinolkan)
+                        std::vector<float> lg[2]; double tv[2];
+                        const bool sf = eng.pf_flash; const int sm = eng.pf_min;
+                        for (int v = 0; v < 2; ++v) {
+                            eng.pf_flash = v == 1; eng.pf_min = 0;
+                            eng.reset_states(); int q = 0; int32_t o = 0;
+                            const auto c = std::chrono::high_resolution_clock::now();
+                            eng.prefill_range(lp, 0, lp.size(), q, true, false, &o, nullptr, nullptr);
+                            tv[v] = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - c).count();
+                            const __fp16* Lg = (const __fp16*)[eng.b_logits contents];
+                            lg[v].assign(Lg, Lg + eng.vocab);
+                        }
+                        eng.pf_flash = sf; eng.pf_min = sm;
+                        int a0 = 0, a1 = 0, nd = 0; float mx = 0.0f;
+                        for (int i = 0; i < eng.vocab; ++i) {
+                            if (lg[0][size_t(i)] > lg[0][size_t(a0)]) a0 = i;
+                            if (lg[1][size_t(i)] > lg[1][size_t(a1)]) a1 = i;
+                            const float d = std::fabs(lg[0][size_t(i)] - lg[1][size_t(i)]);
+                            nd += d != 0.0f; mx = std::max(mx, d);
+                        }
+                        printf("▸ A/B prefill @%d: lama %.1f ms | flash %.1f ms (%+.0f%%) | top1 %s | logit beda %d/%d, maks |Δ| %.4f\n",
+                               L, tv[0], tv[1], 100.0 * (tv[0] / tv[1] - 1.0), a0 == a1 ? "sama" : "BEDA", nd, eng.vocab, mx);
+                    }
                     fflush(stdout);
                     return 0;
                 }

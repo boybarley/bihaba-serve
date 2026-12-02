@@ -1121,3 +1121,18 @@ Peta kekalahan belum lengkap: semua adu dengan MLX selama ini prompt 512. `BIHAB
 pemanasan 256 token, prefill L token dari nol (jalur produksi: chunk default, flash ≥ 2048, split decode dense), lalu
 decode T token M=1 setelahnya; cetak "Long Bench @L" dan keluar. `banding_mlx.py --prompt L` → sisi MLX
 `mlx_lm.benchmark -p L -g T -n 1` (generation_tps juga diukur setelah prompt L) — setara.
+
+Hasil adu 8192 (3 ronde, median, tok/s; mlx-lm 0.32.2 / mlx 0.32.5) — peta kekalahan:
+| Model | decode @8k bihaba / mlx | prefill 8k bihaba / mlx |
+|---|---|---|
+| 1.7B (transformer) | 97.4 / 100.5 (−3.1%) | 367 / 1110 (**−67%**) |
+| MoE | 64.7 / 64.8 (seri) | 461 / 602 (**−23%**) |
+| 9B | 52.9 / 53.3 (−0.7%) | 280 / 297 (−5.8%) |
+| 27B | 17.5 / 17.5 (seri) | 82 / 84 (−2.3%) |
+"Menang 8/8" hanya berlaku di prompt 512. Penyebab: (1) engine transformer belum punya flash prefill (attention skalar
+per token mendominasi di 8k); (2) efisiensi flash qwen35 ±1.2 TF (MoE/9B/27B).
+
+### 33.1 1.8.2.dev6: flash prefill di engine transformer
+`tr_attn_pf_flash<HD>` (64/128/256): port attn_pf_flash256_t (prefetch register, 2 paruh dimensi HD/2), tanpa gate,
+skala 1/√HD. Default aktif bila M > MAX_M dan pos + M ≥ 2048 (`BIHABA_PF_FLASH`, `BIHABA_PF_FLASH_MIN`).
+`BIHABA_PF_AB=1` di Long Bench (kedua engine): prefill L lama vs flash (ambang dinolkan), waktu + top1 + maks |Δlogit|.
