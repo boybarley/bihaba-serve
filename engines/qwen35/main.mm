@@ -461,6 +461,8 @@ struct Qwen35Engine {
     // 1.8.1.dev2: attention prefill ber-ubin (flash kausal MMA) untuk M > MAX_M; BIHABA_PF_FLASH=1 (uji, kebijakan B)
     id<MTLComputePipelineState> pso_pf_flash = nil, pso_pf_flash_pre = nil;   // _pre: prefetch register K/V (default; BIHABA_PF_PRE=0 → tanpa)
     bool pf_pre = true;
+    id<MTLComputePipelineState> pso_pf_q4 = nil;   // 1.8.2.dev7: dimensi head dibagi 4 (BIHABA_PF_Q4=1, uji)
+    bool pf_q4 = false;
     // Default aktif bila pos + M ≥ pf_min (2048). 1.8.2.dev3: juga MoE (cek chat §31: jawaban setara, prefill −7..−13%).
     //   BIHABA_PF_FLASH=0/1 memaksa mati/nyala (semua kelas), BIHABA_PF_FLASH_MIN mengganti ambang.
     bool pf_flash = false;
@@ -1149,6 +1151,8 @@ struct Qwen35Engine {
         pso_pf_flash      = make_pso(dev, lib, "attn_pf_flash256",        false, bf);
         pso_pf_flash_pre  = make_pso(dev, lib, "attn_pf_flash256_pf",     false, bf);
         pf_pre = pso_pf_flash_pre != nil;
+        pso_pf_q4         = make_pso(dev, lib, "attn_pf_flash256_q4",     false, bf);
+        if (const char* q4 = getenv("BIHABA_PF_Q4")) pf_q4 = atoi(q4) != 0 && pso_pf_q4;
         if (const char* pp = getenv("BIHABA_PF_PRE")) pf_pre = atoi(pp) != 0 && pso_pf_flash_pre;
         pf_flash = pso_pf_flash != nil;
         if (const char* pf = getenv("BIHABA_PF_FLASH")) pf_flash = atoi(pf) != 0 && pso_pf_flash;
@@ -1705,11 +1709,12 @@ struct Qwen35Engine {
                 bar(e);
             } else if (pf_flash && M > MAX_M && pos + M >= pf_min) {
                 GQA256Params gp{M, n_heads, n_kv_heads, pos, max_seq};
-                set_pso(e, pf_pre ? pso_pf_flash_pre : pso_pf_flash);
+                set_pso(e, pf_q4 ? pso_pf_q4 : (pf_pre ? pso_pf_flash_pre : pso_pf_flash));
                 [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:b_gate offset:0 atIndex:1];
                 [e setBuffer:k_caches[l] offset:0 atIndex:2]; [e setBuffer:v_caches[l] offset:0 atIndex:3];
                 [e setBuffer:b_att offset:0 atIndex:4]; [e setBytes:&gp length:sizeof(gp) atIndex:5];
-                [e dispatchThreadgroups:MTLSizeMake((M + 31) / 32, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                const int qt = pf_q4 ? 16 : 32;   // posisi query per TG
+                [e dispatchThreadgroups:MTLSizeMake((M + qt - 1) / qt, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 bar(e);
             } else {
                 GQA256Params gp{M, n_heads, n_kv_heads, pos, max_seq};

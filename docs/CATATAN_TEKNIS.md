@@ -1136,3 +1136,12 @@ per token mendominasi di 8k); (2) efisiensi flash qwen35 ±1.2 TF (MoE/9B/27B).
 `tr_attn_pf_flash<HD>` (64/128/256): port attn_pf_flash256_t (prefetch register, 2 paruh dimensi HD/2), tanpa gate,
 skala 1/√HD. Default aktif bila M > MAX_M dan pos + M ≥ 2048 (`BIHABA_PF_FLASH`, `BIHABA_PF_FLASH_MIN`).
 `BIHABA_PF_AB=1` di Long Bench (kedua engine): prefill L lama vs flash (ambang dinolkan), waktu + top1 + maks |Δlogit|.
+
+Hasil dev6 (1.7B, 8192): Long Bench prefill 1065 tok/s (dari 367; mlx 1110, −4%), decode 97.4; A/B lama 22341 ms →
+flash 7341 ms (3.0×), top1 sama, maks |Δ| 0.0156. uji_semua LULUS identik.
+
+### 33.2 1.8.2.dev7 (uji): attn_pf_flash256_q4 — dimensi head dibagi 4 (`BIHABA_PF_Q4=1`)
+Estimasi efisiensi attention prefill 8k dari nol: hd 128 (1.7B) ±1.8 s / 7.7 TFLOP ≈ 4.3 TF; hd 256 (9B) ±3.4 s /
+4.4 TFLOP ≈ 1.3 TF. Struktur sama; beda: per simdgroup 16 fragmen Q + 16 akumulator O (hd 256) vs 8 + 8, TG 25 vs 17 KB.
+q4: TG 16 posisi × 1 head, 8 sg = 2 kelompok query × 4 perempat (64) → 8 + 8 fragmen; S parsial dijumlah urutan tetap
+((p0+p1)+(p2+p3)). Grid ⌈M/16⌉ × heads. A/B Long Bench / atribusi: jalankan dengan BIHABA_PF_Q4=1.
