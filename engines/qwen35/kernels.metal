@@ -2676,6 +2676,99 @@ kernel void NAME(device const half* x [[buffer(0)]], device const uint32_t* w [[
 { qmv_4b_w16_impl<R>(x, w, scales, biases, out, p, tg_x, sg, lane); }
 DECL_QMV_W16(qmv_4b_w16r2, 2)
 
+// ─── 1.8.4.dev4 (uji): qmv 4-bit w16 untuk M = 2..3 (verifikasi spekulatif) — bobot dibaca SEKALI untuk MM baris.
+// §37: n2 33.7 ms ≈ 1.93 × n1 17.4 ms karena M = 2..3 memakai qmv_4b_m lama. Aritmetika per (baris bobot, baris input)
+// sama persis dengan qmv_4b_w16_impl M = 1 (urutan dot_4bit_word, simd_sum) → tiap baris identik bit dengan decode M = 1.
+template <int R, int MM>
+inline void qmv_4b_w16m_impl(device const half* x, device const uint32_t* w, device const ushort* scales,
+                             device const ushort* biases, device half* out, constant QMVMultiParams& p,
+                             uint tg_x, uint sg, uint lane) {
+    const int K = p.K, N = p.N, gsh = p.gs_shift;
+    const int row0 = (int(tg_x) * 4 + int(sg)) * R;
+    if (row0 >= N) return;
+    const ulong kw = ulong(K >> 3), kg = ulong(K >> gsh);
+    int rr[R]; float acc[R][MM];
+    for (int r = 0; r < R; ++r) { rr[r] = min(row0 + r, N - 1); for (int m = 0; m < MM; ++m) acc[r][m] = 0.0f; }
+    for (int k0 = 0; k0 < K; k0 += 1024) {
+        const int gk = k0 + int(lane) * 32;
+        if (gk >= K) break;
+        const int wi = gk >> 3, g = gk >> gsh;
+        for (int r = 0; r < R; ++r) {
+            const ulong wo = ulong(rr[r]) * kw + ulong(wi);
+            const uint4 wv = *((const device uint4*)(w + wo));
+            const half2 hs = half2(load_sb_h(scales, ulong(rr[r]) * kg + ulong(g)));
+            const half2 hb = half2(load_sb_h(biases, ulong(rr[r]) * kg + ulong(g)));
+            for (int m = 0; m < MM; ++m) {
+                const device half4* xp = (const device half4*)(x + ulong(m) * ulong(K) + ulong(gk));
+                acc[r][m] += dot_4bit_word(wv.x, hs, hb, xp) + dot_4bit_word(wv.y, hs, hb, xp + 2)
+                           + dot_4bit_word(wv.z, hs, hb, xp + 4) + dot_4bit_word(wv.w, hs, hb, xp + 6);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        for (int m = 0; m < MM; ++m) {
+            const float v = simd_sum(acc[r][m]);
+            if (lane == 0 && row0 + r < N) {
+                device half* o = out + ulong(m) * ulong(N) + ulong(row0 + r);
+                if (ADD_RES_C) *o += half(v);
+                else           *o  = half(v);
+            }
+        }
+    }
+}
+#define DECL_QMV_W16M(NAME, MM) \
+kernel void NAME(device const half* x [[buffer(0)]], device const uint32_t* w [[buffer(1)]], \
+    device const ushort* scales [[buffer(2)]], device const ushort* biases [[buffer(3)]], \
+    device half* out [[buffer(4)]], constant QMVMultiParams& p [[buffer(5)]], \
+    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
+{ qmv_4b_w16m_impl<2, MM>(x, w, scales, biases, out, p, tg_x, sg, lane); }
+DECL_QMV_W16M(qmv_4b_w16m2, 2)
+DECL_QMV_W16M(qmv_4b_w16m3, 3)
+
+// SwiGLU dense 4-bit w16 untuk M = 2..3: per baris sama persis dengan dense_swiglu_4b_m1w (identik bit per baris input).
+template <int MM>
+inline void dense_swiglu_4b_w16m_impl(device const half* x,
+    device const uint32_t* wg, device const ushort* sg_a, device const ushort* bg_a,
+    device const uint32_t* wu, device const ushort* su_a, device const ushort* bu_a,
+    device half* out, constant QMVMultiParams& p, uint tg_x, uint sg, uint lane)
+{
+    const int K = p.K, N = p.N, gsh = p.gs_shift;
+    const int row = int(tg_x) * 4 + int(sg);
+    if (row >= N) return;
+    const ulong kw = ulong(K >> 3), wo = ulong(row) * kw, kg = ulong(K >> gsh), so = ulong(row) * kg;
+    float ag[MM], au[MM];
+    for (int m = 0; m < MM; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+    for (int k0 = 0; k0 < K; k0 += 1024) {
+        const int gk = k0 + int(lane) * 32;
+        if (gk >= K) break;
+        const int wi = gk >> 3, g = gk >> gsh;
+        const uint4 gv = *((const device uint4*)(wg + wo + wi));
+        const uint4 uv = *((const device uint4*)(wu + wo + wi));
+        const half2 hsg = half2(load_sb_h(sg_a, so + g)), hbg = half2(load_sb_h(bg_a, so + g));
+        const half2 hsu = half2(load_sb_h(su_a, so + g)), hbu = half2(load_sb_h(bu_a, so + g));
+        for (int m = 0; m < MM; ++m) {
+            const device half4* xp = (const device half4*)(x + ulong(m) * ulong(K) + ulong(gk));
+            ag[m] += dot_4bit_word(gv.x, hsg, hbg, xp) + dot_4bit_word(gv.y, hsg, hbg, xp + 2)
+                   + dot_4bit_word(gv.z, hsg, hbg, xp + 4) + dot_4bit_word(gv.w, hsg, hbg, xp + 6);
+            au[m] += dot_4bit_word(uv.x, hsu, hbu, xp) + dot_4bit_word(uv.y, hsu, hbu, xp + 2)
+                   + dot_4bit_word(uv.z, hsu, hbu, xp + 4) + dot_4bit_word(uv.w, hsu, hbu, xp + 6);
+        }
+    }
+    for (int m = 0; m < MM; ++m) {
+        const float gsum = simd_sum(ag[m]), usum = simd_sum(au[m]);
+        if (lane == 0) out[ulong(m) * ulong(N) + ulong(row)] = half((gsum / (1.0f + exp(-gsum))) * usum);
+    }
+}
+#define DECL_SW_W16M(NAME, MM) \
+kernel void NAME(device const half* x [[buffer(0)]], \
+    device const uint32_t* wg [[buffer(1)]], device const ushort* sg_a [[buffer(2)]], device const ushort* bg_a [[buffer(3)]], \
+    device const uint32_t* wu [[buffer(4)]], device const ushort* su_a [[buffer(5)]], device const ushort* bu_a [[buffer(6)]], \
+    device half* out [[buffer(7)]], constant QMVMultiParams& p [[buffer(8)]], \
+    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
+{ dense_swiglu_4b_w16m_impl<MM>(x, wg, sg_a, bg_a, wu, su_a, bu_a, out, p, tg_x, sg, lane); }
+DECL_SW_W16M(dense_swiglu_4b_w16m2, 2)
+DECL_SW_W16M(dense_swiglu_4b_w16m3, 3)
+
 // ─── 1.7.2.dev2: proyeksi fusi M=1 versi w16 (opt-in BIHABA_W16_FUSED=1, kebijakan B) ───
 // Sama dengan versi m1 lama, hanya lebar baca per lane 16 byte (uint4) dan langkah K 1024.
 inline void dual_row_w16(device const half* x, device const uint32_t* wp, device const ushort* sp, device const ushort* bp,
