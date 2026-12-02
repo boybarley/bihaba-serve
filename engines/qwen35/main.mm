@@ -464,8 +464,8 @@ struct Qwen35Engine {
     // 1.8.1.dev2: attention prefill ber-ubin (flash kausal MMA) untuk M > MAX_M; BIHABA_PF_FLASH=1 (uji, kebijakan B)
     id<MTLComputePipelineState> pso_pf_flash = nil, pso_pf_flash_pre = nil;   // _pre: prefetch register K/V (default; BIHABA_PF_PRE=0 → tanpa)
     bool pf_pre = true;
-    id<MTLComputePipelineState> pso_pf_q4 = nil;   // 1.8.2.dev7: dimensi head dibagi 4 (BIHABA_PF_Q4=1, uji)
-    bool pf_q4 = false;
+    id<MTLComputePipelineState> pso_pf_q4 = nil;   // 1.8.2.dev7: dimensi head dibagi 4; default sejak dev9 (BIHABA_PF_Q4=0 → 2 paruh)
+    bool pf_q4 = true;
     // Default aktif bila pos + M ≥ pf_min (2048). 1.8.2.dev3: juga MoE (cek chat §31: jawaban setara, prefill −7..−13%).
     //   BIHABA_PF_FLASH=0/1 memaksa mati/nyala (semua kelas), BIHABA_PF_FLASH_MIN mengganti ambang.
     bool pf_flash = false;
@@ -1155,6 +1155,7 @@ struct Qwen35Engine {
         pso_pf_flash_pre  = make_pso(dev, lib, "attn_pf_flash256_pf",     false, bf);
         pf_pre = pso_pf_flash_pre != nil;
         pso_pf_q4         = make_pso(dev, lib, "attn_pf_flash256_q4",     false, bf);
+        pf_q4 = pso_pf_q4 != nil;
         if (const char* q4 = getenv("BIHABA_PF_Q4")) pf_q4 = atoi(q4) != 0 && pso_pf_q4;
         if (const char* pp = getenv("BIHABA_PF_PRE")) pf_pre = atoi(pp) != 0 && pso_pf_flash_pre;
         pf_flash = pso_pf_flash != nil;

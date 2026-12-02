@@ -1161,3 +1161,9 @@ Hitungan: MoE non-attention di 512 ±719 tok/s → 11.4 s untuk 8k, sedangkan ml
   512 tetap satu chunk → angka & jawaban uji tidak berubah).
 - Konsekuensi: titik grid checkpoint = kelipatan chunk → MoE melanjutkan dari checkpoint grid me-prefill ulang ≤ 2047
   token (dulu ≤ 511). Giliran lanjutan biasa (state live / snapshot akhir giliran) tidak terpengaruh.
+
+Hasil dev8 (MoE 8192, q4): chunk 1024 → 511 tok/s, 2048 → **542** (512: 471; pagi tadi 461; mlx 602 → −10%).
+Top1 sama. Decode 16 token terbaca 60.6 / 62.9 (sebelumnya 64.7–64.9) — sampel pendek, dicek ulang dengan 128 token.
+uji_semua LULUS identik.
+
+### 33.4 1.8.2.dev9: q4 default untuk attention prefill hd 256 (`BIHABA_PF_Q4=0` → 2 paruh)
