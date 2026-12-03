@@ -313,6 +313,34 @@ struct TransformerEngine {
     int attn_split_min = 1024;
     static constexpr int ATTN_MAX_BLK = 32;
     double last_gpu_ms = 0.0;           // durasi GPU command buffer run_step terakhir
+    // ─── 1.8.4.dev18: decode greedy berpipa (M = 1). Token tetap di GPU: embedding membaca keluaran argmax langkah
+    // sebelumnya dari b_ring; langkah N+1 dikirim sebelum langkah N selesai → celah CPU–GPU (0.3B: 0.42 ms dari 2.70)
+    // tertutup. Aman di engine ini: satu-satunya state adalah KV per posisi; langkah ekstra saat berhenti hanya menulis
+    // KV di luar panjang valid (cached_ids tidak dicatat) dan tertimpa nanti. BIHABA_PIPE=0 mematikan.
+    id<MTLBuffer> b_ring = nil;                  // 2 slot token (offset 0 dan 256)
+    id<MTLCommandBuffer> pipe_cb[2] = {nil, nil};
+    bool pipe = true, pipe_in = false, pipe_out = false, pipe_nowait = false;
+    NSUInteger pipe_in_off = 0, pipe_out_off = 0;
+    int pipe_last_slot = 0;
+    // Kirim satu langkah greedy M=1: token masuk dari CPU (cpu_tok != nullptr) atau dari slot in_slot; keluaran ke out_slot.
+    void pipe_submit(const int32_t* cpu_tok, int in_slot, int pos, int out_slot) {
+        static const RepRowsParams rp0{};
+        int32_t dummy = 0;
+        pipe_in = (cpu_tok == nullptr); pipe_in_off = NSUInteger(in_slot) * 256;
+        pipe_out = true; pipe_out_off = NSUInteger(out_slot) * 256; pipe_nowait = true; pipe_last_slot = out_slot;
+        run_step_m(cpu_tok ? cpu_tok : &dummy, 1, pos, nullptr, true, rp0);
+        pipe_in = pipe_out = pipe_nowait = false;
+    }
+    int32_t pipe_wait(int slot) {
+        id<MTLCommandBuffer> cb = pipe_cb[slot];
+        if (cb) {
+            if (spin_wait) { while ([cb status] < MTLCommandBufferStatusCompleted) { __asm__ __volatile__("yield"); } }
+            else [cb waitUntilCompleted];
+            last_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            pipe_cb[slot] = nil;
+        }
+        return ((const int32_t*)((const char*)[b_ring contents] + size_t(slot) * 256))[0];
+    }
 
     // ─── Fase 0: instrumen overhead (ovh_mode=0 di luar bench_overhead → jalur produksi tidak berubah) ───
     //   ovh_mode 1: semua kernel diganti null_kernel (grid, buffer, barrier sama) → sisa = biaya dispatch+barrier
@@ -829,6 +857,8 @@ struct TransformerEngine {
         b_dense_h    = mkbuf(MAX_P * dense_inter * 2);
         b_logits     = mkbuf(MAX_M * vocab * 2);
         b_out_tok    = mkbuf(MAX_M * sizeof(int32_t));
+        b_ring       = mkbuf(512);
+        if (const char* pv = getenv("BIHABA_PIPE")) pipe = atoi(pv) != 0;
         am_chunks    = (vocab + 4095) / 4096;   // = ARGMAX_CH di kernels.metal
         b_am_v       = mkbuf(size_t(MAX_M) * size_t(am_chunks) * 256 * sizeof(float));
         b_am_i       = mkbuf(size_t(MAX_M) * size_t(am_chunks) * 256 * sizeof(int32_t));
@@ -1090,7 +1120,7 @@ struct TransformerEngine {
             exit(1);
         }
         const auto t_enc0 = std::chrono::steady_clock::now();
-        memcpy([b_tok contents], ids, size_t(M) * sizeof(int32_t));
+        if (!pipe_in) memcpy([b_tok contents], ids, size_t(M) * sizeof(int32_t));
         @autoreleasepool {   // daemon jalan berjam-jam: lepas objek Metal sementara tiap langkah
         id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -1098,7 +1128,8 @@ struct TransformerEngine {
         QMVParams ep{dim, vocab, embed.gs_shift};
         int ebits = embed.bits;
         set_pso(e, pso_embed);
-        [e setBuffer:b_tok offset:0 atIndex:0];
+        if (pipe_in) [e setBuffer:b_ring offset:pipe_in_off atIndex:0];
+        else         [e setBuffer:b_tok offset:0 atIndex:0];
         [e setBuffer:embed.w_buf offset:embed.w atIndex:1]; [e setBuffer:embed.s_buf offset:embed.s atIndex:2]; [e setBuffer:embed.b_buf offset:embed.b atIndex:3];
         [e setBuffer:b_x offset:0 atIndex:4]; [e setBytes:&ep length:sizeof(ep) atIndex:5]; [e setBytes:&ebits length:sizeof(ebits) atIndex:6];
         [e dispatchThreads:MTLSizeMake(dim, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -1154,11 +1185,11 @@ struct TransformerEngine {
                 bar(e);
                 set_pso(e, pso_am2);
                 [e setBuffer:b_am_v offset:0 atIndex:0]; [e setBuffer:b_am_i offset:0 atIndex:1];
-                [e setBuffer:b_out_tok offset:0 atIndex:2]; [e setBytes:&am_chunks length:sizeof(am_chunks) atIndex:3];
+                [e setBuffer:(pipe_out ? b_ring : b_out_tok) offset:(pipe_out ? pipe_out_off : 0) atIndex:2]; [e setBytes:&am_chunks length:sizeof(am_chunks) atIndex:3];
                 [e dispatchThreadgroups:MTLSizeMake(HM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 set_pso(e, pso_argmax);
-                [e setBuffer:b_logits offset:0 atIndex:0]; [e setBuffer:b_out_tok offset:0 atIndex:1];
+                [e setBuffer:b_logits offset:0 atIndex:0]; [e setBuffer:(pipe_out ? b_ring : b_out_tok) offset:(pipe_out ? pipe_out_off : 0) atIndex:1];
                 [e setBytes:&vocab length:sizeof(vocab) atIndex:2];
                 [e dispatchThreadgroups:MTLSizeMake(HM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
@@ -1166,6 +1197,7 @@ struct TransformerEngine {
         [e endEncoding];
         last_enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
         [cb commit];
+        if (pipe_nowait) { pipe_cb[pipe_last_slot] = cb; return; }
         if (spin_wait) { while ([cb status] < MTLCommandBufferStatusCompleted) { __asm__ __volatile__("yield"); } }
         else [cb waitUntilCompleted];
         if (gpu_ms_out) *gpu_ms_out = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
@@ -1424,6 +1456,38 @@ static SpecStats generate_adaptive(
         st.proposed += (M - 1);
 
         const RepRowsParams rp = build_rep_rows(st.tokens, batch, M, eng.vocab, sc.rep_pen);
+        if (eng.pipe && !do_sample && M == 1 && !rep_active(rp) && rem >= 2) {
+            // 1.8.4.dev18: rantai greedy berpipa. Tiap langkah = konsumsi nxt di pos → satu token; langkah berikutnya
+            // (konsumsi token itu di pos+1) sudah dikirim sebelum token itu dibaca CPU. Keluar ke loop biasa bila
+            // spekulasi punya draf, atau berhenti (EOS/max/cancel; langkah yang sedang jalan dibuang, KV-nya di luar pos).
+            int slot = 0;
+            eng.pipe_submit(&nxt, 0, pos, slot);
+            while (true) {
+                const bool chain = int(st.tokens.size()) + 1 < max_tokens && pos + 1 < eng.max_seq - 9;
+                if (chain) eng.pipe_submit(nullptr, slot, pos + 1, slot ^ 1);
+                const int32_t tok = eng.pipe_wait(slot);
+                st.steps++;
+                eng.cached_ids.push_back(nxt); pos += 1;
+                st.tokens.push_back(tok); sfx.push(tok); nxt = tok;
+                if (stream_stdout) { printf("{\"tok\":%d}\n", tok); fflush(stdout); }
+                if (!chain) break;
+                const bool stop = (!ignore_eos && eng.is_eos(tok)) || int(st.tokens.size()) >= max_tokens
+                               || g_cancel.load(std::memory_order_relaxed);
+                const int ord2 = (!stop && max_spec > 0) ? sfx.match_order() : 0;
+                const bool want_draft = ord2 && choose_best_k(oa.alpha(ord2), cost, max_spec) > 0;
+                if (stop) { eng.pipe_wait(slot ^ 1); break; }      // hasil dibuang; KV di pos (di luar cached_ids) tertimpa nanti
+                slot ^= 1;
+                if (want_draft) {                                    // selesaikan langkah yang sedang jalan, lalu ke loop biasa
+                    const int32_t t2 = eng.pipe_wait(slot);
+                    st.steps++;
+                    eng.cached_ids.push_back(nxt); pos += 1;
+                    st.tokens.push_back(t2); sfx.push(t2); nxt = t2;
+                    if (stream_stdout) { printf("{\"tok\":%d}\n", t2); fflush(stdout); }
+                    break;
+                }
+            }
+            continue;
+        }
         eng.run_step_m(batch, M, pos, out_ids, true, rp, nullptr, do_sample, t64_ids, t64_vals);
         st.steps++;
 
@@ -1601,6 +1665,28 @@ int main(int argc, char** argv) {
                 if (m < ms1) { ms1 = m; gpu_sum = gs; }
             }
             printf("▸ Live Decode Bench (Greedy M=1):      %d toks in %.1f ms => %.1f tok/s\n", bench_toks, ms1, bench_toks * 1000.0 / ms1);
+            if (eng.pipe) {   // 1.8.4.dev18: greedy berpipa vs loop biasa (token dibandingkan), terbaik dari 3
+                std::vector<int32_t> ref, got;
+                eng.reset_states(); tok = 9707;
+                for (int i = 0; i < bench_toks; ++i) { eng.run_step_m(&tok, 1, i, &tok, true, rp1); ref.push_back(tok); }
+                double msp = 1e30;
+                for (int rep = 0; rep < 3; ++rep) {
+                    eng.reset_states(); got.clear();
+                    const int32_t t0k = 9707; int slot = 0;
+                    const auto t0 = std::chrono::high_resolution_clock::now();
+                    eng.pipe_submit(&t0k, 0, 0, slot);
+                    for (int i = 0; i < bench_toks; ++i) {
+                        if (i + 1 < bench_toks) eng.pipe_submit(nullptr, slot, i + 1, slot ^ 1);
+                        got.push_back(eng.pipe_wait(slot));
+                        slot ^= 1;
+                    }
+                    const double m = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+                    msp = std::min(msp, m);
+                }
+                int same = 0; while (same < int(ref.size()) && same < int(got.size()) && ref[same] == got[same]) ++same;
+                printf("▸ Live Decode Berpipa (Greedy M=1):    %d toks in %.1f ms => %.1f tok/s (%+.1f%% vs biasa, identik %d/%d)\n",
+                       bench_toks, msp, bench_toks * 1000.0 / msp, 100.0 * (ms1 / msp - 1.0), same, int(ref.size()));
+            }
 
             {   // Roofline: seberapa dekat decode M=1 ke batas fisik bandwidth memori
                 const double gbs = eng.probe_bandwidth_gbs();
