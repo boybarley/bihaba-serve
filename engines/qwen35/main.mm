@@ -454,7 +454,8 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_sw1w = nil, pso_dn_in4_m1w = nil, pso_full_qkv4_m1w = nil;
     // 1.8.4.dev4: w16 untuk M = 2..3 (verifikasi spekulatif), per baris identik bit dengan M = 1; BIHABA_W16M=1 (uji)
     id<MTLComputePipelineState> pso_qmv_w16m[4] = {nil, nil, nil, nil}, pso_qmv_w16m_add[4] = {nil, nil, nil, nil}, pso_sw_w16m[4] = {nil, nil, nil, nil};
-    bool w16m = false, w16m_diag = false, w16m3 = true;   // dev12: BIHABA_W16M3=0 → M=3 jalur lama int w16m_r4_n = 65536, w16m_swrows = 4;
+    // dev12: M=3 w16m terukur 79.6 ms vs jalur lama 42.7 ms (dev11, W16M=0) → default mati; BIHABA_W16M3=1 untuk uji
+    bool w16m = false, w16m_diag = false, w16m3 = false; int w16m_r4_n = 65536, w16m_swrows = 4;
     id<MTLComputePipelineState> pso_qmv_w16m4[4] = {nil, nil, nil, nil}, pso_qmv_w16m4_add[4] = {nil, nil, nil, nil};
     bool w16_fused = true;
     static bool w16_ok(const QTensor& t) { return t.bits == 4 && (t.K % 32) == 0 && (t.w % 16) == 0 && t.gs_shift >= 5; }
