@@ -357,6 +357,9 @@ struct Qwen35Engine {
     //   ovh_mode 1: semua kernel diganti null_kernel (grid, buffer, barrier sama) → sisa = biaya dispatch+barrier
     //   ovh_mode 2: seperti 1 tetapi barrier dilewati → sisa = biaya dispatch saja
     int ovh_mode = 0;
+    //   ovh_mode 5 (dev17): kernel ASLI, barrier yang tepat SESUDAH dispatch kelompok ovh_grp dilewati (output salah; hanya
+    //   waktu) → a−g = batas atas untung bila kelompok itu difusikan ke kernel sesudahnya
+    int last_grp = -1;
     id<MTLComputePipelineState> pso_null = nil;
     long n_disp = 0, n_bar = 0;         // penghitung kumulatif (dibaca oleh bench_overhead)
     double last_enc_ms = 0.0;           // waktu CPU: awal run_step_m → tepat sebelum commit
@@ -374,7 +377,7 @@ struct Qwen35Engine {
         int g = G_OTHER;
         if (cur_head) g = G_HEAD;
         else { auto it = g_pso_grp.find((__bridge const void*)p); if (it != g_pso_grp.end()) g = it->second; }
-        ++n_disp_grp[g];
+        ++n_disp_grp[g]; last_grp = g;
         const bool nul = ovh_mode == 1 || ovh_mode == 2 || (ovh_mode == 4 && g == ovh_grp);
         [e setComputePipelineState:(nul ? pso_null : p)];
     }
@@ -1521,6 +1524,7 @@ struct Qwen35Engine {
     inline void bar(id<MTLComputeCommandEncoder> e) {
         ++n_bar;
         if (ovh_mode == 2 || ovh_mode == 3) return;
+        if (ovh_mode == 5 && last_grp == ovh_grp) return;
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
@@ -2158,6 +2162,14 @@ struct Qwen35Engine {
             ovh_grp = g; const R f = run(4); ovh_grp = -1;
             const double ms = a.gpu - f.gpu;
             printf("       %-13s %4ld disp : %7.3f ms (%3.0f%%) | %.2f us/disp\n", G_NAMES[g], ng[g], ms,
+                   a.gpu > 0 ? 100.0 * ms / a.gpu : 0.0, 1e3 * ms / double(ng[g]));
+        }
+        printf("   (g) barrier SESUDAH kelompok dilewati -> batas atas untung fusi ke kernel berikutnya (a-g)\n");
+        for (int g = 0; g < G_N; ++g) {
+            if (ng[g] == 0) continue;
+            ovh_grp = g; const R f = run(5); ovh_grp = -1;
+            const double ms = a.gpu - f.gpu;
+            printf("       %-13s %4ld disp : %7.3f ms (%3.0f%%) | %.2f us/barrier\n", G_NAMES[g], ng[g], ms,
                    a.gpu > 0 ? 100.0 * ms / a.gpu : 0.0, 1e3 * ms / double(ng[g]));
         }
         // 1.7.5: A/B decode 128 token — tidur (waitUntilCompleted) vs spin (token dibandingkan)
