@@ -2087,7 +2087,6 @@ void tr_attn_pf_flash_w(
     }
 }
 template [[host_name("tr_attn_pf_flash_w_64")]]  [[kernel]] decltype(tr_attn_pf_flash_w<64>)  tr_attn_pf_flash_w<64>;
-template [[host_name("tr_attn_pf_flash_w_128")]] [[kernel]] decltype(tr_attn_pf_flash_w<128>) tr_attn_pf_flash_w<128>;
 
 template [[host_name("tr_attn_pf_flash_64")]]  [[kernel]] decltype(tr_attn_pf_flash<64>)  tr_attn_pf_flash<64>;
 template [[host_name("tr_attn_pf_flash_128")]] [[kernel]] decltype(tr_attn_pf_flash<128>) tr_attn_pf_flash<128>;

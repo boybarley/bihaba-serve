@@ -1408,3 +1408,11 @@ Sisa: decode bergambar seri, belum unggul. Batasnya kini decode M = 1 itu sendir
   sel kalah (decode 0.3B +79.8%, 1.7B +23.3%; prefill 1.7B +6.7%).
 - dev21: ambang flash prefill transformer 2048 → 1. 0.3B attention 28.9 → 6.4 ms, prefill 5365 → 7042 tok/s (+31%);
   1.7B 1386 → 1489 (+7.4%); ambang 512/128/1 sama; Prefill check 32/32 identik di semua ambang.
+- dev22: Long Bench transformer memakai decode berpipa. banding_mlx 8192: 1.7B decode 106.9 vs 99.5 (**+7.4%**, dulu
+  +0.2%), prefill 1147 vs 1111 (+3.3%); 0.3B decode 232.4 vs 198.7 (+16.9%), prefill 4532 vs 4709 (**−3.8%**).
+- dev23/dev24: `BIHABA_BENCH_PFATTR=8192`: 0.3B attention 896 ms = 50% prefill (±3.8 TFLOPS; GEMM ±6.6). Flash lama
+  membagi HD jadi 2 paruh + tukar S lewat threadgroup tiap blok 32 kunci — untuk hd64 kerja per paruh terlalu kecil.
+  `tr_attn_pf_flash_w`: 64 query/TG, tiap simdgroup 8 query × HD penuh, tanpa tukar S, lewati MMA blok kausal tertutup.
+  hd64 8k: 4533 → **4950 tok/s** (attention 896 → 744 ms), 512: 7041 → 7164; hd128 (1.7B) RUGI: 8k 1153 → 1016,
+  512: 1490 → 1465 (dugaan: register). Prefill check 32/32 identik semua.
+- dev25: kernel lebar hanya hd64 (`BIHABA_PF_W=0` kernel lama); hd128 tetap kernel lama.

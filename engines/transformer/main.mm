@@ -797,8 +797,8 @@ struct TransformerEngine {
             const char* fn = head_dim == 64 ? "tr_attn_pf_flash_64" : (head_dim == 128 ? "tr_attn_pf_flash_128" : "tr_attn_pf_flash_256");
             pso_pf_flash = make_pso(dev, lib, fn, false, bf);
             pf_flash = pso_pf_flash != nil;
-            if (head_dim == 64 || head_dim == 128)
-                pso_pf_flash_w = make_pso(dev, lib, head_dim == 64 ? "tr_attn_pf_flash_w_64" : "tr_attn_pf_flash_w_128", false, bf);
+            // dev25: hanya hd64. Terukur 8k: 0.3B (hd64) 4533 → 4950 tok/s; 1.7B (hd128) 1153 → 1016 (rugi) → hd128 kernel lama.
+            if (head_dim == 64) pso_pf_flash_w = make_pso(dev, lib, "tr_attn_pf_flash_w_64", false, bf);
             if (const char* pw = getenv("BIHABA_PF_W")) pf_w = atoi(pw) != 0;
             if (!pso_pf_flash_w) pf_w = false;
             if (const char* pf = getenv("BIHABA_PF_FLASH")) pf_flash = atoi(pf) != 0 && pso_pf_flash;
