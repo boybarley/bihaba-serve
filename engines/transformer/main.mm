@@ -1664,7 +1664,7 @@ int main(int argc, char** argv) {
                 const double m = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
                 if (m < ms1) { ms1 = m; gpu_sum = gs; }
             }
-            printf("▸ Live Decode Bench (Greedy M=1):      %d toks in %.1f ms => %.1f tok/s\n", bench_toks, ms1, bench_toks * 1000.0 / ms1);
+            if (!eng.pipe) printf("▸ Live Decode Bench (Greedy M=1):      %d toks in %.1f ms => %.1f tok/s\n", bench_toks, ms1, bench_toks * 1000.0 / ms1);
             if (eng.pipe) {   // 1.8.4.dev18: greedy berpipa vs loop biasa (token dibandingkan), terbaik dari 3
                 std::vector<int32_t> ref, got;
                 eng.reset_states(); tok = 9707;
@@ -1684,8 +1684,13 @@ int main(int argc, char** argv) {
                     msp = std::min(msp, m);
                 }
                 int same = 0; while (same < int(ref.size()) && same < int(got.size()) && ref[same] == got[same]) ++same;
-                printf("▸ Live Decode Berpipa (Greedy M=1):    %d toks in %.1f ms => %.1f tok/s (%+.1f%% vs biasa, identik %d/%d)\n",
-                       bench_toks, msp, bench_toks * 1000.0 / msp, 100.0 * (ms1 / msp - 1.0), same, int(ref.size()));
+                // 1.8.4.dev19: jalur produksi greedy = berpipa → baris "Live Decode Bench" (dibaca uji/banding) memakainya,
+                // HANYA bila tokennya identik dengan loop biasa; bila tidak, angka loop biasa + peringatan.
+                const bool ok = same == int(ref.size()) && int(got.size()) == int(ref.size());
+                const double msb = ok ? msp : ms1;
+                printf("▸ Live Decode Bench (Greedy M=1):      %d toks in %.1f ms => %.1f tok/s (%s; tanpa pipa %.1f tok/s, identik %d/%d)\n",
+                       bench_toks, msb, bench_toks * 1000.0 / msb, ok ? "berpipa" : "PIPA BEDA → loop biasa",
+                       bench_toks * 1000.0 / ms1, same, int(ref.size()));
             }
 
             {   // Roofline: seberapa dekat decode M=1 ke batas fisik bandwidth memori

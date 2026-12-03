@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (1.8.4.dev16)
+## Unreleased (1.8.4.dev19)
 All 5 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the baseline.
 
 ### Cheaper speculative verification (dense 4-bit)
@@ -13,6 +13,9 @@ Verifying a 1-token draft (2 rows) used to cost 1.93× a normal decode step on t
 | Whole step (n2) | 33.6 ms (1.93×) | 27.2 ms (1.55×) |
 
 The 3-row cost is now measured instead of interpolated. MoE keeps the old path. `BIHABA_W16M=0` restores it for dense models.
+
+### Pipelined greedy decode (transformer engine)
+For Qwen3/Llama models, greedy decode now submits step N+1 before step N finishes. The next step reads the previous token straight from GPU memory, so the GPU no longer idles while the CPU reads the token and encodes the next step. Output is identical (128/128 tokens): 0.3B 417 → 510 tok/s (+22%), 1.7B 154 → 164 tok/s (+6.6%). It applies only to greedy decoding without repetition penalty. `BIHABA_PIPE=0` disables it. Qwen3.5 models keep the old loop, because their recurrent DeltaNet state cannot be rolled back after the extra step.
 
 ### Faster greedy token selection (both engines)
 The final argmax scanned the whole vocabulary (248K entries on Qwen3.5) with a single threadgroup, i.e. one GPU core. It now runs in two stages across about 60 threadgroups, with the same tie-breaking, so the chosen token is identical. Decode: 9B 57.4 → 58.5 tok/s, 0.3B 403 → 419, 1.7B 150 → 153, MoE 107 → 110. `BIHABA_ARGMAX2=0` restores the old kernel.

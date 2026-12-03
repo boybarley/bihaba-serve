@@ -1388,3 +1388,17 @@ Sisa: decode bergambar seri, belum unggul. Batasnya kini decode M = 1 itu sendir
   thread) + `topk64_p2` (putar ulang daftar chunk berurutan dengan aturan sisipan yang sama, lalu sisa kernel lama apa
   adanya) → identik termasuk seri dan flag. Kedua engine; `BIHABA_TOPK2=0` kernel lama. A/B `BIHABA_TOPK2_AB=1`
   (9B, seed 42, M = 1): 55.96 → 56.67 tok/s (+1.3%), identik 128/128. uji_semua LULUS identik.
+
+### 37.5 1.8.4.dev17–dev19: batas atas fusi, lalu decode greedy berpipa (engine transformer)
+- dev17 `BIHABA_BENCH_OVERHEAD=1` (g): barrier tepat sesudah kelompok dilewati (output salah; hanya waktu). 9B: norm
+  0.37 ms (2%), qmv 0.53 (3%), swiglu 0.18, lainnya ≤ 0.07. Biaya barrier 2.3 ms tersebar ±5.5 µs/barrier. Fusi norm ke
+  proyeksi butuh reduksi ulang per threadgroup (FFN ±3000 TG × 8 KB) → untung habis. **Rute fusi ditutup.**
+- Celah CPU–GPU (wall − GPU): 9B 0.52 ms (3%), 0.3B 0.42 dari 2.70 ms (15%), 1.7B 0.44 dari 6.41 (7%).
+- qwen35 TIDAK dipipakan: langkah ekstra saat EOS memperbarui state DeltaNet di tempat (tak bisa dimundurkan) →
+  bentrok dengan snap_end; commit tertunda ala spekulasi menambah ±48 MB/token.
+- dev18 (transformer): embedding membaca token dari keluaran argmax langkah sebelumnya (`b_ring`, 2 slot); langkah N+1
+  dikirim sebelum N selesai. Saat EOS/max/cancel langkah yang berjalan dibuang (hanya KV di luar cached_ids). Bila
+  spekulasi punya draf: langkah berjalan diselesaikan, lalu loop biasa. Hanya greedy tanpa rep penalty; `BIHABA_PIPE=0`.
+  Live Decode: 0.3B 417 → **510 tok/s (+22%)**, 1.7B 154 → **164 (+6.6%)**, identik 128/128. uji_semua LULUS identik.
+- dev19: baris "Live Decode Bench" (dibaca uji_semua/banding_mlx) memakai jalur berpipa bila tokennya identik
+  (selain itu angka loop biasa + "PIPA BEDA"); angka tanpa pipa tetap dicetak. Baseline uji kelas transformer naik.
