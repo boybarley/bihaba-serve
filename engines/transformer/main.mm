@@ -308,7 +308,9 @@ struct TransformerEngine {
     // 1.8.2.dev6: attention prefill flash kausal (M > MAX_M, pos + M ≥ pf_min). BIHABA_PF_FLASH=0/1, BIHABA_PF_FLASH_MIN.
     id<MTLComputePipelineState> pso_pf_flash = nil;
     bool pf_flash = false;
-    int pf_min = 2048;
+    // 1.8.4.dev21: ambang 2048 → 1 (semua chunk prefill M > MAX_M). 0.3B (hd64) 512 tok: attention 28.9 → 6.4 ms,
+    // prefill 5365 → 7042 tok/s; 1.7B (hd128) 1386 → 1489; ambang 512/128/1 sama; greedy 32/32 identik.
+    int pf_min = 1;
     id<MTLBuffer> b_part_ml = nil, b_part_o = nil;
     int attn_split_min = 1024;
     static constexpr int ATTN_MAX_BLK = 32;

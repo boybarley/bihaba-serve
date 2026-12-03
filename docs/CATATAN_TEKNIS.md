@@ -1402,3 +1402,9 @@ Sisa: decode bergambar seri, belum unggul. Batasnya kini decode M = 1 itu sendir
   Live Decode: 0.3B 417 → **510 tok/s (+22%)**, 1.7B 154 → **164 (+6.6%)**, identik 128/128. uji_semua LULUS identik.
 - dev19: baris "Live Decode Bench" (dibaca uji_semua/banding_mlx) memakai jalur berpipa bila tokennya identik
   (selain itu angka loop biasa + "PIPA BEDA"); angka tanpa pipa tetap dicetak. Baseline uji kelas transformer naik.
+- dev20: `BIHABA_BENCH_PFATTR=1` (transformer) — atribusi prefill 512 token per kelompok. 0.3B (28L, dim 896, hd64):
+  total 96 ms = 5333 tok/s; proyeksi 34.9, swiglu 29.7, **attention 29.3 ms (30%)** — jalur attention prefill lama,
+  karena flash hanya aktif bila pos + M ≥ 2048. banding_mlx 512: prefill 0.3B 5370 vs MLX 5743 (−6.5%), satu-satunya
+  sel kalah (decode 0.3B +79.8%, 1.7B +23.3%; prefill 1.7B +6.7%).
+- dev21: ambang flash prefill transformer 2048 → 1. 0.3B attention 28.9 → 6.4 ms, prefill 5365 → 7042 tok/s (+31%);
+  1.7B 1386 → 1489 (+7.4%); ambang 512/128/1 sama; Prefill check 32/32 identik di semua ambang.
