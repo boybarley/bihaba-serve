@@ -523,6 +523,8 @@ struct Qwen35Engine {
     id<MTLBuffer> b_uniq_cnt=nil, b_uniq_e=nil, b_grp_cnt=nil, b_grp_slots=nil;
     id<MTLBuffer> b_sh_h=nil, b_sh_out=nil, b_moe_h=nil, b_moe_out=nil, b_dense_h=nil;
     id<MTLBuffer> b_logits=nil, b_out_tok=nil, b_top64_ids=nil, b_top64_vals=nil, b_top64_flag=nil;
+    // 1.8.4.dev15: argmax dua tahap (BIHABA_ARGMAX2=0 → argmax_full satu threadgroup)
+    id<MTLComputePipelineState> pso_am1=nil, pso_am2=nil; id<MTLBuffer> b_am_v=nil, b_am_i=nil; int am_chunks = 0; bool argmax2 = true;
 
     std::vector<id<MTLBuffer>> conv_states, dn_states, k_caches, v_caches;
     std::vector<id<MTLBuffer>> conv_hist, dn_hist_k, dn_hist_d, dn_hist_dec;
@@ -1123,6 +1125,9 @@ struct Qwen35Engine {
         pso_dn_pf_gate    = make_pso(dev, lib, "deltanet_pf_gate", false, bf);
         if (const char* dv = getenv("BIHABA_DN_SCAN")) dn_scan = atoi(dv) != 0;
         pso_argmax        = make_pso(dev, lib, "argmax_full",             false, bf);
+        pso_am1           = make_pso(dev, lib, "argmax_p1",               false, bf);
+        pso_am2           = make_pso(dev, lib, "argmax_p2",               false, bf);
+        if (const char* av = getenv("BIHABA_ARGMAX2")) argmax2 = atoi(av) != 0;
         pso_bw            = make_pso(dev, lib, "bw_probe",                false, bf);
         pso_attn_split    = make_pso(dev, lib, "attn_split_256",          false, bf);
         pso_attn_split_g  = make_pso(dev, lib, "attn_split_g2_256",       false, bf);
@@ -1297,6 +1302,9 @@ struct Qwen35Engine {
         b_dense_h   = mkbuf(MAX_P * std::max(dense_inter, 64) * 2);
         b_logits     = mkbuf(MAX_M * vocab * 2);
         b_out_tok    = mkbuf(MAX_M * sizeof(int32_t));
+        am_chunks    = (vocab + 4095) / 4096;   // = ARGMAX_CH di kernels.metal
+        b_am_v       = mkbuf(size_t(MAX_M) * size_t(am_chunks) * 256 * sizeof(float));
+        b_am_i       = mkbuf(size_t(MAX_M) * size_t(am_chunks) * 256 * sizeof(int32_t));
         b_top64_ids  = mkbuf(MAX_M * 64 * sizeof(int32_t));
         b_top64_vals = mkbuf(MAX_M * 64 * sizeof(float));
         b_top64_flag = mkbuf(MAX_M * sizeof(int32_t));
@@ -2027,6 +2035,16 @@ struct Qwen35Engine {
                 [e setBuffer:b_top64_vals offset:0 atIndex:2];
                 [e setBytes:&vocab length:sizeof(vocab) atIndex:3];
                 [e setBuffer:b_top64_flag offset:0 atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(HM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else if (argmax2 && pso_am1 && pso_am2 && b_am_v && HM <= MAX_M && am_chunks > 1) {
+                set_pso(e, pso_am1);
+                [e setBuffer:b_logits offset:0 atIndex:0]; [e setBuffer:b_am_v offset:0 atIndex:1];
+                [e setBuffer:b_am_i offset:0 atIndex:2]; [e setBytes:&vocab length:sizeof(vocab) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake(am_chunks, HM, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(e);
+                set_pso(e, pso_am2);
+                [e setBuffer:b_am_v offset:0 atIndex:0]; [e setBuffer:b_am_i offset:0 atIndex:1];
+                [e setBuffer:b_out_tok offset:0 atIndex:2]; [e setBytes:&am_chunks length:sizeof(am_chunks) atIndex:3];
                 [e dispatchThreadgroups:MTLSizeMake(HM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 set_pso(e, pso_argmax);

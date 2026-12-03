@@ -2406,6 +2406,53 @@ kernel void argmax_full(
     }
 }
 
+// ─── 1.8.4.dev15: argmax dua tahap (argmax_full = 1 threadgroup per baris → 248K logit dipindai satu core, ±150 µs).
+// Tahap 1: grid (C, M), chunk ARGMAX_CH logit; thread t memindai i ≡ t (mod 256) di chunk-nya (urutan naik, ">" ketat)
+// → (nilai, indeks) per (chunk, t). Tahap 2: thread t menggabungkan chunk 0..C−1 berurutan dengan ">" ketat → sama persis
+// dengan b1/idx1 thread t di argmax_full; reduksi simdgroup/antar-simdgroup disalin apa adanya → token identik (termasuk seri).
+constant constexpr int ARGMAX_CH = 4096;   // kelipatan 256
+kernel void argmax_p1(
+    device const half* logits [[buffer(0)]], device float* pv [[buffer(1)]], device int* pi [[buffer(2)]],
+    constant int& V [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]])
+{
+    const int c = int(tg.x), m = int(tg.y), C = int(ntg.x);
+    const device half* row = logits + ulong(m) * ulong(V);
+    float b1 = -1e30f; int idx1 = 0;
+    const int i1 = min(V, (c + 1) * ARGMAX_CH);
+    for (int i = c * ARGMAX_CH + int(tid); i < i1; i += 256) {
+        const float v = float(row[i]);
+        if (v > b1) { b1 = v; idx1 = i; }
+    }
+    const ulong o = (ulong(m) * ulong(C) + ulong(c)) * 256 + tid;
+    pv[o] = b1; pi[o] = idx1;
+}
+kernel void argmax_p2(
+    device const float* pv [[buffer(0)]], device const int* pi [[buffer(1)]], device int* out_tok [[buffer(2)]],
+    constant int& C [[buffer(3)]],
+    uint tg_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int m = int(tg_x);
+    float b1 = -1e30f; int idx1 = 0;
+    for (int c = 0; c < C; ++c) {
+        const ulong o = (ulong(m) * ulong(C) + ulong(c)) * 256 + tid;
+        const float v = pv[o];
+        if (v > b1) { b1 = v; idx1 = pi[o]; }
+    }
+    threadgroup float sm_b1[8]; threadgroup int sm_id[8];
+    float sg_max = simd_max(b1);
+    int win_lane = simd_min((b1 == sg_max) ? int(lane) : 32);
+    int win_id = simd_broadcast(idx1, ushort(win_lane));
+    if (lane == 0) { sm_b1[sg] = sg_max; sm_id[sg] = win_id; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float fb = -1e30f; int fid = 0;
+        for (int s = 0; s < 8; ++s) if (sm_b1[s] > fb) { fb = sm_b1[s]; fid = sm_id[s]; }
+        out_tok[m] = fid;
+    }
+}
+
 // Top-64 tersortir yang DIJAMIN exact:
 //  1) tiap thread menyimpan top-8 dari bagiannya + nilai terbesar yang ia buang (ev_max);
 //  2) tiap simdgroup memilih top-64 dari 256 kandidatnya; 3) simdgroup 0 memilih top-64 dari 512;
