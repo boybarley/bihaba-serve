@@ -454,7 +454,7 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_sw1w = nil, pso_dn_in4_m1w = nil, pso_full_qkv4_m1w = nil;
     // 1.8.4.dev4: w16 untuk M = 2..3 (verifikasi spekulatif), per baris identik bit dengan M = 1; BIHABA_W16M=1 (uji)
     id<MTLComputePipelineState> pso_qmv_w16m[4] = {nil, nil, nil, nil}, pso_qmv_w16m_add[4] = {nil, nil, nil, nil}, pso_sw_w16m[4] = {nil, nil, nil, nil};
-    bool w16m = false, w16m_diag = false; int w16m_r4_n = 65536, w16m_swrows = 4;
+    bool w16m = false, w16m_diag = false, w16m3 = true;   // dev12: BIHABA_W16M3=0 → M=3 jalur lama int w16m_r4_n = 65536, w16m_swrows = 4;
     id<MTLComputePipelineState> pso_qmv_w16m4[4] = {nil, nil, nil, nil}, pso_qmv_w16m4_add[4] = {nil, nil, nil, nil};
     bool w16_fused = true;
     static bool w16_ok(const QTensor& t) { return t.bits == 4 && (t.K % 32) == 0 && (t.w % 16) == 0 && t.gs_shift >= 5; }
@@ -473,7 +473,7 @@ struct Qwen35Engine {
     bool gemm64 = true;
     id<MTLComputePipelineState> pso_conv1d_m1=nil, pso_conv1d_spec=nil;
     id<MTLComputePipelineState> pso_dn_m1=nil, pso_dn_spec=nil;
-    id<MTLComputePipelineState> pso_dn_m1w=nil; bool dn_m1w = true;   // 1.8.4.dev11: 1024 thread/head (BIHABA_DN_W=0 → 256)
+    id<MTLComputePipelineState> pso_dn_m1w=nil; bool dn_m1w = true; int dn_m1w_max = 0;   // 1.8.4.dev11: 1024 thread/head (BIHABA_DN_W=0 → 256)
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa256=nil;
     // 1.8.1.dev2: attention prefill ber-ubin (flash kausal MMA) untuk M > MAX_M; BIHABA_PF_FLASH=1 (uji, kebijakan B)
@@ -1173,6 +1173,7 @@ struct Qwen35Engine {
         pso_conv1d_spec   = make_pso(dev, lib, "deltanet_conv1d_silu_spec",false,bf);
         pso_dn_m1         = make_pso(dev, lib, "deltanet_recurrent_m1",   false, bf);
         pso_dn_m1w        = make_pso(dev, lib, "deltanet_recurrent_m1_w", false, bf);
+        dn_m1w_max = pso_dn_m1w ? int(pso_dn_m1w.maxTotalThreadsPerThreadgroup) : 0;
         if (pso_dn_m1w && pso_dn_m1w.maxTotalThreadsPerThreadgroup < 1024) pso_dn_m1w = nil;
         if (const char* v = getenv("BIHABA_DN_W")) dn_m1w = atoi(v) != 0;
         pso_dn_spec       = make_pso(dev, lib, "deltanet_recurrent_spec", false, bf);
@@ -1230,7 +1231,8 @@ struct Qwen35Engine {
                           }
                           w16m = !is_moe;   // dev9: default untuk kelas dense (MoE tetap jalur lama, seperti w16_fused)
                           if (const char* wm = getenv("BIHABA_W16M")) w16m = atoi(wm) != 0;
-                          if (const char* wd = getenv("BIHABA_W16M_DIAG")) w16m_diag = atoi(wd) != 0; }
+                          if (const char* wd = getenv("BIHABA_W16M_DIAG")) w16m_diag = atoi(wd) != 0;
+                          if (const char* w3 = getenv("BIHABA_W16M3")) w16m3 = atoi(w3) != 0; }
             pso_qmvm[b]     = make_pso(dev, lib, qmvm_n[i], false, bf);
             pso_qmvm_add[b] = make_pso(dev, lib, qmvm_n[i], true,  bf);
             pso_sw[b]       = make_pso(dev, lib, sw_n[i],   false, bf);
@@ -1559,7 +1561,7 @@ struct Qwen35Engine {
             pso = pso_mm[qt.bits][M > MAX_M ? 1 : 0][add_res ? 1 : 0];
             rows_per_tg = (M > MAX_M) ? 64 : 32;
             if (M > MAX_M && gemm64 && qt.bits == 4 && pso_mm64[0]) g64 = true, pso = pso_mm64[add_res ? 1 : 0];
-        } else if (w16m && (M == 2 || M == 3) && qt.bits == 4 && qmv_var == 1 && pso_qmv_w16m[M] && w16_ok(qt)) {
+        } else if (w16m && (M == 2 || (M == 3 && w16m3)) && qt.bits == 4 && qmv_var == 1 && pso_qmv_w16m[M] && w16_ok(qt)) {
             const bool r4 = qt.N >= w16m_r4_n && pso_qmv_w16m4[M];
             pso = r4 ? (add_res ? pso_qmv_w16m4_add[M] : pso_qmv_w16m4[M]) : (add_res ? pso_qmv_w16m_add[M] : pso_qmv_w16m[M]);
             rows_per_tg = r4 ? 16 : 8;   // 4 sg × R baris
@@ -1594,7 +1596,7 @@ struct Qwen35Engine {
         id<MTLComputePipelineState> pso = use_mma
             ? pso_swm[gp.bits][M > MAX_M ? 1 : 0]
             : ((M == 1 && w16_fused && pso_sw1w && w16_ok(gp) && w16_ok(up)) ? pso_sw1w
-            : ((w16m && (M == 2 || M == 3) && w16_fused && gp.bits == 4 && pso_sw_w16m[M] && w16_ok(gp) && w16_ok(up)) ? pso_sw_w16m[M]
+            : ((w16m && (M == 2 || (M == 3 && w16m3)) && w16_fused && gp.bits == 4 && pso_sw_w16m[M] && w16_ok(gp) && w16_ok(up)) ? pso_sw_w16m[M]
             : ((M == 1 && use_sw1 && pso_sw1[gp.bits]) ? pso_sw1[gp.bits] : pso_sw[gp.bits])));
         int rows_per_tg = use_mma ? (M > MAX_M ? 64 : 32) : 4;
         if (!use_mma && pso == pso_sw_w16m[M < 4 ? M : 0] && M >= 2) rows_per_tg = w16m_swrows;
@@ -2613,6 +2615,16 @@ struct Qwen35Engine {
                t_dn2, t_fa2, is_moe ? "MoE(256-Exp)" : "Dense-FFN", t_ff2, vocab / 1000, t_hd2, t_dn2 + t_fa2 + t_ff2 + t_hd2);
         printf("   M=8 (3D-MMA) : DeltaNet=%.2fms | FullAttn-256=%.2fms | %s=%.2fms | Head(%dK)=%.2fms  (sum=%.2fms)\n",
                t_dn8, t_fa8, is_moe ? "MoE(256-Exp)" : "Dense-FFN", t_ff8, vocab / 1000, t_hd8, t_dn8 + t_fa8 + t_ff8 + t_hd8);
+        {   // dev12: status kernel DeltaNet M=1 lebar + atribusi M=3
+            double t_dn3 = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) if (layers[l].type==0) enc_layer_attn(e, 3, l, 128); });
+            double t_fa3 = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) if (layers[l].type==1) enc_layer_attn(e, 3, l, 128); });
+            double t_ff3 = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) enc_layer_ffn(e, 3, l); });
+            double t_hd3 = tm([&](id<MTLComputeCommandEncoder> e){ enc_qmv(e, 3, b_xn, lm_head, b_logits, false); });
+            printf("   M=3 (Verify) : DeltaNet=%.2fms | FullAttn-256=%.2fms | %s=%.2fms | Head(%dK)=%.2fms  (sum=%.2fms)\n",
+                   t_dn3, t_fa3, is_moe ? "MoE(256-Exp)" : "Dense-FFN", t_ff3, vocab / 1000, t_hd3, t_dn3 + t_fa3 + t_ff3 + t_hd3);
+            printf("   DeltaNet M=1 lebar: %s (maxThreads PSO %d, BIHABA_DN_W=%d)\n",
+                   (dn_m1w && pso_dn_m1w) ? "AKTIF 1024" : "tidak aktif (256)", dn_m1w_max, int(dn_m1w));
+        }
         printf("▸ Zero-Copy Speculative Chunked Step Latency (M=1..8):\n   ");
         for (int m : {1, 2, 3, 4, 6, 8}) {
             printf("n%d=%.2fms(%.2f×, ceil %.0f tok/s)  ", m, cost[m], cost[m] / cost[1], m * 1000.0 / cost[m]);
