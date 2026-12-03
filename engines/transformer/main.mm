@@ -1594,7 +1594,16 @@ int main(int argc, char** argv) {
                     eng.prefill_range(lp, 0, lp.size(), lpos, true, false, &t, nullptr, nullptr);
                     const double pf = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - a).count();
                     const auto b = std::chrono::high_resolution_clock::now();
-                    for (int i = 0; i < bench_toks; ++i) { eng.run_step_m(&t, 1, lpos, &t, true, rpl); lpos++; }
+                    if (eng.pipe && !rep_active(rpl)) {   // 1.8.4.dev22: jalur produksi greedy = berpipa (dev18)
+                        int slot = 0; const int32_t t0k = t;
+                        eng.pipe_submit(&t0k, 0, lpos, slot);
+                        for (int i = 0; i < bench_toks; ++i) {
+                            if (i + 1 < bench_toks) eng.pipe_submit(nullptr, slot, lpos + 1, slot ^ 1);
+                            t = eng.pipe_wait(slot); lpos++; slot ^= 1;
+                        }
+                    } else {
+                        for (int i = 0; i < bench_toks; ++i) { eng.run_step_m(&t, 1, lpos, &t, true, rpl); lpos++; }
+                    }
                     const double dc = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - b).count();
                     printf("▸ Long Bench @%d: prefill %.1f ms => %.0f tok/s | decode %d toks in %.1f ms => %.1f tok/s\n",
                            L, pf, L * 1000.0 / pf, bench_toks, dc, bench_toks * 1000.0 / dc);
