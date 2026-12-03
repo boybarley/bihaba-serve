@@ -1757,7 +1757,9 @@ int main(int argc, char** argv) {
             if (const char* pa = getenv("BIHABA_BENCH_PFATTR"); pa && atoi(pa) > 0) {
                 // 1.8.4.dev20: atribusi prefill 512 token (chunk aktif) per kelompok kernel — mencari sel prefill 0.3B
                 // yang kalah dari MLX (−6.5%). Mode instrumen sama dengan decode overhead (output salah; hanya waktu).
-                std::vector<int32_t> pp(512);
+                // dev23: BIHABA_BENCH_PFATTR=L → panjang L (≥ 2 = token; 1 = 512); L ≤ max_seq − 16
+                const int PL = std::max(16, std::min(atoi(pa) > 1 ? atoi(pa) : 512, eng.max_seq - 16));
+                std::vector<int32_t> pp(static_cast<size_t>(PL));
                 for (size_t i = 0; i < pp.size(); ++i) pp[i] = int32_t((i * 7919u + 13u) % uint32_t(std::min(eng.vocab, 150000)));
                 auto run = [&](int mode) {
                     double best = 1e30;
@@ -1781,8 +1783,8 @@ int main(int argc, char** argv) {
                     for (int g = 0; g < G_N; ++g) ng[g] = eng.n_disp_grp[g];
                     eng.reset_states(); }
                 const double ta = run(0), tb = run(1), te = run(3);
-                printf("▸ Atribusi prefill (512 tok, chunk %d, %dL dim %d): total %.2f ms = %.0f tok/s | kernel kosong %.2f ms | tanpa barrier %.2f ms\n",
-                       eng.prefill_chunk, eng.n_layers, eng.dim, ta, 512 * 1000.0 / ta, tb, te);
+                printf("▸ Atribusi prefill (%d tok, chunk %d, %dL dim %d, hd %d): total %.2f ms = %.0f tok/s | kernel kosong %.2f ms | tanpa barrier %.2f ms\n",
+                       PL, eng.prefill_chunk, eng.n_layers, eng.dim, eng.head_dim, ta, PL * 1000.0 / ta, tb, te);
                 for (int g = 0; g < G_N; ++g) {
                     if (ng[g] == 0) continue;
                     eng.ovh_grp = g; const double tf = run(4); eng.ovh_grp = -1;
