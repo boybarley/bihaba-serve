@@ -1368,3 +1368,19 @@ Hasil dev10: cek_decode_jalur gambar #1 draf 0/1, 56.1 tok/s (dev3: 0/7, 54.3); 
 (56.1–57.2 vs 56.7–57.3). banding_vision: 448² decode **56 / 56** (dulu 55 / 56–57), 1024×768 **55 / 55**;
 ViT 181 / 192 dan 749 / 796 ms; TTFT 949 / 1323 dan 3348 / 3699 ms. uji_semua LULUS identik.
 Sisa: decode bergambar seri, belum unggul. Batasnya kini decode M = 1 itu sendiri (±56.8 tok/s, sama dengan teks).
+
+### 37.4 1.8.4.dev11–dev15: atribusi decode M = 1 dan argmax dua tahap
+- dev11 (dibuang di dev14): rekurensi DeltaNet M = 1 dengan 1024 thread/head. Aktif (maxThreads PSO 1024), DeltaNet
+  tetap 4.30 ms → bukan terikat latensi. Atribusi (bawah) menunjukkan seluruh kelompok deltanet hanya 0.42 ms.
+- dev12–dev14: X-Ray baris M = 3. w16m M = 3 2× lebih lambat di SEMUA komponen (n3 79.6 vs 42.7 ms jalur lama;
+  Head 13.2 vs 5.3, FFN 46 vs 24); `_Pragma("unroll")` tidak menolong (dugaan: tekanan register). M = 3 default jalur lama
+  (`BIHABA_W16M3=1` untuk uji). Efek samping unroll di M = 2: FFN 13.68 → 13.33 ms, n2 26.45 ms (identik bit).
+- `BIHABA_BENCH_OVERHEAD=1` (9B, decode M = 1): GPU 16.95 ms, wall 17.46; barrier (259/langkah, termasuk drain) 2.32 ms
+  = 14%; proyeksi qmv 7.60, swiglu 5.89, lm_head 1.70, deltanet 0.42, norm 0.32, attention/rope ≈ 0, "lainnya" 0.30
+  (embedding + argmax_full). Per kernel GEMV kita ≥ MLX (`BIHABA_BENCH_KERNELS=1` vs `bench_mlx_kernels.py`).
+- dev15: `argmax_full` memindai 248K logit dengan SATU threadgroup. `argmax_p1` (chunk 4096, grid C × M) + `argmax_p2`
+  menyalin pemetaan thread (i ≡ t mod 256), ">" ketat berurutan dan reduksi akhir → token identik termasuk seri.
+  Kedua engine; `BIHABA_ARGMAX2=0` kernel lama. 9B: GPU 16.91 → 16.60 ms, Live Decode 57.4 → 58.5 tok/s.
+  uji_semua LULUS identik: 0.3B 403 → 419, 1.7B 150 → 153, MoE 107 → 110, vision decode 56.4 → 58.0.
+- Berikutnya: biaya barrier (14%) → fusi (norm ke proyeksi sesudahnya); jalur sampling `topk_logits_64` juga satu
+  threadgroup per baris (dipakai chat non-greedy) → kandidat dua tahap.
