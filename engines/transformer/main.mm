@@ -1743,6 +1743,41 @@ int main(int argc, char** argv) {
                 }
             }
 
+            if (const char* pa = getenv("BIHABA_BENCH_PFATTR"); pa && atoi(pa) > 0) {
+                // 1.8.4.dev20: atribusi prefill 512 token (chunk aktif) per kelompok kernel — mencari sel prefill 0.3B
+                // yang kalah dari MLX (−6.5%). Mode instrumen sama dengan decode overhead (output salah; hanya waktu).
+                std::vector<int32_t> pp(512);
+                for (size_t i = 0; i < pp.size(); ++i) pp[i] = int32_t((i * 7919u + 13u) % uint32_t(std::min(eng.vocab, 150000)));
+                auto run = [&](int mode) {
+                    double best = 1e30;
+                    for (int it = 0; it < 3; ++it) {
+                        eng.reset_states(); int pos = 0; int32_t o = 0;
+                        eng.ovh_mode = mode;
+                        const auto a0 = std::chrono::high_resolution_clock::now();
+                        eng.prefill_range(pp, 0, pp.size(), pos, true, false, &o, nullptr, nullptr);
+                        best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - a0).count());
+                        eng.ovh_mode = 0;
+                    }
+                    eng.reset_states();
+                    return best;
+                };
+                long ng[G_N] = {0};
+                {   for (int g = 0; g < G_N; ++g) eng.n_disp_grp[g] = 0;
+                    eng.reset_states(); int pos = 0; int32_t o = 0;
+                    eng.ovh_count = true;
+                    eng.prefill_range(pp, 0, pp.size(), pos, true, false, &o, nullptr, nullptr);
+                    eng.ovh_count = false;
+                    for (int g = 0; g < G_N; ++g) ng[g] = eng.n_disp_grp[g];
+                    eng.reset_states(); }
+                const double ta = run(0), tb = run(1), te = run(3);
+                printf("▸ Atribusi prefill (512 tok, chunk %d, %dL dim %d): total %.2f ms = %.0f tok/s | kernel kosong %.2f ms | tanpa barrier %.2f ms\n",
+                       eng.prefill_chunk, eng.n_layers, eng.dim, ta, 512 * 1000.0 / ta, tb, te);
+                for (int g = 0; g < G_N; ++g) {
+                    if (ng[g] == 0) continue;
+                    eng.ovh_grp = g; const double tf = run(4); eng.ovh_grp = -1;
+                    printf("       %-13s %4ld disp : %7.2f ms (%3.0f%%)\n", G_NAMES[g], ng[g], ta - tf, 100.0 * (ta - tf) / ta);
+                }
+            }
             {   // Prefill A/B: chunk 8 (perilaku lama) vs chunk aktif, 512 token
                 std::vector<int32_t> pp(512);
                 for (size_t i = 0; i < pp.size(); ++i) pp[i] = int32_t((i * 7919u + 13u) % uint32_t(std::min(eng.vocab, 150000)));
