@@ -525,6 +525,8 @@ struct Qwen35Engine {
     id<MTLBuffer> b_logits=nil, b_out_tok=nil, b_top64_ids=nil, b_top64_vals=nil, b_top64_flag=nil;
     // 1.8.4.dev15: argmax dua tahap (BIHABA_ARGMAX2=0 → argmax_full satu threadgroup)
     id<MTLComputePipelineState> pso_am1=nil, pso_am2=nil; id<MTLBuffer> b_am_v=nil, b_am_i=nil; int am_chunks = 0; bool argmax2 = true;
+    // 1.8.4.dev16: top-64 dua tahap untuk sampling (BIHABA_TOPK2=0 → topk_logits_64 satu threadgroup)
+    id<MTLComputePipelineState> pso_tk1=nil, pso_tk2=nil; id<MTLBuffer> b_tk_v=nil, b_tk_i=nil, b_tk_ev=nil; int tk_chunks = 0; bool topk2 = true;
 
     std::vector<id<MTLBuffer>> conv_states, dn_states, k_caches, v_caches;
     std::vector<id<MTLBuffer>> conv_hist, dn_hist_k, dn_hist_d, dn_hist_dec;
@@ -1128,6 +1130,9 @@ struct Qwen35Engine {
         pso_am1           = make_pso(dev, lib, "argmax_p1",               false, bf);
         pso_am2           = make_pso(dev, lib, "argmax_p2",               false, bf);
         if (const char* av = getenv("BIHABA_ARGMAX2")) argmax2 = atoi(av) != 0;
+        pso_tk1           = make_pso(dev, lib, "topk64_p1",               false, bf);
+        pso_tk2           = make_pso(dev, lib, "topk64_p2",               false, bf);
+        if (const char* tv = getenv("BIHABA_TOPK2")) topk2 = atoi(tv) != 0;
         pso_bw            = make_pso(dev, lib, "bw_probe",                false, bf);
         pso_attn_split    = make_pso(dev, lib, "attn_split_256",          false, bf);
         pso_attn_split_g  = make_pso(dev, lib, "attn_split_g2_256",       false, bf);
@@ -1305,6 +1310,10 @@ struct Qwen35Engine {
         am_chunks    = (vocab + 4095) / 4096;   // = ARGMAX_CH di kernels.metal
         b_am_v       = mkbuf(size_t(MAX_M) * size_t(am_chunks) * 256 * sizeof(float));
         b_am_i       = mkbuf(size_t(MAX_M) * size_t(am_chunks) * 256 * sizeof(int32_t));
+        tk_chunks    = (vocab + 8191) / 8192;   // = TOPK_CH di kernels.metal
+        b_tk_v       = mkbuf(size_t(MAX_M) * size_t(tk_chunks) * 8 * 256 * sizeof(float));
+        b_tk_i       = mkbuf(size_t(MAX_M) * size_t(tk_chunks) * 8 * 256 * sizeof(int32_t));
+        b_tk_ev      = mkbuf(size_t(MAX_M) * size_t(tk_chunks) * 256 * sizeof(float));
         b_top64_ids  = mkbuf(MAX_M * 64 * sizeof(int32_t));
         b_top64_vals = mkbuf(MAX_M * 64 * sizeof(float));
         b_top64_flag = mkbuf(MAX_M * sizeof(int32_t));
@@ -2029,13 +2038,27 @@ struct Qwen35Engine {
                 bar(e);
             }
             if (want_top64) {
-                set_pso(e, pso_topk64);
-                [e setBuffer:b_logits offset:0 atIndex:0];
-                [e setBuffer:b_top64_ids offset:0 atIndex:1];
-                [e setBuffer:b_top64_vals offset:0 atIndex:2];
-                [e setBytes:&vocab length:sizeof(vocab) atIndex:3];
-                [e setBuffer:b_top64_flag offset:0 atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake(HM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (topk2 && pso_tk1 && pso_tk2 && b_tk_v && HM <= MAX_M && tk_chunks > 1) {
+                    set_pso(e, pso_tk1);
+                    [e setBuffer:b_logits offset:0 atIndex:0]; [e setBuffer:b_tk_v offset:0 atIndex:1];
+                    [e setBuffer:b_tk_i offset:0 atIndex:2];   [e setBuffer:b_tk_ev offset:0 atIndex:3];
+                    [e setBytes:&vocab length:sizeof(vocab) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(tk_chunks, HM, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    bar(e);
+                    set_pso(e, pso_tk2);
+                    [e setBuffer:b_tk_v offset:0 atIndex:0]; [e setBuffer:b_tk_i offset:0 atIndex:1]; [e setBuffer:b_tk_ev offset:0 atIndex:2];
+                    [e setBuffer:b_top64_ids offset:0 atIndex:3]; [e setBuffer:b_top64_vals offset:0 atIndex:4];
+                    [e setBytes:&tk_chunks length:sizeof(tk_chunks) atIndex:5]; [e setBuffer:b_top64_flag offset:0 atIndex:6];
+                    [e dispatchThreadgroups:MTLSizeMake(HM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    set_pso(e, pso_topk64);
+                    [e setBuffer:b_logits offset:0 atIndex:0];
+                    [e setBuffer:b_top64_ids offset:0 atIndex:1];
+                    [e setBuffer:b_top64_vals offset:0 atIndex:2];
+                    [e setBytes:&vocab length:sizeof(vocab) atIndex:3];
+                    [e setBuffer:b_top64_flag offset:0 atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(HM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
             } else if (argmax2 && pso_am1 && pso_am2 && b_am_v && HM <= MAX_M && am_chunks > 1) {
                 set_pso(e, pso_am1);
                 [e setBuffer:b_logits offset:0 atIndex:0]; [e setBuffer:b_am_v offset:0 atIndex:1];
@@ -3352,6 +3375,24 @@ int main(int argc, char** argv) {
             printf("▸ Multi-User Baked-Prefix + Sampling:     %d toks in %.1f ms => %.1f tok/s (prefill=%.1f ms vs cold %.1f ms, reused=%d/%zu toks, snap=%.1f MB)\n",
                    n_u2, gu2.decode_ms, n_u2 * 1000.0 / std::max(gu2.decode_ms, 0.01),
                    gu2.prefill_ms, gs.prefill_ms, gu2.reused, prompt_user2.size(), eng.ram_snap.bytes() / 1e6);
+            if (const char* tv = getenv("BIHABA_TOPK2_AB"); tv && atoi(tv) > 0) {   // dev16: sampling seed 42, top-64 1 vs 2 tahap
+                std::vector<int32_t> seq[2]; double tps[2] = {0, 0};
+                const bool sv = eng.topk2;
+                for (int v = 0; v < 2; ++v) {
+                    eng.topk2 = (v == 1); double best = 0;
+                    for (int r = 0; r < 2; ++r) {
+                        SpecStats g = generate_adaptive(eng, prompt_user2, sys_len, bench_toks, 0, sc_samp, cost, false, true);
+                        const int n = std::max(0, int(g.tokens.size()) - 1);
+                        best = std::max(best, n * 1000.0 / std::max(g.decode_ms, 0.01)); seq[v] = g.tokens;
+                    }
+                    tps[v] = best;
+                }
+                eng.topk2 = sv;
+                int same = 0; const int lim2 = int(std::min(seq[0].size(), seq[1].size()));
+                while (same < lim2 && seq[0][same] == seq[1][same]) ++same;
+                printf("▸ Sampling A/B top-64 (seed 42, M=1, terbaik dari 2): 1 tahap %.2f | 2 tahap %.2f tok/s (%+.1f%%, identik %d/%d)\n",
+                       tps[0], tps[1], 100.0 * (tps[1] / std::max(tps[0], 1e-9) - 1.0), same, lim2);
+            }
             return 0;
         }
 

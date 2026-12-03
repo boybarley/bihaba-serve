@@ -1628,6 +1628,85 @@ kernel void topk_logits_64(
     }
 }
 
+// ─── 1.8.4.dev16: top-64 dua tahap (topk_logits_64 = 1 threadgroup per baris untuk seluruh vocab).
+// Tahap 1: grid (C, M), chunk TOPK_CH; thread t menjalankan sisipan top-8 yang SAMA atas i ≡ t (mod 256) di chunk-nya
+// → 8 (nilai, indeks) terurut + ev (maks yang dibuang). Tahap 2: thread t memutar ulang daftar chunk 0..C−1 berurutan
+// dengan aturan sisipan yang sama (masuk bila > bv[7] ketat; seri tetap urutan indeks naik) dan ev = maks semua ev chunk
+// + yang dibuang saat putar ulang → bv/bi/ev_max identik dengan satu-tahap; sisa kernel disalin apa adanya → hasil identik.
+constant constexpr int TOPK_CH = 8192;   // kelipatan 256
+inline void topk8_insert(thread float* bv, thread int* bi, thread float& ev_max, const float v, const int i) {
+    if (v > bv[7]) {
+        ev_max = max(ev_max, bv[7]);
+        int j = 7;
+        while (j > 0 && bv[j - 1] < v) { bv[j] = bv[j - 1]; bi[j] = bi[j - 1]; --j; }
+        bv[j] = v; bi[j] = i;
+    } else {
+        ev_max = max(ev_max, v);
+    }
+}
+kernel void topk64_p1(
+    device const half* logits [[buffer(0)]], device float* pv [[buffer(1)]], device int* pi [[buffer(2)]],
+    device float* pev [[buffer(3)]], constant int& V [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]])
+{
+    const int c = int(tg.x), m = int(tg.y), C = int(ntg.x);
+    const device half* row = logits + ulong(m) * ulong(V);
+    float bv[8]; int bi[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) { bv[j] = -1e30f; bi[j] = 0; }
+    float ev_max = -1e30f;
+    const int i1 = min(V, (c + 1) * TOPK_CH);
+    for (int i = c * TOPK_CH + int(tid); i < i1; i += 256) topk8_insert(bv, bi, ev_max, float(row[i]), i);
+    const ulong base = ulong(m) * ulong(C) + ulong(c);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) { const ulong o = (base * 8 + ulong(j)) * 256 + tid; pv[o] = bv[j]; pi[o] = bi[j]; }
+    pev[base * 256 + tid] = ev_max;
+}
+kernel void topk64_p2(
+    device const float* pv [[buffer(0)]], device const int* pi [[buffer(1)]], device const float* pev [[buffer(2)]],
+    device int*        out_ids  [[buffer(3)]],
+    device float*      out_vals [[buffer(4)]],
+    constant int&      C        [[buffer(5)]],
+    device int*        out_flag [[buffer(6)]],
+    uint tg_x [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const int m = int(tg_x);
+    float bv[8]; int bi[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) { bv[j] = -1e30f; bi[j] = 0; }
+    float ev_max = -1e30f;
+    for (int c = 0; c < C; ++c) {
+        const ulong base = ulong(m) * ulong(C) + ulong(c);
+        for (int j = 0; j < 8; ++j) { const ulong o = (base * 8 + ulong(j)) * 256 + tid; topk8_insert(bv, bi, ev_max, pv[o], pi[o]); }
+        ev_max = max(ev_max, pev[base * 256 + tid]);
+    }
+    threadgroup float s_v[512]; threadgroup int s_i[512];
+    threadgroup float s_ev[8];
+    threadgroup float f_v[64]; threadgroup int f_i[64];   // threadgroup hanya boleh di scope kernel
+    sg_select_top64(bv, bi, 8, s_v + int(sg) * 64, s_i + int(sg) * 64, lane);
+    const float sg_ev = simd_max(ev_max);
+    if (lane == 0) s_ev[sg] = sg_ev;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+        float lv[16]; int li[16];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) { lv[j] = s_v[int(lane) + j * 32]; li[j] = s_i[int(lane) + j * 32]; }
+        sg_select_top64(lv, li, 16, f_v, f_i, lane);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float ev_all = -1e30f;
+        for (int s = 0; s < 8; ++s) ev_all = max(ev_all, s_ev[s]);
+        if (lane == 0) out_flag[m] = (ev_all > f_v[63]) ? 1 : 0;
+        for (int k = int(lane); k < 64; k += 32) {
+            out_ids[m * 64 + k]  = f_i[k];
+            out_vals[m * 64 + k] = f_v[k];
+        }
+    }
+}
+
 // ─────────────────────── Probe bandwidth: baca buffer besar sekali, ukur GB/s nyata ───────────────────────
 kernel void bw_probe(device const float4* src [[buffer(0)]], device float* out [[buffer(1)]],
                      constant uint& n4 [[buffer(2)]],
