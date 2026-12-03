@@ -1578,9 +1578,7 @@ inline void deltanet_recurrent_m1_impl(
     }
 }
 
-// dev11: rekurensi DeltaNet M=1 dengan NSG simdgroup per head. NSG=8 (256 thread) = kernel lama;
-// NSG=32 (1024 thread): 4 baris state per simdgroup (dulu 16) → 4× lebih banyak pemuatan memori bersamaan.
-// Hitungan per baris dan reduksi norm (sm_ss[0..3]) sama → identik bit.
+// Rekurensi DeltaNet M=1 (template NSG; dev11 mencoba NSG=32/1024 thread: aktif, tanpa untung → hanya NSG=8).
 #define DECL_DN_M1(NAME, NSG) \
 kernel void NAME( \
     device const half* qkv [[buffer(0)]], device const half* z_buf [[buffer(1)]], \
@@ -1596,7 +1594,6 @@ kernel void NAME( \
                                     tg_x, tid, sg, lane, q_s, k_s, y_s, sm_ss); \
 }
 DECL_DN_M1(deltanet_recurrent_m1, 8)
-DECL_DN_M1(deltanet_recurrent_m1_w, 32)
 
 kernel void deltanet_recurrent_spec(
     device const half* qkv [[buffer(0)]], device const half* z_buf [[buffer(1)]],
@@ -2704,8 +2701,8 @@ struct Deq4w { half2 d[16]; };
 inline void deq_4bit_uint4(const uint4 wv, const half2 hs, const half2 hb, thread Deq4w& o) {
     const half2 c1024 = half2(1024.0h);
     const uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
-    for (int j = 0; j < 4; ++j)
-        for (int t = 0; t < 4; ++t)
+    _Pragma("unroll") for (int j = 0; j < 4; ++j)
+        _Pragma("unroll") for (int t = 0; t < 4; ++t)
             o.d[j * 4 + t] = fma(hs, as_type<half2>(((ws[j] >> (4 * t)) & 0x000F000Fu) | 0x64006400u) - c1024, hb);
 }
 inline float dot_deq_word(thread const Deq4w& q, const int j, const device half4* xp) {
@@ -2724,7 +2721,7 @@ inline float dot_deq_uint4(thread const Deq4w& q, const device half4* xp) {
 // bobot → lalu lintas x 8× bobot di M=2). Aritmetika per (baris bobot, baris input) tetap = dot_4bit_word → identik bit.
 inline float dot_deq_reg(thread const Deq4w& q, thread const half4* xv) {
     float s = 0.0f;
-    for (int j = 0; j < 4; ++j) {
+    _Pragma("unroll") for (int j = 0; j < 4; ++j) {
         const half4 lo = xv[2 * j], hi = xv[2 * j + 1];
         half2 acc = half2(lo.x, hi.x) * q.d[j * 4 + 0];
         acc = fma(half2(lo.y, hi.y), q.d[j * 4 + 1], acc);
@@ -2743,26 +2740,26 @@ inline void qmv_4b_w16m_impl(device const half* x, device const uint32_t* w, dev
     if (row0 >= N) return;
     const ulong kw = ulong(K >> 3), kg = ulong(K >> gsh);
     int rr[R]; float acc[R][MM];
-    for (int r = 0; r < R; ++r) { rr[r] = min(row0 + r, N - 1); for (int m = 0; m < MM; ++m) acc[r][m] = 0.0f; }
+    _Pragma("unroll") for (int r = 0; r < R; ++r) { rr[r] = min(row0 + r, N - 1); _Pragma("unroll") for (int m = 0; m < MM; ++m) acc[r][m] = 0.0f; }
     for (int k0 = 0; k0 < K; k0 += 1024) {
         const int gk = k0 + int(lane) * 32;
         if (gk >= K) break;
         const int wi = gk >> 3, g = gk >> gsh;
         half4 xv[MM][8];
-        for (int m = 0; m < MM; ++m) {
+        _Pragma("unroll") for (int m = 0; m < MM; ++m) {
             const device half4* xp = (const device half4*)(x + ulong(m) * ulong(K) + ulong(gk));
-            for (int i = 0; i < 8; ++i) xv[m][i] = xp[i];
+            _Pragma("unroll") for (int i = 0; i < 8; ++i) xv[m][i] = xp[i];
         }
-        for (int r = 0; r < R; ++r) {
+        _Pragma("unroll") for (int r = 0; r < R; ++r) {
             const uint4 wv = *((const device uint4*)(w + ulong(rr[r]) * kw + ulong(wi)));
             const half2 hs = half2(load_sb_h(scales, ulong(rr[r]) * kg + ulong(g)));
             const half2 hb = half2(load_sb_h(biases, ulong(rr[r]) * kg + ulong(g)));
             Deq4w q; deq_4bit_uint4(wv, hs, hb, q);
-            for (int m = 0; m < MM; ++m) acc[r][m] += dot_deq_reg(q, xv[m]);
+            _Pragma("unroll") for (int m = 0; m < MM; ++m) acc[r][m] += dot_deq_reg(q, xv[m]);
         }
     }
-    for (int r = 0; r < R; ++r) {
-        for (int m = 0; m < MM; ++m) {
+    _Pragma("unroll") for (int r = 0; r < R; ++r) {
+        _Pragma("unroll") for (int m = 0; m < MM; ++m) {
             const float v = simd_sum(acc[r][m]);
             if (lane == 0 && row0 + r < N) {
                 device half* o = out + ulong(m) * ulong(N) + ulong(row0 + r);
@@ -2795,28 +2792,28 @@ inline void dense_swiglu_4b_w16m_impl(device const half* x,
     if (row0 >= N) return;
     const ulong kw = ulong(K >> 3), kg = ulong(K >> gsh);
     int rr[R]; float ag[R][MM], au[R][MM];
-    for (int r = 0; r < R; ++r) { rr[r] = min(row0 + r, N - 1); for (int m = 0; m < MM; ++m) { ag[r][m] = 0.0f; au[r][m] = 0.0f; } }
+    _Pragma("unroll") for (int r = 0; r < R; ++r) { rr[r] = min(row0 + r, N - 1); _Pragma("unroll") for (int m = 0; m < MM; ++m) { ag[r][m] = 0.0f; au[r][m] = 0.0f; } }
     for (int k0 = 0; k0 < K; k0 += 1024) {
         const int gk = k0 + int(lane) * 32;
         if (gk >= K) break;
         const int wi = gk >> 3, g = gk >> gsh;
         half4 xv[MM][8];
-        for (int m = 0; m < MM; ++m) {
+        _Pragma("unroll") for (int m = 0; m < MM; ++m) {
             const device half4* xp = (const device half4*)(x + ulong(m) * ulong(K) + ulong(gk));
-            for (int i = 0; i < 8; ++i) xv[m][i] = xp[i];
+            _Pragma("unroll") for (int i = 0; i < 8; ++i) xv[m][i] = xp[i];
         }
-        for (int r = 0; r < R; ++r) {
+        _Pragma("unroll") for (int r = 0; r < R; ++r) {
             const ulong wo = ulong(rr[r]) * kw + ulong(wi), so = ulong(rr[r]) * kg + ulong(g);
             const uint4 gv = *((const device uint4*)(wg + wo));
             const uint4 uv = *((const device uint4*)(wu + wo));
             Deq4w qg, qu;
             deq_4bit_uint4(gv, half2(load_sb_h(sg_a, so)), half2(load_sb_h(bg_a, so)), qg);
             deq_4bit_uint4(uv, half2(load_sb_h(su_a, so)), half2(load_sb_h(bu_a, so)), qu);
-            for (int m = 0; m < MM; ++m) { ag[r][m] += dot_deq_reg(qg, xv[m]); au[r][m] += dot_deq_reg(qu, xv[m]); }
+            _Pragma("unroll") for (int m = 0; m < MM; ++m) { ag[r][m] += dot_deq_reg(qg, xv[m]); au[r][m] += dot_deq_reg(qu, xv[m]); }
         }
     }
-    for (int r = 0; r < R; ++r)
-        for (int m = 0; m < MM; ++m) {
+    _Pragma("unroll") for (int r = 0; r < R; ++r)
+        _Pragma("unroll") for (int m = 0; m < MM; ++m) {
             const float gsum = simd_sum(ag[r][m]), usum = simd_sum(au[r][m]);
             if (lane == 0 && row0 + r < N) out[ulong(m) * ulong(N) + ulong(row0 + r)] = half((gsum / (1.0f + exp(-gsum))) * usum);
         }
@@ -2845,7 +2842,7 @@ inline void dense_swiglu_4b_w16m_nx_impl(device const half* x,
     if (row >= N) return;
     const ulong kw = ulong(K >> 3), wo = ulong(row) * kw, kg = ulong(K >> gsh), so = ulong(row) * kg;
     float ag[MM], au[MM];
-    for (int m = 0; m < MM; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+    _Pragma("unroll") for (int m = 0; m < MM; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
     for (int k0 = 0; k0 < K; k0 += 1024) {
         const int gk = k0 + int(lane) * 32;
         if (gk >= K) break;
@@ -2855,13 +2852,13 @@ inline void dense_swiglu_4b_w16m_nx_impl(device const half* x,
         Deq4w qg, qu;
         deq_4bit_uint4(gv, half2(load_sb_h(sg_a, so + g)), half2(load_sb_h(bg_a, so + g)), qg);
         deq_4bit_uint4(uv, half2(load_sb_h(su_a, so + g)), half2(load_sb_h(bu_a, so + g)), qu);
-        for (int m = 0; m < MM; ++m) {
+        _Pragma("unroll") for (int m = 0; m < MM; ++m) {
             const device half4* xp = (const device half4*)(x + ulong(m) * ulong(K) + ulong(gk));
             ag[m] += dot_deq_uint4(qg, xp);
             au[m] += dot_deq_uint4(qu, xp);
         }
     }
-    for (int m = 0; m < MM; ++m) {
+    _Pragma("unroll") for (int m = 0; m < MM; ++m) {
         const float gsum = simd_sum(ag[m]), usum = simd_sum(au[m]);
         if (lane == 0) out[ulong(m) * ulong(N) + ulong(row)] = half((gsum / (1.0f + exp(-gsum))) * usum);
     }

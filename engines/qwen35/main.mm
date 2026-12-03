@@ -474,7 +474,6 @@ struct Qwen35Engine {
     bool gemm64 = true;
     id<MTLComputePipelineState> pso_conv1d_m1=nil, pso_conv1d_spec=nil;
     id<MTLComputePipelineState> pso_dn_m1=nil, pso_dn_spec=nil;
-    id<MTLComputePipelineState> pso_dn_m1w=nil; bool dn_m1w = true; int dn_m1w_max = 0;   // 1.8.4.dev11: 1024 thread/head (BIHABA_DN_W=0 → 256)
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa256=nil;
     // 1.8.1.dev2: attention prefill ber-ubin (flash kausal MMA) untuk M > MAX_M; BIHABA_PF_FLASH=1 (uji, kebijakan B)
@@ -1173,10 +1172,6 @@ struct Qwen35Engine {
         pso_conv1d_m1     = make_pso(dev, lib, "deltanet_conv1d_silu_m1", false, bf);
         pso_conv1d_spec   = make_pso(dev, lib, "deltanet_conv1d_silu_spec",false,bf);
         pso_dn_m1         = make_pso(dev, lib, "deltanet_recurrent_m1",   false, bf);
-        pso_dn_m1w        = make_pso(dev, lib, "deltanet_recurrent_m1_w", false, bf);
-        dn_m1w_max = pso_dn_m1w ? int(pso_dn_m1w.maxTotalThreadsPerThreadgroup) : 0;
-        if (pso_dn_m1w && pso_dn_m1w.maxTotalThreadsPerThreadgroup < 1024) pso_dn_m1w = nil;
-        if (const char* v = getenv("BIHABA_DN_W")) dn_m1w = atoi(v) != 0;
         pso_dn_spec       = make_pso(dev, lib, "deltanet_recurrent_spec", false, bf);
         pso_commit_conv   = make_pso(dev, lib, "deltanet_commit_conv1d",  false, bf);
         pso_commit_dn     = make_pso(dev, lib, "deltanet_commit_state",   false, bf);
@@ -1731,14 +1726,13 @@ struct Qwen35Engine {
                 [e setBytes:&dp length:sizeof(dp) atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake(lin_vh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else if (M == 1 || prefill) {
-                const bool dnw = M == 1 && dn_m1w && pso_dn_m1w && lin_khd <= 128 && lin_vhd <= 128;
-                set_pso(e, (M == 1 ? (dnw ? pso_dn_m1w : pso_dn_m1) : pso_dn_prefill));
+                set_pso(e, (M == 1 ? pso_dn_m1 : pso_dn_prefill));
                 [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:b_z offset:0 atIndex:1];
                 [e setBuffer:b_a offset:0 atIndex:2];   [e setBuffer:b_b offset:0 atIndex:3];
                 [e setBuffer:L.A_log.buf offset:L.A_log.off atIndex:4]; [e setBuffer:L.dt_bias.buf offset:L.dt_bias.off atIndex:5];
                 [e setBuffer:L.dn_norm.buf offset:L.dn_norm.off atIndex:6]; [e setBuffer:dn_states[l] offset:0 atIndex:7];
                 [e setBuffer:b_dn_out offset:0 atIndex:8]; [e setBytes:&dp length:sizeof(dp) atIndex:9];
-                [e dispatchThreadgroups:MTLSizeMake(lin_vh, 1, 1) threadsPerThreadgroup:MTLSizeMake(dnw ? 1024 : 256, 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake(lin_vh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 set_pso(e, pso_dn_spec);
                 [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:b_z offset:0 atIndex:1];
@@ -2616,15 +2610,13 @@ struct Qwen35Engine {
                t_dn2, t_fa2, is_moe ? "MoE(256-Exp)" : "Dense-FFN", t_ff2, vocab / 1000, t_hd2, t_dn2 + t_fa2 + t_ff2 + t_hd2);
         printf("   M=8 (3D-MMA) : DeltaNet=%.2fms | FullAttn-256=%.2fms | %s=%.2fms | Head(%dK)=%.2fms  (sum=%.2fms)\n",
                t_dn8, t_fa8, is_moe ? "MoE(256-Exp)" : "Dense-FFN", t_ff8, vocab / 1000, t_hd8, t_dn8 + t_fa8 + t_ff8 + t_hd8);
-        {   // dev12: status kernel DeltaNet M=1 lebar + atribusi M=3
+        {   // dev12: atribusi M=3
             double t_dn3 = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) if (layers[l].type==0) enc_layer_attn(e, 3, l, 128); });
             double t_fa3 = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) if (layers[l].type==1) enc_layer_attn(e, 3, l, 128); });
             double t_ff3 = tm([&](id<MTLComputeCommandEncoder> e){ for (int l=0;l<n_layers;++l) enc_layer_ffn(e, 3, l); });
             double t_hd3 = tm([&](id<MTLComputeCommandEncoder> e){ enc_qmv(e, 3, b_xn, lm_head, b_logits, false); });
             printf("   M=3 (Verify) : DeltaNet=%.2fms | FullAttn-256=%.2fms | %s=%.2fms | Head(%dK)=%.2fms  (sum=%.2fms)\n",
                    t_dn3, t_fa3, is_moe ? "MoE(256-Exp)" : "Dense-FFN", t_ff3, vocab / 1000, t_hd3, t_dn3 + t_fa3 + t_ff3 + t_hd3);
-            printf("   DeltaNet M=1 lebar: %s (maxThreads PSO %d, BIHABA_DN_W=%d)\n",
-                   (dn_m1w && pso_dn_m1w) ? "AKTIF 1024" : "tidak aktif (256)", dn_m1w_max, int(dn_m1w));
         }
         printf("▸ Zero-Copy Speculative Chunked Step Latency (M=1..8):\n   ");
         for (int m : {1, 2, 3, 4, 6, 8}) {
