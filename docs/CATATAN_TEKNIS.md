@@ -1384,3 +1384,7 @@ Sisa: decode bergambar seri, belum unggul. Batasnya kini decode M = 1 itu sendir
   uji_semua LULUS identik: 0.3B 403 → 419, 1.7B 150 → 153, MoE 107 → 110, vision decode 56.4 → 58.0.
 - Berikutnya: biaya barrier (14%) → fusi (norm ke proyeksi sesudahnya); jalur sampling `topk_logits_64` juga satu
   threadgroup per baris (dipakai chat non-greedy) → kandidat dua tahap.
+- dev16: `topk_logits_64` (sampling) juga satu threadgroup per baris. `topk64_p1` (chunk 8192: sisipan top-8 + ev per
+  thread) + `topk64_p2` (putar ulang daftar chunk berurutan dengan aturan sisipan yang sama, lalu sisa kernel lama apa
+  adanya) → identik termasuk seri dan flag. Kedua engine; `BIHABA_TOPK2=0` kernel lama. A/B `BIHABA_TOPK2_AB=1`
+  (9B, seed 42, M = 1): 55.96 → 56.67 tok/s (+1.3%), identik 128/128. uji_semua LULUS identik.

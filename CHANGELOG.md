@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (1.8.4.dev15)
+## Unreleased (1.8.4.dev16)
 All 5 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the baseline.
 
 ### Cheaper speculative verification (dense 4-bit)
@@ -16,6 +16,9 @@ The 3-row cost is now measured instead of interpolated. MoE keeps the old path. 
 
 ### Faster greedy token selection (both engines)
 The final argmax scanned the whole vocabulary (248K entries on Qwen3.5) with a single threadgroup, i.e. one GPU core. It now runs in two stages across about 60 threadgroups, with the same tie-breaking, so the chosen token is identical. Decode: 9B 57.4 → 58.5 tok/s, 0.3B 403 → 419, 1.7B 150 → 153, MoE 107 → 110. `BIHABA_ARGMAX2=0` restores the old kernel.
+
+### Faster top-64 sampling (both engines)
+The top-64 selection used for temperature sampling had the same single-threadgroup scan. It now also runs in two stages and replays the same top-8 insertion rule, so the result is identical, ties and the CPU-fallback flag included. Seeded sampling on the 9B: 55.96 → 56.67 tok/s, identical 128/128 tokens. `BIHABA_TOPK2=0` restores the old kernel.
 
 ### Cautious first speculation attempt
 A draft order with no evidence in the current process is first tried with at most 2 draft tokens instead of 7, so a wrong first guess costs about 10–13 ms instead of 37 ms (`BIHABA_SPEC_EXPLORE_K`). Image-conversation decode through the server now ties mlx-vlm: 448² 56 / 56 tok/s (was 55 / 56–57), 1024×768 55 / 55.
