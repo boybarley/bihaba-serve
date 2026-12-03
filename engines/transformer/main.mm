@@ -307,6 +307,7 @@ struct TransformerEngine {
     bool split_g = true;
     // 1.8.2.dev6: attention prefill flash kausal (M > MAX_M, pos + M ≥ pf_min). BIHABA_PF_FLASH=0/1, BIHABA_PF_FLASH_MIN.
     id<MTLComputePipelineState> pso_pf_flash = nil;
+    id<MTLComputePipelineState> pso_pf_flash_w = nil; bool pf_w = true;   // 1.8.4.dev24: 64 query/TG, HD penuh (hd 64/128); BIHABA_PF_W=0
     bool pf_flash = false;
     // 1.8.4.dev21: ambang 2048 → 1 (semua chunk prefill M > MAX_M). 0.3B (hd64) 512 tok: attention 28.9 → 6.4 ms,
     // prefill 5365 → 7042 tok/s; 1.7B (hd128) 1386 → 1489; ambang 512/128/1 sama; greedy 32/32 identik.
@@ -796,6 +797,10 @@ struct TransformerEngine {
             const char* fn = head_dim == 64 ? "tr_attn_pf_flash_64" : (head_dim == 128 ? "tr_attn_pf_flash_128" : "tr_attn_pf_flash_256");
             pso_pf_flash = make_pso(dev, lib, fn, false, bf);
             pf_flash = pso_pf_flash != nil;
+            if (head_dim == 64 || head_dim == 128)
+                pso_pf_flash_w = make_pso(dev, lib, head_dim == 64 ? "tr_attn_pf_flash_w_64" : "tr_attn_pf_flash_w_128", false, bf);
+            if (const char* pw = getenv("BIHABA_PF_W")) pf_w = atoi(pw) != 0;
+            if (!pso_pf_flash_w) pf_w = false;
             if (const char* pf = getenv("BIHABA_PF_FLASH")) pf_flash = atoi(pf) != 0 && pso_pf_flash;
             if (const char* pm = getenv("BIHABA_PF_FLASH_MIN")) pf_min = std::max(0, atoi(pm));
         }
@@ -1081,11 +1086,12 @@ struct TransformerEngine {
             bar(e);
         } else if (pf_flash && M > MAX_M && pos + M >= pf_min) {
             TrGQAParams gp{M, n_heads, n_kv_heads, pos, max_seq};
-            set_pso(e, pso_pf_flash);
+            set_pso(e, pf_w ? pso_pf_flash_w : pso_pf_flash);
             [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:k_caches[l] offset:0 atIndex:1];
             [e setBuffer:v_caches[l] offset:0 atIndex:2]; [e setBuffer:b_att offset:0 atIndex:3];
             [e setBytes:&gp length:sizeof(gp) atIndex:4];
-            [e dispatchThreadgroups:MTLSizeMake((M + 31) / 32, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            const int qtile = pf_w ? 64 : 32;
+            [e dispatchThreadgroups:MTLSizeMake((M + qtile - 1) / qtile, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             bar(e);
         } else {
             TrGQAParams gp{M, n_heads, n_kv_heads, pos, max_seq};
