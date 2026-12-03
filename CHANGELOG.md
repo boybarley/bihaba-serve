@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased (1.8.4.dev10)
+All 5 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the baseline.
+
+### Cheaper speculative verification (dense 4-bit)
+Verifying a 1-token draft (2 rows) used to cost 1.93× a normal decode step on the 9B model, because 2–3 rows went through an old multi-row kernel that reloaded the input for every weight row. New 2–3-row kernels read each weight once and keep the input rows in registers. The arithmetic per row matches the 1-row decode kernel, so verification is bit-identical to plain decode.
+
+| 9B, 2 rows | Before | Now |
+|---|---|---|
+| LM head | 3.99 ms | 2.71 ms |
+| Dense FFN | 18.8 ms | 13.9 ms |
+| Whole step (n2) | 33.6 ms (1.93×) | 27.2 ms (1.55×) |
+
+The 3-row cost is now measured instead of interpolated. MoE keeps the old path. `BIHABA_W16M=0` restores it for dense models.
+
+### Cautious first speculation attempt
+A draft order with no evidence in the current process is first tried with at most 2 draft tokens instead of 7, so a wrong first guess costs about 10–13 ms instead of 37 ms (`BIHABA_SPEC_EXPLORE_K`). Image-conversation decode through the server now ties mlx-vlm: 448² 56 / 56 tok/s (was 55 / 56–57), 1024×768 55 / 55.
+
 ## v1.8.3
 All 5 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the baseline, and the vision encoder output stays bit-identical (cosine vs mlx-vlm 0.999937).
 

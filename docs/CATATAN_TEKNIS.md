@@ -1339,3 +1339,32 @@ Satu penolakan: α orde 3 = (0 + 3.4) / (1 + 4) = 0.68 < ambang k = 7 (±0.71: e
 → dicoba lagi setelah 1 permintaan.
 
 ### 37.2 1.8.4.dev3: peluruhan ×0.95 per permintaan (±30 permintaan sebelum mencoba lagi setelah satu penolakan)
+
+### 37.3 1.8.4.dev4–dev10: verifikasi M = 2..3 murah (w16m) + percobaan spekulasi pertama k ≤ 2
+Tabel biaya 9B: n2 33.7 ms = 1.93 × n1. 4-bit memakai MMA mulai M = 4; M = 2..3 lewat `qmv_4b_m` lama.
+X-Ray `--profile` kini punya baris M = 2 (dev5). **Catatan cara ukur:** `make` menghasilkan `build/bihaba-qwen35`;
+`$B/bihaba-qwen35` + `BIHABA_SHADER_DIR=$B` adalah binary stabil terpasang. Dua putaran ukur dev4/dev5 tidak sah karena itu.
+
+| M = 2 (ms)        | lama  | dev4 (bobot sekali) | dev6 (+dequant sekali) | dev7 (x di register) | dev9 (default) |
+|---|---|---|---|---|---|
+| Head (248K)       | 3.99  | 3.92 | 3.92 | 2.87 (R2) / 2.71 (R4) | 2.71 (R4, N ≥ 65536) |
+| Dense-FFN         | 18.8  | 15.65 | 15.6 | 16.0 (SwiGLU hoist R1) / 18.7 (R2) | 13.7–14.0 (SwiGLU tanpa hoist + down hoist) |
+| DeltaNet          | 7.9   | 7.97 | 7.94 | 7.63 | 7.54–7.65 |
+| **n2**            | 33.6  | 30.4 | 30.4 | 29.5 | **27.1–27.4 (1.55 × n1)** |
+
+- Pembatas M = 2 bukan bobot, bukan ALU (dequant sekali tidak berpengaruh), melainkan lalu lintas x: dulu x dimuat ulang
+  per baris bobot (M = 2, R = 2 → 8 B x per 1 B bobot). x dimuat sekali per iterasi ke register → Head −32%.
+- SwiGLU: hoist x merugi (dua blok dequant + x di register → occupancy turun); bentuk dev6 tetap dipakai.
+- Aritmetika per (baris bobot, baris input) sama dengan kernel M = 1 → verifikasi identik bit dengan decode biasa;
+  uji_semua dev9 LULUS identik semua kelas. Default kelas dense 4-bit; MoE tetap jalur lama (seperti w16_fused).
+  `BIHABA_W16M=0` jalur lama, `BIHABA_W16M_QR=2|4`, `BIHABA_W16M_SW=0|1|2`, `BIHABA_W16M_DIAG=1`.
+- n3 kini diukur langsung (dulu interpolasi n2–n4, terlalu pesimis untuk draf 2 token).
+
+dev10: orde tanpa bukti (A + R < 1) dicoba dulu dengan k ≤ 2 (`BIHABA_SPEC_EXPLORE_K`, default 2). Prior 0.85 dulu
+langsung memilih k = 7 (gagal = ±37 ms); kini gagal = ±10–13 ms; bila diterima, langkah berikutnya memakai k penuh.
+Spec bench sintetis 141 → 138 tok/s (7.94 → 7.47 tok/step: satu langkah awal k = 2), masih di rentang uji.
+
+Hasil dev10: cek_decode_jalur gambar #1 draf 0/1, 56.1 tok/s (dev3: 0/7, 54.3); semua run max_spec 7 = max_spec 0
+(56.1–57.2 vs 56.7–57.3). banding_vision: 448² decode **56 / 56** (dulu 55 / 56–57), 1024×768 **55 / 55**;
+ViT 181 / 192 dan 749 / 796 ms; TTFT 949 / 1323 dan 3348 / 3699 ms. uji_semua LULUS identik.
+Sisa: decode bergambar seri, belum unggul. Batasnya kini decode M = 1 itu sendiri (±56.8 tok/s, sama dengan teks).
