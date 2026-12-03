@@ -1512,20 +1512,20 @@ kernel void deltanet_conv1d_silu_spec(
     }
 }
 
-kernel void deltanet_recurrent_m1(
-    device const half* qkv [[buffer(0)]], device const half* z_buf [[buffer(1)]],
-    device const half* a_buf [[buffer(2)]], device const half* b_buf [[buffer(3)]],
-    device const float* A_log [[buffer(4)]], device const float* dt_bias [[buffer(5)]],
-    device const half* norm_w [[buffer(6)]], device float* S_state [[buffer(7)]],
-    device half* out [[buffer(8)]], constant DeltaNetParams& p [[buffer(9)]],
-    uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+template <int NSG>
+inline void deltanet_recurrent_m1_impl(
+    device const half* qkv, device const half* z_buf,
+    device const half* a_buf, device const half* b_buf,
+    device const float* A_log, device const float* dt_bias,
+    device const half* norm_w, device float* S_state,
+    device half* out, constant DeltaNetParams& p,
+    uint tg_x, uint tid, uint sg, uint lane, threadgroup float* q_s, threadgroup float* k_s, threadgroup float* y_s,
+    threadgroup float* sm_ss)
 {
     const int hv = int(tg_x);
     if (hv >= p.n_vh) return;
     const int rep = p.n_vh / p.n_kh, hk = hv / rep, k_dim = p.n_kh * p.k_hd;
 
-    threadgroup float q_s[128], k_s[128], y_s[128], sm_ss[8];
 
     const device half* q_ptr = qkv + hk * p.k_hd;
     const device half* k_ptr = qkv + k_dim + hk * p.k_hd;
@@ -1555,7 +1555,7 @@ kernel void deltanet_recurrent_m1(
     device float4* S_head = (device float4*)(S_state + ulong(hv) * ulong(p.v_hd * p.k_hd));
     const int stride4 = p.k_hd >> 2;
 
-    for (int vi = int(sg); vi < p.v_hd; vi += 8) {
+    for (int vi = int(sg); vi < p.v_hd; vi += NSG) {
         device float4* s_row = S_head + vi * stride4;
         float4 sv = s_row[lane] * decay;
         const float v_pred = simd_sum(dot(sv, k_vec));
@@ -1577,6 +1577,26 @@ kernel void deltanet_recurrent_m1(
         out[hv * p.v_hd + int(tid)] = half((yv_t * y_inv * float(norm_w[tid])) * (zv / (1.0f + exp(-zv))));
     }
 }
+
+// dev11: rekurensi DeltaNet M=1 dengan NSG simdgroup per head. NSG=8 (256 thread) = kernel lama;
+// NSG=32 (1024 thread): 4 baris state per simdgroup (dulu 16) → 4× lebih banyak pemuatan memori bersamaan.
+// Hitungan per baris dan reduksi norm (sm_ss[0..3]) sama → identik bit.
+#define DECL_DN_M1(NAME, NSG) \
+kernel void NAME( \
+    device const half* qkv [[buffer(0)]], device const half* z_buf [[buffer(1)]], \
+    device const half* a_buf [[buffer(2)]], device const half* b_buf [[buffer(3)]], \
+    device const float* A_log [[buffer(4)]], device const float* dt_bias [[buffer(5)]], \
+    device const half* norm_w [[buffer(6)]], device float* S_state [[buffer(7)]], \
+    device half* out [[buffer(8)]], constant DeltaNetParams& p [[buffer(9)]], \
+    uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
+{ \
+    threadgroup float q_s[128], k_s[128], y_s[128], sm_ss[NSG]; \
+    deltanet_recurrent_m1_impl<NSG>(qkv, z_buf, a_buf, b_buf, A_log, dt_bias, norm_w, S_state, out, p, \
+                                    tg_x, tid, sg, lane, q_s, k_s, y_s, sm_ss); \
+}
+DECL_DN_M1(deltanet_recurrent_m1, 8)
+DECL_DN_M1(deltanet_recurrent_m1_w, 32)
 
 kernel void deltanet_recurrent_spec(
     device const half* qkv [[buffer(0)]], device const half* z_buf [[buffer(1)]],

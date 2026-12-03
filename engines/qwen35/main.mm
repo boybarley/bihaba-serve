@@ -473,6 +473,7 @@ struct Qwen35Engine {
     bool gemm64 = true;
     id<MTLComputePipelineState> pso_conv1d_m1=nil, pso_conv1d_spec=nil;
     id<MTLComputePipelineState> pso_dn_m1=nil, pso_dn_spec=nil;
+    id<MTLComputePipelineState> pso_dn_m1w=nil; bool dn_m1w = true;   // 1.8.4.dev11: 1024 thread/head (BIHABA_DN_W=0 → 256)
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa256=nil;
     // 1.8.1.dev2: attention prefill ber-ubin (flash kausal MMA) untuk M > MAX_M; BIHABA_PF_FLASH=1 (uji, kebijakan B)
@@ -1171,6 +1172,9 @@ struct Qwen35Engine {
         pso_conv1d_m1     = make_pso(dev, lib, "deltanet_conv1d_silu_m1", false, bf);
         pso_conv1d_spec   = make_pso(dev, lib, "deltanet_conv1d_silu_spec",false,bf);
         pso_dn_m1         = make_pso(dev, lib, "deltanet_recurrent_m1",   false, bf);
+        pso_dn_m1w        = make_pso(dev, lib, "deltanet_recurrent_m1_w", false, bf);
+        if (pso_dn_m1w && pso_dn_m1w.maxTotalThreadsPerThreadgroup < 1024) pso_dn_m1w = nil;
+        if (const char* v = getenv("BIHABA_DN_W")) dn_m1w = atoi(v) != 0;
         pso_dn_spec       = make_pso(dev, lib, "deltanet_recurrent_spec", false, bf);
         pso_commit_conv   = make_pso(dev, lib, "deltanet_commit_conv1d",  false, bf);
         pso_commit_dn     = make_pso(dev, lib, "deltanet_commit_state",   false, bf);
@@ -1724,13 +1728,14 @@ struct Qwen35Engine {
                 [e setBytes:&dp length:sizeof(dp) atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake(lin_vh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else if (M == 1 || prefill) {
-                set_pso(e, (M == 1 ? pso_dn_m1 : pso_dn_prefill));
+                const bool dnw = M == 1 && dn_m1w && pso_dn_m1w && lin_khd <= 128 && lin_vhd <= 128;
+                set_pso(e, (M == 1 ? (dnw ? pso_dn_m1w : pso_dn_m1) : pso_dn_prefill));
                 [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:b_z offset:0 atIndex:1];
                 [e setBuffer:b_a offset:0 atIndex:2];   [e setBuffer:b_b offset:0 atIndex:3];
                 [e setBuffer:L.A_log.buf offset:L.A_log.off atIndex:4]; [e setBuffer:L.dt_bias.buf offset:L.dt_bias.off atIndex:5];
                 [e setBuffer:L.dn_norm.buf offset:L.dn_norm.off atIndex:6]; [e setBuffer:dn_states[l] offset:0 atIndex:7];
                 [e setBuffer:b_dn_out offset:0 atIndex:8]; [e setBytes:&dp length:sizeof(dp) atIndex:9];
-                [e dispatchThreadgroups:MTLSizeMake(lin_vh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake(lin_vh, 1, 1) threadsPerThreadgroup:MTLSizeMake(dnw ? 1024 : 256, 1, 1)];
             } else {
                 set_pso(e, pso_dn_spec);
                 [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:b_z offset:0 atIndex:1];
