@@ -289,6 +289,7 @@ struct OrderAlpha {
 // tiap permintaan mengulang 1–2 percobaan k = 7 yang ditolak (±38 ms masing-masing): decode 64 token 54 vs 56.5 tok/s
 // (max_spec 7 vs 0, tok/step 1.00), juga untuk teks. Peluruhan ×0.95 per permintaan (dev3; ×0.8 terlalu cepat: satu penolakan → 0.68, ambang k = 7 ±0.71, setelah satu permintaan kembali 0.708) → satu percobaan gagal per ±30 permintaan; draf yang diterima menaikkan estimasi lagi.
 static OrderAlpha g_daemon_oa;
+static int g_explore_k = [] { const char* v = getenv("BIHABA_SPEC_EXPLORE_K"); return v ? std::max(1, std::min(7, atoi(v))) : 2; }();
 
 static inline uint64_t fnv1a(uint64_t h, const void* data, size_t n) {
     const uint8_t* p = (const uint8_t*)data;
@@ -2731,7 +2732,12 @@ static SpecStats generate_adaptive(
     while ((ignore_eos || !eng.is_eos(nxt)) && int(st.tokens.size()) < max_tokens && pos < eng.max_seq - 9 && !g_cancel.load(std::memory_order_relaxed)) {
         int rem = max_tokens - int(st.tokens.size());
         const int ord = (max_spec > 0) ? sfx.match_order() : 0;
-        const int kk = ord ? std::min(choose_best_k(oa.alpha(ord), cost, max_spec), rem) : 0;
+        // 1.8.4.dev10: orde tanpa bukti (A+R < 1: belum pernah dicoba di proses ini, atau sudah meluruh) → percobaan
+        // pertama dibatasi k ≤ explore_k (2). Prior 0.85 dulu langsung memilih k = 7 (n8 ±55 ms): satu tebakan gagal = ±37 ms.
+        // Dengan w16m (dev9) k = 2 hanya ±+13 ms; bila diterima, A naik dan langkah berikutnya memakai k penuh.
+        const int explore_k = g_explore_k;
+        const int kmax = (ord && oa.A[ord] + oa.R[ord] < 1.0) ? std::min(max_spec, explore_k) : max_spec;
+        const int kk = ord ? std::min(choose_best_k(oa.alpha(ord), cost, kmax), rem) : 0;
         auto draft = sfx.propose(kk);
         int M = 1 + int(draft.size());
         batch[0] = nxt;
