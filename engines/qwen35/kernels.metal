@@ -4160,26 +4160,38 @@ inline float tg_sum256(float v, threadgroup float* red, uint tid) {
     return t;
 }
 
-// grid (hc, M), TG 256: perbarui aliran s baris m, lalu RMSNorm grupnya (bobot sudah 1+w) → hn
+// Reduksi jumlah untuk TG sampai 1024 thread (32 simdgroup).
+inline float tg_sum1024(float v, threadgroup float* red, uint tid, uint ntg) {
+    v = simd_sum(v);
+    if ((tid & 31u) == 0) red[tid >> 5] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float t = 0.0f;
+    for (uint i = 0; i < (ntg + 31u) / 32u; ++i) t += red[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return t;
+}
+
+// grid (hc, M), TG ≤ 1024: perbarui aliran s baris m, lalu RMSNorm grupnya (bobot sudah 1+w) → hn
 kernel void q4_hc_in(device float* h [[buffer(0)]], device const half* y [[buffer(1)]], device const half* d [[buffer(2)]],
                      device const float* pl [[buffer(3)]], device const half* w [[buffer(4)]], device half* hn [[buffer(5)]],
-                     constant HCParams& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+                     constant HCParams& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                     uint ntg [[threads_per_threadgroup]])
 {
-    threadgroup float red[8];
+    threadgroup float red[32];
     const int s = int(tg.x), m = int(tg.y), D = p.dim;
     const ulong base = ulong(m) * ulong(p.hc * D) + ulong(s * D);
     float c = 0.0f;
     if (p.mode & 1) c = 2.0f / (1.0f + exp(-float(d[ulong(m) * ulong(p.dn) + ulong(p.lowrank + s)]) / float(p.hc)));
     float ss = 0.0f;
-    for (int i = int(tid); i < D; i += 256) {
+    for (int i = int(tid); i < D; i += int(ntg)) {
         float v = (p.mode & 2) ? float(y[ulong(m) * ulong(D) + ulong(i)]) : h[base + i];
         if (p.mode & 1) v = fma(float(y[ulong(m) * ulong(D) + ulong(i)]), c, v);
         if (p.mode & 4) v += pl[base + i];
         h[base + i] = v;
         ss = fma(v, v, ss);
     }
-    const float inv = rsqrt(tg_sum256(ss, red, tid) / float(D) + p.eps);
-    for (int i = int(tid); i < D; i += 256) hn[base + i] = half(h[base + i] * inv * float(w[s * D + i]));
+    const float inv = rsqrt(tg_sum1024(ss, red, tid, ntg) / float(D) + p.eps);
+    for (int i = int(tid); i < D; i += int(ntg)) hn[base + i] = half(h[base + i] * inv * float(w[s * D + i]));
 }
 
 // grid (lowrank, M): a = silu(d[:lr] / hc)

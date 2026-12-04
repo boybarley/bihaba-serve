@@ -1218,6 +1218,8 @@ struct Qwen35Engine {
                         (si + 1 < mapped_files.size()) ? "," : "");
             }
             fprintf(stderr, ")\n");
+            fprintf(stderr, "  [note] salinan = load lebih lama & RAM ganda; sekali jalankan: python3 scripts/align_safetensors.py %s\n",
+                    dir_path.c_str());
         }
         return true;
     }
@@ -1920,7 +1922,8 @@ struct Qwen35Engine {
         [e setBuffer:w.buf offset:w.off atIndex:4];
         [e setBuffer:b_hn offset:0 atIndex:5];
         [e setBytes:&hp length:sizeof(hp) atIndex:6];
-        [e dispatchThreadgroups:MTLSizeMake(hc_count, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        const NSUInteger nt = std::min<NSUInteger>(1024, pso_hc_in.maxTotalThreadsPerThreadgroup) & ~NSUInteger(31);
+        [e dispatchThreadgroups:MTLSizeMake(hc_count, M, 1) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
         bar(e);
     }
     // Langkah 2..4: d = W_down·hn → a = silu(d[:lr]/hc) → u = W_up·a → b_xn = mean_s σ(u_s)·hn_s ; b_x = 0
@@ -3409,6 +3412,11 @@ int main(int argc, char** argv) {
             int pos = 0; int32_t t = 0;
             auto ta = std::chrono::high_resolution_clock::now();
             eng.prefill_range(ids, 0, ids.size(), pos, true, false, &t, nullptr, nullptr);
+            const double pms_cold = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
+            // prefill kedua (warm) = kecepatan kernel; yang pertama memuat biaya pemakaian pertama (residency, page-in)
+            eng.reset_states(); pos = 0;
+            ta = std::chrono::high_resolution_clock::now();
+            eng.prefill_range(ids, 0, ids.size(), pos, true, false, &t, nullptr, nullptr);
             const double pms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
             dump5();
             std::vector<int32_t> out{t};
@@ -3421,8 +3429,8 @@ int main(int argc, char** argv) {
             }
             const double dms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tb).count();
             if (t5) fclose(t5);
-            printf("▸ ids-gen: prompt %zu token | prefill %.0f ms (%.0f tok/s) | decode %zu token %.1f tok/s\n",
-                   ids.size(), pms, 1000.0 * double(ids.size()) / std::max(pms, 0.01), out.size(),
+            printf("▸ ids-gen: prompt %zu token | prefill %.0f ms (%.0f tok/s; cold %.0f ms) | decode %zu token %.1f tok/s\n",
+                   ids.size(), pms, 1000.0 * double(ids.size()) / std::max(pms, 0.01), pms_cold, out.size(),
                    out.size() > 1 ? 1000.0 * double(out.size() - 1) / dms : 0.0);
             printf("▸ ids-gen ids:");
             for (int32_t v : out) printf(" %d", v);
