@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased (1.8.5.dev6)
+### Speech-to-text, first stage: Qwen3-ASR in the transformer engine
+- Audio encoder (AuT) in Metal: log-mel features on the CPU through Accelerate, a convolution stem built from im2col and the existing GEMM, windowed attention over 104 tokens, and 24 encoder layers. It matches a NumPy reference written from the specification with cosine 1.000000.
+- Audio embeddings are injected into the Qwen3 decoder during prefill, and greedy decode is pipelined.
+- The transformer engine can now load plain BF16 weights zero-copy (`dmv_bf16` for decode, `dmm_bf16` for prefill). That lets it run the official Qwen3-ASR checkpoint. The mlx-community 8-bit checkpoint loops on long Indonesian audio (41% WER), so BF16 is the quality reference.
+- Against mlx-audio 0.6.9 with the same BF16 weights, the transcripts are identical on all four test clips:
+
+| Clip | bihaba | mlx-audio | WER |
+|---|---|---|---|
+| Indonesian, 28 s | 16.3× real time | 15.9× | 0% |
+| English, 21 s | 16.9× | 17.0× | 0% |
+| Indonesian, 392 s | 14.4× | 12.9× | 1.8% |
+| English, 307 s | 17.0× | 15.5× | 0.4% |
+
+- Testing tools: `--audio-enc-test`, `--asr-test`, `scripts/banding_asr.py`, `scripts/cek_asr_encoder.py`, `scripts/cek_asr_e2e.py`. There is no server endpoint yet.
+
 ## v1.8.4
 bihaba now leads mlx-lm in every cell measured: 5 models × decode and prefill × 512-token and 8k-token prompts, with min–max ranges that do not overlap. It also leads mlx-vlm on image conversations, on the encoder, time to first token and decode. All 5 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the baseline.
 

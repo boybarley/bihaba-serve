@@ -1427,3 +1427,34 @@ Daemon: dense hidden ≤ 4096 → chunk 2048 (satu chunk ±6.6 s); 27B tetap 512
 - dev27 (dibatalkan di dev28): prefetch register K/V token t+1 di `attn_split_g2_256`. 8k decode: 9B 53.9 → 54.6
   (run tanpa prefetch kali ini di bawah angka biasanya 54.5–54.6), 27B 18.0 → 17.9 → dalam variasi, tanpa untung.
   Selisih biaya konteks (9B: +1.2 ms vs MLX +0.95 ms per token dari 512 → 8k) bukan latensi muat per simdgroup.
+
+## 38. Front baru: STT (Qwen3-ASR) — 1.8.5.dev1–dev6
+Pilihan model: Qwen3-ASR-1.7B (Apache 2.0, 30 bahasa termasuk Indonesia, WER rata-rata Open ASR 5.40%). Arsitektur:
+encoder AuT (24 layer, 1024, ±300M) + projector + decoder Qwen3 1.7B. Phonon-2 (Parakeet TDT, khusus Inggris) dan
+phonon-31m-en (TTS) dicatat sebagai kandidat berikutnya.
+
+- dev1–dev2 `scripts/banding_asr.py`: klip `say` (Damayanti / Samantha), RTF + WER. Klip panjang awal (50 s diulang 6×)
+  membuat model mengulang teks sampai mendekati max_tokens → diganti 60 kalimat bervariasi (id_5m 392 s, en_5m 307 s).
+  mlx-audio 0.6.9 BF16: RTF 15.1 / 16.3 / 12.9 / 15.5×, WER 0 / 0 / 1.8 / 0.4%. Checkpoint mlx-community 8-bit (decoder
+  8-bit, encoder tetap BF16): lebih cepat tetapi id_5m WER 41% (1003 kata vs 723, 2342 token) → BF16 jadi acuan mutu.
+- dev3 `scripts/cek_asr_encoder.py`: rujukan numpy dari spesifikasi (mel Whisper 128/400/160 Slaney; potongan 100 frame →
+  3 conv2d 3×3 s2 + GELU → 13 × (480·16) → conv_out + posisi sinus per potongan; atensi block-diagonal 104 token; 24 layer
+  pra-LN eps 1e-5; ln_post → GELU(proj1) → proj2) — cos 1.000000 vs mlx-audio (mel dan encoder).
+- dev4 `engines/transformer/audio.{h,metal}`: mel CPU (Accelerate sgemm), conv1 langsung, conv2/3 im2col + `vis_gemm_k16`
+  (urutan baris conv3 (ch, t, f) → conv_out tanpa permutasi; kolom bobot disusun ulang), `au_layernorm` (eps parameter),
+  `au_attn_win`. vs oracle: cos 1.000000 (baris min 0.999984). Encoder 28 s audio 118 ms GPU, 392 s 1.36 s.
+- dev5: decoder dari config `thinker_config.text_config`, injeksi embedding audio (`copy_half` ke b_x per chunk prefill),
+  `--asr-test` + `scripts/cek_asr_e2e.py` (prompt & detokenisasi dari tokenizer mlx-audio). 8-bit: teks identik dengan
+  mlx-audio, RTF 22.9 / 23.7 / 22.3× vs 21.6 / 22.9 / 20.4×.
+- dev6: bobot BF16 polos zero-copy (`bits = 16`): `dmv_bf16` (M ≤ 8, MM 1/2/4/8), `dmm_bf16` (MMA 64×64), embed & SwiGLU
+  dense. Checkpoint resmi, keempat klip **teks identik dengan mlx-audio**:
+
+| klip | bihaba RTF | mlx-audio RTF | selisih | WER (sama) | rincian bihaba |
+|---|---|---|---|---|---|
+| id 28 s | 16.3× | 15.9× | +2.5% | 0.0% | enc 154 · prefill 372 · decode 107 tok 1193 ms (89.7 tok/s) |
+| en 21 s | 16.9× | 17.0× | −0.6% (seri) | 0.0% | enc 134 · prefill 327 · decode 72 tok 787 ms |
+| id 392 s | **14.4×** | 12.9× | **+11.6%** | 1.8% | enc 1528 · prefill 3787 · decode 1674 tok 21.9 s (76.4 tok/s) |
+| en 307 s | **17.0×** | 15.5× | **+9.7%** | 0.4% | enc 1197 · prefill 2847 · decode 1088 tok 13.9 s (78.0 tok/s) |
+
+  uji_semua LULUS identik (jalur terkuantisasi tidak tersentuh). Sisa: klip pendek seri — prefill (±900 tok/s untuk
+  ±300 token) dan encoder; berikutnya integrasi daemon (`/v1/audio/transcriptions`).
