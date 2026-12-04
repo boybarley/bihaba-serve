@@ -2295,10 +2295,27 @@ struct Qwen35Engine {
             if (any) bar(e);
         }
 
+        // BIHABA_Q4_DUMP=FILE (Qwen4, prefill pertama): aliran h baris terakhir [hc·dim] f32 sesudah tiap titik GatedResidual
+        //   (A_l = masukan HC attention sesudah PLE, B_l = masukan HC MoE) → scripts/cek_qwen4_lapis.py
+        static FILE* q4_dump = nullptr;
+        static bool q4_dump_done = false;
+        const bool dump_now = q4 && prefill && !q4_dump_done && getenv("BIHABA_Q4_DUMP");
+        if (dump_now) q4_dump = fopen(getenv("BIHABA_Q4_DUMP"), "wb");
+        auto dump_point = [&]() {
+            if (!dump_now || !q4_dump) return;
+            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            const size_t hcd = size_t(hc_count) * size_t(dim);
+            fwrite((const float*)[b_h contents] + size_t(M - 1) * hcd, sizeof(float), hcd, q4_dump);
+            cb = [queue commandBufferWithUnretainedReferences];
+            e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        };
         for (int l = 0; l < n_layers; ++l) {
             enc_layer_attn(e, M, l, pos, prefill);
+            dump_point();
             enc_layer_ffn(e, M, l);
+            dump_point();
         }
+        if (dump_now && q4_dump) { fclose(q4_dump); q4_dump = nullptr; q4_dump_done = true; }
 
         const int HM = head_last_only ? 1 : M;
         if (run_head && q4) {   // Qwen4: injeksi MoE layer terakhir + mixer aliran (tanpa norm akhir) → b_xn baris 0..HM−1
