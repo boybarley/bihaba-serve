@@ -4501,3 +4501,37 @@ kernel void q4_hc_sumact(device const half* d4 [[buffer(0)]], device half* d [[b
         a[ulong(m) * ulong(p.lowrank) + ulong(j)] = half(v / (1.0f + exp(-v)));
     }
 }
+
+// Prefill split-K: baris inject (d[lr..lr+hc)) dihitung terpisah agar GEMM down cukup N = lowrank (ubin 64 penuh;
+// N = 260 membuang ubin ke-5, terukur 802 → 544 µs). grid (M), TG 256: inj[m][r] = Σ_s Σ_i Winj[r][s·D+i] · hn[s][m][i].
+kernel void q4_hc_inj(device const half* hn [[buffer(0)]], device const half* wi [[buffer(1)]], device float* inj [[buffer(2)]],
+                      constant HCParams& p [[buffer(3)]], uint m [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float red[8];
+    const int D = p.dim, C = p.hc * D;
+    for (int r = 0; r < p.hc; ++r) {
+        float acc = 0.0f;
+        for (int s = 0; s < p.hc; ++s) {
+            const device half* hp = hn + (ulong(s) * ulong(p.M) + ulong(m)) * ulong(D);
+            const device half* wp = wi + ulong(r) * ulong(C) + ulong(s * D);
+            for (int i = int(tid); i < D; i += 256) acc = fma(float(wp[i]), float(hp[i]), acc);
+        }
+        acc = tg_sum256(acc, red, tid);
+        if (tid == 0) inj[ulong(m) * ulong(p.hc) + ulong(r)] = acc;
+    }
+}
+
+// d4 [hc][M][lr] parsial lowrank + inj [M][hc] → d [M][dn] (half), a = silu(d[:lr]/hc).
+kernel void q4_hc_sumact2(device const half* d4 [[buffer(0)]], device const float* inj [[buffer(1)]], device half* d [[buffer(2)]],
+                          device half* a [[buffer(3)]], constant HCParams& p [[buffer(4)]], uint2 gid [[thread_position_in_grid]])
+{
+    const int j = int(gid.x), m = int(gid.y);
+    if (j >= p.dn || m >= p.M) return;
+    if (j >= p.lowrank) { d[ulong(m) * ulong(p.dn) + ulong(j)] = half(inj[ulong(m) * ulong(p.hc) + ulong(j - p.lowrank)]); return; }
+    float t = 0.0f;
+    for (int s = 0; s < p.hc; ++s) t += float(d4[(ulong(s) * ulong(p.M) + ulong(m)) * ulong(p.lowrank) + ulong(j)]);
+    const half th = half(t);
+    d[ulong(m) * ulong(p.dn) + ulong(j)] = th;
+    const float v = float(th) / float(p.hc);
+    a[ulong(m) * ulong(p.lowrank) + ulong(j)] = half(v / (1.0f + exp(-v)));
+}

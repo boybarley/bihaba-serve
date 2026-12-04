@@ -80,7 +80,8 @@ struct LayerMeta {
     // Qwen4: GatedResidual per sub-layer (hc_norm 1+w, input_mix_weight_down [lr+hc, hc·dim], _up [hc·dim, lr])
     BufSlice hca_norm, hcm_norm;
     QTensor hca_down, hca_up, hcm_down, hcm_up;
-    QTensor hca_dn4[8], hcm_dn4[8];   // down dipecah per aliran (K = dim) untuk prefill split-K
+    QTensor hca_dn4[8], hcm_dn4[8];   // down dipecah per aliran (K = dim, N = lowrank) untuk prefill split-K
+    BufSlice hca_inj, hcm_inj;        // baris inject W_down (hc × hc·dim) padat half untuk q4_hc_inj
 };
 
 struct MappedFile {
@@ -365,10 +366,12 @@ struct Qwen35Engine {
     BufSlice hcx_norm, ple_nk, ple_nq, ple_nc, ple_cw;
     QTensor hcx_down, hcx_up, ple_key, ple_val;
     QTensor hcx_dn4[8];
+    BufSlice hcx_inj;
     size_t ple_st_off = 0, ple_hist_off = 0;   // di dalam conv_states[ple_layer] → ikut reset/snapshot/.tstate
     id<MTLBuffer> b_h = nil, b_hn = nil, b_hd = nil, b_hw = nil, b_hu = nil, b_ple_emb = nil, b_ple_v = nil, b_ple_o = nil, b_ple_xc = nil;
     id<MTLComputePipelineState> pso_hc_in = nil, pso_hc_act = nil, pso_hc_mix = nil, pso_ple_gate = nil, pso_ple_conv = nil,
-                                pso_ple_state = nil, pso_dmv_bf16 = nil, pso_topk_f32 = nil, pso_hc_upmix = nil, pso_dmm_bf16 = nil, pso_hc_sumact = nil;
+                                pso_ple_state = nil, pso_dmv_bf16 = nil, pso_topk_f32 = nil, pso_hc_upmix = nil, pso_dmm_bf16 = nil, pso_hc_sumact = nil, pso_hc_inj = nil, pso_hc_sumact2 = nil;
+    id<MTLBuffer> b_inj = nil;
     id<MTLBuffer> b_hd4 = nil;
     bool q4_splitk = true;   // BIHABA_Q4_SPLITK=0 → down prefill satu GEMM K = hc·dim
     // BIHABA_Q4_FUSE=0 → jalur act + up + mix terpisah; BIHABA_Q4_SKIP=bit (profil, hasil rusak): 1 hc_in, 2 down, 4 up/mix, 8 PLE GPU, 16 router BF16, 32 PLE CPU
@@ -1115,9 +1118,9 @@ struct Qwen35Engine {
 
         // Qwen4: salin W_down [N, hc·dim] (4-bit) menjadi hc matriks [N, dim] (kolom aliran s) → prefill split-K.
         // Tanpa split (bit selain 4, grup bukan 64, K tak terbagi) out[0].N = 0 → jalur satu GEMM.
-        auto split_down = [&](const QTensor& q, QTensor* out) {
+        auto split_down = [&](const QTensor& q, QTensor* out, BufSlice* inj) {
             for (int s_ = 0; s_ < 8; ++s_) out[s_] = QTensor{};
-            if (q.bits != 4 || q.gs != 64 || q.K % (hc_count * 64)) return;
+            if (q.bits != 4 || q.gs != 64 || q.K % (hc_count * 64) || q.N < hc_lowrank || hc_lowrank % 64) return;
             const int Kp = q.K / hc_count, kw = q.K / 8, kwp = Kp / 8, kg = q.K / 64, kgp = Kp / 64;
             const uint32_t* W = (const uint32_t*)((const uint8_t*)[q.w_buf contents] + q.w);
             const uint16_t* S = (const uint16_t*)((const uint8_t*)[q.s_buf contents] + q.s);
@@ -1135,7 +1138,25 @@ struct Qwen35Engine {
                 fallback_bufs.push_back(buf);
                 QTensor t = q;
                 t.w_buf = t.s_buf = t.b_buf = buf; t.w = 0; t.s = so; t.b = bo; t.K = Kp;
+                t.N = hc_lowrank;   // baris inject (≥ lowrank) lewat q4_hc_inj
                 out[s_] = t;
+            }
+            if (q.N > hc_lowrank && inj) {   // baris inject → half padat [q.N − lowrank][K]
+                const int ni = q.N - hc_lowrank;
+                id<MTLBuffer> ib = [dev newBufferWithLength:size_t(ni) * size_t(q.K) * 2 options:MTLResourceStorageModeShared];
+                uint16_t* o = (uint16_t*)[ib contents];
+                for (int r = 0; r < ni; ++r) {
+                    const int rr = hc_lowrank + r;
+                    for (int k = 0; k < q.K; ++k) {
+                        const uint32_t qv = (W[size_t(rr) * kw + (k >> 3)] >> (4 * (k & 7))) & 15u;
+                        const uint16_t sr = S[size_t(rr) * kg + (k >> 6)], br = B[size_t(rr) * kg + (k >> 6)];
+                        const float sc = scales_bf16 ? bf16_to_f32(sr) : f16_bits_to_f32(sr);
+                        const float bi = scales_bf16 ? bf16_to_f32(br) : f16_bits_to_f32(br);
+                        o[size_t(r) * q.K + k] = f32_to_f16_bits(bf16_to_f32(f32_to_bf16_bits(fmaf(float(qv), sc, bi))));
+                    }
+                }
+                fallback_bufs.push_back(ib);
+                *inj = BufSlice{ib, 0};
             }
         };
 
@@ -1165,7 +1186,7 @@ struct Qwen35Engine {
                 L.hca_up   = qt_from_st(sp + ".attn_hyper_connection.input_mix_weight_up",   hc_lowrank);
                 L.hcm_down = qt_from_st(sp + ".mlp_hyper_connection.input_mix_weight_down",  hcd);
                 L.hcm_up   = qt_from_st(sp + ".mlp_hyper_connection.input_mix_weight_up",    hc_lowrank);
-                split_down(L.hca_down, L.hca_dn4); split_down(L.hcm_down, L.hcm_dn4);
+                split_down(L.hca_down, L.hca_dn4, &L.hca_inj); split_down(L.hcm_down, L.hcm_dn4, &L.hcm_inj);
                 if (L.hca_down.N != hc_lowrank + hc_count || L.hcm_down.N != hc_lowrank + hc_count || L.hca_up.N != hcd) {
                     fprintf(stderr, "✗ Qwen4 layer %d: input_mix_weight_down harus %d baris (lowrank + inject)\n", i, hc_lowrank + hc_count);
                     exit(1);
@@ -1238,7 +1259,7 @@ struct Qwen35Engine {
             small_refs.push_back({&hcx_norm, load_small_f16(pfx + "model.hyper_connection_mixer.hc_norm.weight")});
             hcx_down = qt_from_st(pfx + "model.hyper_connection_mixer.input_mix_weight_down", hc_count * dim);
             hcx_up   = qt_from_st(pfx + "model.hyper_connection_mixer.input_mix_weight_up",   hc_lowrank);
-            split_down(hcx_down, hcx_dn4);
+            split_down(hcx_down, hcx_dn4, &hcx_inj);
         }
         id<MTLBuffer> small_buf = [dev newBufferWithBytes:small_blob.data() length:small_blob.size() options:MTLResourceStorageModeShared];
         fallback_bufs.push_back(small_buf);
@@ -1482,6 +1503,9 @@ struct Qwen35Engine {
             pso_hc_upmix = make_pso(dev, lib, "q4_hc_upmix", false, bf);
             pso_dmm_bf16 = make_pso(dev, lib, "q4_dmm_bf16", false, bf);
             pso_hc_sumact= make_pso(dev, lib, "q4_hc_sumact", false, bf);
+            pso_hc_inj   = make_pso(dev, lib, "q4_hc_inj", false, bf);
+            pso_hc_sumact2 = make_pso(dev, lib, "q4_hc_sumact2", false, bf);
+            b_inj = mkbuf(size_t(MAX_P) * size_t(hc_count) * 4);
             if (const char* v = getenv("BIHABA_Q4_SPLITK")) q4_splitk = atoi(v) != 0;
             b_hd4 = mkbuf(size_t(MAX_P) * size_t(hc_count) * size_t(hc_lowrank + hc_count) * 2);
             if (const char* v = getenv("BIHABA_Q4_FUSE")) q4_fuse = atoi(v) != 0;
@@ -1977,19 +2001,34 @@ struct Qwen35Engine {
     }
     // Langkah 2..4: d = W_down·hn → a = silu(d[:lr]/hc) → u = W_up·a → b_xn = mean_s σ(u_s)·hn_s ; b_x = 0
     // sk (prefill split-K): hn per aliran (hc_in mode bit3), down = hc GEMM K = dim serentak → q4_hc_sumact.
+    const BufSlice* inj_of(const QTensor* dn4) const {
+        for (const auto& L : layers) {
+            if (dn4 == L.hca_dn4) return &L.hca_inj;
+            if (dn4 == L.hcm_dn4) return &L.hcm_inj;
+        }
+        return &hcx_inj;
+    }
     bool q4_sk(int M, const QTensor* dn4) const { return q4_splitk && M > MAX_M && dn4 && dn4[0].N > 0; }
     void enc_q4_hc_mix(id<MTLComputeCommandEncoder> e, int M, const QTensor& down, const QTensor& up, const QTensor* dn4 = nullptr) {
         const bool sk = q4_sk(M, dn4);
         HCParams hp{M, dim, hc_count, hc_lowrank, down.N, sk ? 8 : 0, rms_eps};
         if (sk) {
+            const bool has_inj = down.N > hc_lowrank;
             if (!(q4_skip & 2)) {
                 for (int s_ = 0; s_ < hc_count; ++s_) enc_qmv(e, M, b_hn, dn4[s_], b_hd4, false, s_ * M, s_ * M);
+                if (has_inj) {   // serentak dengan GEMM (tanpa barrier di antaranya)
+                    const BufSlice& wi = *inj_of(dn4);
+                    set_pso(e, pso_hc_inj);
+                    [e setBuffer:b_hn offset:0 atIndex:0]; [e setBuffer:wi.buf offset:wi.off atIndex:1];
+                    [e setBuffer:b_inj offset:0 atIndex:2]; [e setBytes:&hp length:sizeof(hp) atIndex:3];
+                    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 bar(e);
             }
             if (q4_skip & 4) return;
-            set_pso(e, pso_hc_sumact);
-            [e setBuffer:b_hd4 offset:0 atIndex:0]; [e setBuffer:b_hd offset:0 atIndex:1]; [e setBuffer:b_hw offset:0 atIndex:2];
-            [e setBytes:&hp length:sizeof(hp) atIndex:3];
+            set_pso(e, pso_hc_sumact2);
+            [e setBuffer:b_hd4 offset:0 atIndex:0]; [e setBuffer:b_inj offset:0 atIndex:1]; [e setBuffer:b_hd offset:0 atIndex:2];
+            [e setBuffer:b_hw offset:0 atIndex:3]; [e setBytes:&hp length:sizeof(hp) atIndex:4];
             [e dispatchThreads:MTLSizeMake(NSUInteger(down.N), M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             bar(e);
             enc_qmv(e, M, b_hw, up, b_hu, false);
@@ -2092,51 +2131,7 @@ struct Qwen35Engine {
             if (M <= MAX_M)
                 printf("   upmix (fusi)     %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { q4_skip |= 2; enc_q4_hc_mix(e, M, L.hca_down, L.hca_up); q4_skip &= ~2; }));
             printf("   router BF16      %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_xn, L.router, b_router_f, false); }));
-            if (M > MAX_M && L.hca_dn4[0].N > 0) {   // diagnosis efisiensi GEMM prefill hyper-connection
-                auto tf = [&](double us, double n, double k, int reps) { return 2.0 * M * n * k * reps / (us * 1e6); };
-                double us;
-                us = tm([&](id<MTLComputeCommandEncoder> e) { for (int s_ = 0; s_ < hc_count; ++s_) enc_qmv(e, M, b_hn, L.hca_dn4[s_], b_hd4, false, s_ * M, s_ * M); });
-                printf("   [a] down split-K GEMM N=260 ×%d   %8.1f µs  %5.2f TFLOPS\n", hc_count, us, tf(us, 260, 2048, hc_count));
-                QTensor d256[8]; for (int s_ = 0; s_ < hc_count; ++s_) { d256[s_] = L.hca_dn4[s_]; d256[s_].N = hc_lowrank; }
-                us = tm([&](id<MTLComputeCommandEncoder> e) { for (int s_ = 0; s_ < hc_count; ++s_) enc_qmv(e, M, b_hn, d256[s_], b_hd4, false, s_ * M, s_ * M); });
-                printf("   [b] down split-K GEMM N=256 ×%d   %8.1f µs  %5.2f TFLOPS\n", hc_count, us, tf(us, 256, 2048, hc_count));
-                QTensor dfull = L.hca_down; dfull.N = hc_lowrank;
-                us = tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_hn, dfull, b_hd, false); });
-                printf("   [c] down satu GEMM N=256 K=8192  %8.1f µs  %5.2f TFLOPS\n", us, tf(us, 256, 8192, 1));
-                us = tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_hw, L.hca_up, b_hu, false); });
-                printf("   [d] up GEMM N=8192 K=256 (4-bit) %8.1f µs  %5.2f TFLOPS\n", us, tf(us, 8192, 256, 1));
-                if (ple_key.N > 0 && b_ple_emb) {
-                    us = tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_ple_emb, ple_key, b_hu, false); });
-                    printf("   [e] rujukan 4-bit N=8192 K=2048  %8.1f µs  %5.2f TFLOPS\n", us, tf(us, 8192, 2048, 1));
-                }
-                // bobot padat BF16 (dequant CPU) lewat q4_dmm_bf16: apakah dequant 4-bit di dalam GEMM penyebabnya?
-                auto deq = [&](const QTensor& q, int rows) -> QTensor {
-                    const uint32_t* W = (const uint32_t*)((const uint8_t*)[q.w_buf contents] + q.w);
-                    const uint16_t* S = (const uint16_t*)((const uint8_t*)[q.s_buf contents] + q.s);
-                    const uint16_t* B = (const uint16_t*)((const uint8_t*)[q.b_buf contents] + q.b);
-                    id<MTLBuffer> buf = [dev newBufferWithLength:size_t(rows) * size_t(q.K) * 2 options:MTLResourceStorageModeShared];
-                    uint16_t* o = (uint16_t*)[buf contents];
-                    const int kw = q.K / 8, kg = q.K / 64;
-                    for (int r = 0; r < rows; ++r)
-                        for (int k = 0; k < q.K; ++k) {
-                            const uint32_t qv = (W[size_t(r) * kw + (k >> 3)] >> (4 * (k & 7))) & 15u;
-                            const uint16_t sr = S[size_t(r) * kg + (k >> 6)], br = B[size_t(r) * kg + (k >> 6)];
-                            const float sc = scales_bf16 ? bf16_to_f32(sr) : f16_bits_to_f32(sr);
-                            const float bi = scales_bf16 ? bf16_to_f32(br) : f16_bits_to_f32(br);
-                            o[size_t(r) * q.K + k] = f32_to_bf16_bits(fmaf(float(qv), sc, bi));
-                        }
-                    fallback_bufs.push_back(buf);
-                    QTensor t{}; t.w_buf = t.s_buf = t.b_buf = buf; t.bits = 16; t.N = rows; t.K = q.K;
-                    return t;
-                };
-                QTensor dd[8]; for (int s_ = 0; s_ < hc_count; ++s_) dd[s_] = deq(L.hca_dn4[s_], hc_lowrank);
-                id<MTLBuffer> fo = [dev newBufferWithLength:size_t(M) * 8192 * 4 options:MTLResourceStorageModeShared];
-                us = tm([&](id<MTLComputeCommandEncoder> e) { for (int s_ = 0; s_ < hc_count; ++s_) enc_qmv(e, M, b_hn, dd[s_], fo, false, s_ * M, 0); });
-                printf("   [f] down split-K padat BF16 N=256 %8.1f µs  %5.2f TFLOPS\n", us, tf(us, 256, 2048, hc_count));
-                QTensor ud = deq(L.hca_up, L.hca_up.N);
-                us = tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_hw, ud, fo, false); });
-                printf("   [g] up padat BF16 N=8192 K=256   %8.1f µs  %5.2f TFLOPS\n", us, tf(us, 8192, 256, 1));
-            }
+            // 1.8.5.dev7: diagnosis GEMM (N=260 vs 256, split-K, 4-bit vs padat BF16) → inject terpisah (q4_hc_inj); lihat CHANGELOG
             printf("   layer ffn utuh   %8.1f  (HC + MoE)\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_layer_ffn(e, M, 0); }));
         }
     }
