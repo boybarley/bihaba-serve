@@ -631,7 +631,8 @@ class TestPrefillChunkDefault(unittest.TestCase):
 
 
 class TestMetalLint(unittest.TestCase):
-    FILES = ["engines/transformer/kernels.metal", "engines/qwen35/kernels.metal", "engines/qwen35/vision.metal"]
+    FILES = ["engines/transformer/kernels.metal", "engines/qwen35/kernels.metal", "engines/qwen35/vision.metal",
+             "engines/transformer/audio.metal"]
 
     def test_threadgroup_vars_only_at_kernel_scope(self):
         import re

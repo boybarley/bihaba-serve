@@ -16,7 +16,7 @@ jobs:
         run: |
           clang -O2 -fobjc-arc -framework Metal -framework Foundation scripts/cek_shader.m -o build/cek_shader
           set +e
-          build/cek_shader engines/qwen35/kernels.metal engines/qwen35/vision.metal engines/transformer/kernels.metal
+          build/cek_shader engines/qwen35/kernels.metal engines/qwen35/vision.metal engines/transformer/kernels.metal engines/transformer/audio.metal
           rc=$?
           if [ $rc -eq 2 ]; then echo "::warning::runner tanpa perangkat Metal — kompilasi shader dilewati"; exit 0; fi
           exit $rc

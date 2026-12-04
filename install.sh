@@ -41,6 +41,7 @@ cp "${REPO_DIR}/build/qwen35_kernels.metal" "${SHARE_DIR}/qwen35_kernels.metal"
 if [ -f "${REPO_DIR}/build/qwen35_vision.metal" ]; then cp "${REPO_DIR}/build/qwen35_vision.metal" "${SHARE_DIR}/qwen35_vision.metal"; fi
 cp "${REPO_DIR}/build/bihaba-transformer" "${SHARE_DIR}/bihaba-transformer"
 cp "${REPO_DIR}/build/transformer_kernels.metal" "${SHARE_DIR}/transformer_kernels.metal"
+if [ -f "${REPO_DIR}/build/transformer_audio.metal" ]; then cp "${REPO_DIR}/build/transformer_audio.metal" "${SHARE_DIR}/transformer_audio.metal"; fi
 
 cat <<EOF > "${BIN_DIR}/bihaba-serve"
 #!/usr/bin/env bash

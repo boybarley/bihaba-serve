@@ -1542,6 +1542,8 @@ static SpecStats generate_adaptive(
     return st;
 }
 
+#include "audio.h"   // 1.8.5.dev4: encoder audio Qwen3-ASR (hanya dipakai untuk model ASR)
+
 int main(int argc, char** argv) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     {   // SA_RESTART: read() stdin & write() stdout yang terinterupsi dilanjutkan, bukan gagal EINTR
@@ -1554,7 +1556,7 @@ int main(int argc, char** argv) {
             printf("Usage: %s <model_dir> [--bench 128] [--daemon] [--spec 7] [--max-seq 4096] [--prefill-chunk 128 (1..512)] [--rep-penalty 1.0]\n", argv[0]);
             return 1;
         }
-        std::string model_path = argv[1], state_path = "";
+        std::string model_path = argv[1], state_path = "", audio_test, audio_oracle;
         bool daemon_mode = false, willneed = false;
         int bench_toks = 0, max_spec = 7, req_max_seq = 4096, prefill_chunk = 128;
         SamplingConfig def_sc;
@@ -1567,10 +1569,13 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--state") == 0 && i + 1 < argc) state_path = argv[++i];
             else if (strcmp(argv[i], "--rep-penalty") == 0 && i + 1 < argc) def_sc.rep_pen = atof(argv[++i]);
             else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) def_sc.temperature = atof(argv[++i]);
+            else if (strcmp(argv[i], "--audio-enc-test") == 0 && i + 1 < argc) audio_test = argv[++i];
+            else if (strcmp(argv[i], "--oracle") == 0 && i + 1 < argc) audio_oracle = argv[++i];
             else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc)
                 prefill_chunk = std::min(int(TransformerEngine::MAX_P), std::max(1, atoi(argv[++i])));
         }
         if (req_max_seq < 64) { fprintf(stderr, "--max-seq minimal 64\n"); return 1; }
+        if (!audio_test.empty()) return audio_enc_test(model_path, audio_test, audio_oracle);   // tanpa decoder
 
         TransformerEngine eng;
         eng.prefill_chunk = prefill_chunk;

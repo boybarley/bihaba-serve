@@ -1,7 +1,7 @@
 # bihaba-serve Makefile — Created by Boy Barley (Bihaba — Team Pasai Aceh)
 CXX        := clang++
 CXXFLAGS   := -O3 -std=c++17 -fobjc-arc
-FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics
+FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics -framework Accelerate
 
 BUILD_DIR  := build
 
@@ -23,6 +23,8 @@ transformer: $(BUILD_DIR)
 	@echo "▸ Compiling bihaba-transformer (Qwen2.5 / Qwen3 / Llama / MNN-Pocket)..."
 	$(CXX) $(CXXFLAGS) engines/transformer/main.mm $(FRAMEWORKS) -o $(BUILD_DIR)/bihaba-transformer
 	@cp engines/transformer/kernels.metal $(BUILD_DIR)/transformer_kernels.metal
+	@cp engines/transformer/audio.metal $(BUILD_DIR)/transformer_audio.metal
+	@cp engines/qwen35/vision.metal $(BUILD_DIR)/qwen35_vision.metal
 	@echo "✓ Built $(BUILD_DIR)/bihaba-transformer"
 
 install:
