@@ -415,6 +415,8 @@ struct TransformerEngine {
     id<MTLCommandQueue> queue = nil;
 
     id<MTLComputePipelineState> pso_embed=nil, pso_rms=nil, pso_rep=nil, pso_argmax=nil, pso_topk64=nil;
+    // 1.8.5.dev5: injeksi embedding audio (Qwen3-ASR): baris pids [audio_p0, audio_p0 + audio_n) diganti b_audio saat prefill
+    id<MTLComputePipelineState> pso_copy_h = nil; id<MTLBuffer> b_audio = nil; int audio_p0 = -1, audio_n = 0;
     id<MTLComputePipelineState> pso_qmv1[9], pso_qmv1_add[9];
     id<MTLComputePipelineState> pso_qmvm[9], pso_qmvm_add[9], pso_sw[9];
     id<MTLComputePipelineState> pso_sw1[9] = {nil};   // 1.7.0.dev6: SwiGLU M=1 skalar (env BIHABA_SW1=0 → kernel lama)
@@ -491,7 +493,7 @@ struct TransformerEngine {
         if (NSData* cfg_raw = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(dir_path + "/config.json").c_str()]])
             model_fp = fnv1a(1469598103934665603ULL, [cfg_raw bytes], [cfg_raw length]);
         if (!cfg) { fprintf(stderr, "Cannot read %s/config.json\n", dir_path.c_str()); return false; }
-        NSDictionary* tc = cfg[@"text_config"] ?: cfg;
+        NSDictionary* tc = cfg[@"text_config"] ?: (cfg[@"thinker_config"][@"text_config"] ?: cfg);   // 1.8.5: Qwen3-ASR (thinker)
 
         arch_name   = tc[@"model_type"] ? [tc[@"model_type"] UTF8String] : "transformer";
         n_layers    = [tc[@"num_hidden_layers"] intValue];
@@ -762,6 +764,7 @@ struct TransformerEngine {
 
         const bool bf = scales_bf16;
         pso_embed         = make_pso(dev, lib, "embed_lookup_q",          false, bf);
+        pso_copy_h        = make_pso(dev, lib, "copy_half",               false, bf);
         pso_rms           = make_pso(dev, lib, "rms_norm",                false, bf);
         pso_null          = make_pso(dev, lib, "null_kernel",             false, bf);
         pso_rep           = make_pso(dev, lib, "apply_rep_penalty_rows",  false, bf);
@@ -1142,6 +1145,18 @@ struct TransformerEngine {
         [e setBuffer:b_x offset:0 atIndex:4]; [e setBytes:&ep length:sizeof(ep) atIndex:5]; [e setBytes:&ebits length:sizeof(ebits) atIndex:6];
         [e dispatchThreads:MTLSizeMake(dim, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         bar(e);
+        if (prefill && b_audio && audio_n > 0 && pso_copy_h) {   // 1.8.5.dev5: injeksi embedding audio
+            const int s0 = std::max(pos, audio_p0), s1 = std::min(pos + M, audio_p0 + audio_n);
+            if (s0 < s1) {
+                const uint32_t n = uint32_t(s1 - s0) * uint32_t(dim);
+                set_pso(e, pso_copy_h);
+                [e setBuffer:b_audio offset:size_t(s0 - audio_p0) * size_t(dim) * 2 atIndex:0];
+                [e setBuffer:b_x offset:size_t(s0 - pos) * size_t(dim) * 2 atIndex:1];
+                [e setBytes:&n length:sizeof(n) atIndex:2];
+                [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(e);
+            }
+        }
 
         for (int l = 0; l < n_layers; ++l) enc_layer(e, M, l, pos);
 
@@ -1556,7 +1571,8 @@ int main(int argc, char** argv) {
             printf("Usage: %s <model_dir> [--bench 128] [--daemon] [--spec 7] [--max-seq 4096] [--prefill-chunk 128 (1..512)] [--rep-penalty 1.0]\n", argv[0]);
             return 1;
         }
-        std::string model_path = argv[1], state_path = "", audio_test, audio_oracle;
+        std::string model_path = argv[1], state_path = "", audio_test, audio_oracle, asr_wav, asr_ids;
+        int asr_max_tokens = 4096;
         bool daemon_mode = false, willneed = false;
         int bench_toks = 0, max_spec = 7, req_max_seq = 4096, prefill_chunk = 128;
         SamplingConfig def_sc;
@@ -1571,6 +1587,9 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) def_sc.temperature = atof(argv[++i]);
             else if (strcmp(argv[i], "--audio-enc-test") == 0 && i + 1 < argc) audio_test = argv[++i];
             else if (strcmp(argv[i], "--oracle") == 0 && i + 1 < argc) audio_oracle = argv[++i];
+            else if (strcmp(argv[i], "--asr-test") == 0 && i + 1 < argc) asr_wav = argv[++i];
+            else if (strcmp(argv[i], "--ids") == 0 && i + 1 < argc) asr_ids = argv[++i];
+            else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) asr_max_tokens = atoi(argv[++i]);
             else if (strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc)
                 prefill_chunk = std::min(int(TransformerEngine::MAX_P), std::max(1, atoi(argv[++i])));
         }
@@ -1580,6 +1599,56 @@ int main(int argc, char** argv) {
         TransformerEngine eng;
         eng.prefill_chunk = prefill_chunk;
         if (!eng.load(model_path, willneed, req_max_seq)) return 1;
+        if (!asr_wav.empty()) {   // 1.8.5.dev5: uji ASR ujung-ke-ujung (prompt id dari skrip Python, keluaran id JSON)
+            std::vector<int32_t> ids;
+            {   FILE* f = fopen(asr_ids.c_str(), "r"); int v;
+                if (!f) { fprintf(stderr, "--ids tidak bisa dibuka\n"); return 1; }
+                while (fscanf(f, "%d", &v) == 1) ids.push_back(v);
+                fclose(f); }
+            std::string err; int sr = 0; std::vector<float> wav;
+            if (!audio_read_wav(asr_wav, wav, sr, err) || sr != 16000) { fprintf(stderr, "audio: %s (sr %d)\n", err.c_str(), sr); return 1; }
+            const auto t0 = std::chrono::high_resolution_clock::now();
+            AudioMel melx; std::vector<float> mel; int T = 0; melx.compute(wav, mel, T);
+            const auto tm = std::chrono::high_resolution_clock::now();
+            AudioTower at;
+            if (!at.load(model_path, eng.dev)) { fprintf(stderr, "audio: %s\n", at.err.c_str()); return 1; }
+            const auto t1 = std::chrono::high_resolution_clock::now();
+            std::vector<float> af; int N = 0; double enc_gpu = 0;
+            if (!at.run(mel, T, af, N, &enc_gpu)) { fprintf(stderr, "audio: %s\n", at.err.c_str()); return 1; }
+            if (at.out_dim != eng.dim) { fprintf(stderr, "audio: out_dim %d != dim %d\n", at.out_dim, eng.dim); return 1; }
+            int p0 = -1, cnt = 0;
+            for (size_t i = 0; i < ids.size(); ++i) if (ids[i] == 151676) { if (p0 < 0) p0 = int(i); ++cnt; }
+            if (cnt != N || p0 < 0) { fprintf(stderr, "audio: %d token <|audio_pad|> di prompt, encoder %d\n", cnt, N); return 1; }
+            eng.b_audio = [eng.dev newBufferWithLength:size_t(N) * eng.dim * 2 options:MTLResourceStorageModeShared];
+            { uint16_t* h = (uint16_t*)[eng.b_audio contents]; for (size_t i = 0; i < af.size(); ++i) h[i] = f32_to_f16_bits(af[i]); }
+            eng.audio_p0 = p0; eng.audio_n = N;
+            const auto t2 = std::chrono::high_resolution_clock::now();
+            eng.reset_states(); int pos = 0; int32_t tok = 0;
+            eng.prefill_range(ids, 0, ids.size(), pos, true, false, &tok, nullptr, nullptr);
+            eng.b_audio = nil; eng.audio_n = 0;
+            const auto t3 = std::chrono::high_resolution_clock::now();
+            std::vector<int32_t> outv{tok};
+            const int lim = std::min(asr_max_tokens, eng.max_seq - pos - 9);
+            if (!eng.is_eos(tok) && lim > 1) {   // decode greedy berpipa (1.8.4.dev18)
+                int slot = 0; const int32_t t0k = tok;
+                eng.pipe_submit(&t0k, 0, pos, slot);
+                for (int i = 1; i < lim; ++i) {
+                    const bool chain = i + 1 < lim;
+                    if (chain) eng.pipe_submit(nullptr, slot, pos + 1, slot ^ 1);
+                    const int32_t t = eng.pipe_wait(slot); ++pos; outv.push_back(t);
+                    if (eng.is_eos(t)) { if (chain) eng.pipe_wait(slot ^ 1); break; }
+                    if (!chain) break;
+                    slot ^= 1;
+                }
+            }
+            const auto t4 = std::chrono::high_resolution_clock::now();
+            auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            printf("ASR:{\"mel_ms\":%.1f,\"enc_wall_ms\":%.1f,\"enc_gpu_ms\":%.1f,\"mel_load_ms\":%.1f,\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"prompt\":%zu,\"audio_tok\":%d,\"ids\":[",
+                   ms(t0, tm), ms(t1, t2), enc_gpu, ms(t0, t1), ms(t2, t3), ms(t3, t4), ids.size(), N);
+            for (size_t i = 0; i < outv.size(); ++i) printf(i ? ",%d" : "%d", outv[i]);
+            printf("]}\n");
+            return 0;
+        }
         if (!state_path.empty() && eng.load_snapshot_file(eng.ram_snap, state_path)) {
             fprintf(stderr, "▸ Loaded Baked KV State: %s (%d toks, %.1f MB)\n", state_path.c_str(), eng.ram_snap.pos, eng.ram_snap.bytes() / 1e6);
         }

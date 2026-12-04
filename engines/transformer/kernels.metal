@@ -2188,3 +2188,10 @@ DECL_ATTN_SPLIT_G(attn_split_g4_64, 64, 4)
 DECL_ATTN_SPLIT_G(attn_split_g2_128, 128, 2)
 DECL_ATTN_SPLIT_G(attn_split_g4_128, 128, 4)
 DECL_ATTN_SPLIT_G(attn_split_g2_256, 256, 2)
+
+// 1.8.5.dev5: salin baris half (injeksi embedding audio ke b_x saat prefill ASR)
+kernel void copy_half(device const half* src [[buffer(0)]], device half* dst [[buffer(1)]], constant uint& n [[buffer(2)]],
+                      uint i [[thread_position_in_grid]])
+{
+    if (i < n) dst[i] = src[i];
+}
