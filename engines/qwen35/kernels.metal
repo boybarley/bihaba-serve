@@ -4542,7 +4542,8 @@ kernel void q4_hc_sumact2(device const half* d4 [[buffer(0)]], device const floa
 // kunci blok 128] — kunci blok blok yang berakhir di t (t ≡ r−1 mod r): mean 4 kunci mentah → RMSNorm(k_layernorm) → RoPE di
 // posisi t − (r−1). Query indexer: RMSNorm(q_layernorm) per head → RoPE di posisinya. Skor blok b < (p+1)/r:
 // Σ_h relu(q_h·k_b)/√hd; top-k (k = min(budget/r, ⌊kv/r⌋)) per query + blok parsial sendiri → bitmask → attention bermask.
-struct IdxParams { int M, pos, n_heads, hd, rope_half, max_seq, r, kslot_base_div256, nb, k, words; float eps; };
+struct IdxParams { int M, pos, n_heads, hd, rope_half, max_seq, r, kslot_base_div256, nb, k, words, act; float eps; };
+// act = seleksi QSA aktif di langkah ini (KV > budget): query indexer hanya dihitung bila perlu.
 
 // grid (M), TG 128 (= hd): simpan kunci mentah ke cache; query ternormalisasi + RoPE → iq [M][nh][hd] f32
 kernel void q4_idx_prep(device const half* iqk [[buffer(0)]], device half* kc [[buffer(1)]], device float* iq [[buffer(2)]],
@@ -4554,6 +4555,7 @@ kernel void q4_idx_prep(device const half* iqk [[buffer(0)]], device half* kc [[
     const int t = p.pos + int(m), HD = p.hd, W = (p.n_heads + 1) * HD;
     const device half* row = iqk + ulong(m) * ulong(W);
     kc[ulong(p.kslot_base_div256) * 256UL + ulong(t) * 256UL + ulong(d)] = row[p.n_heads * HD + int(d)];
+    if (!p.act) return;
     for (int h = 0; h < p.n_heads; ++h) {
         const float x = float(row[h * HD + int(d)]);
         float v = simd_sum(x * x);
@@ -4890,4 +4892,56 @@ kernel void q4_attn_pf_qsa(
             attn_out[o] = half((of[i].thread_elements()[q] * inv) / (1.0f + exp(-g)));
         }
     }
+}
+
+// Decode (M = 1): prep + kunci blok dalam satu kernel (baris t sendiri dari register, t−1..t−r+1 dari cache).
+// Dijalankan serentak dengan qk_rope (slot cache berbeda) → tanpa barrier tambahan saat seleksi belum aktif.
+kernel void q4_idx_dec(device const half* iqk [[buffer(0)]], device half* kc [[buffer(1)]], device float* iq [[buffer(2)]],
+                       device const half* qn_w [[buffer(3)]], device const half* kn_w [[buffer(4)]],
+                       device const half* cos_t [[buffer(5)]], device const half* sin_t [[buffer(6)]],
+                       constant IdxParams& p [[buffer(7)]], uint d [[thread_index_in_threadgroup]])
+{
+    threadgroup float red[4];
+    threadgroup float xs[128];
+    const int t = p.pos, HD = p.hd, R = p.rope_half, r = p.r;
+    device half* base = kc + ulong(p.kslot_base_div256) * 256UL;
+    const half raw = iqk[p.n_heads * HD + int(d)];
+    base[ulong(t) * 256UL + ulong(d)] = raw;
+    if (p.act) {
+        for (int h = 0; h < p.n_heads; ++h) {
+            const float x = float(iqk[h * HD + int(d)]);
+            float v = simd_sum(x * x);
+            if ((d & 31u) == 0) red[d >> 5] = v;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float inv = rsqrt((red[0] + red[1] + red[2] + red[3]) / float(HD) + p.eps);
+            xs[d] = float(half(x * inv * float(qn_w[d])));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float o = xs[d];
+            if (int(d) < 2 * R) {
+                const int j = int(d) % R;
+                const float c = float(cos_t[ulong(t) * ulong(R) + ulong(j)]), sn = float(sin_t[ulong(t) * ulong(R) + ulong(j)]);
+                o = (int(d) < R) ? xs[d] * c - xs[d + R] * sn : xs[d] * c + xs[d - R] * sn;
+            }
+            iq[ulong(h) * ulong(HD) + ulong(d)] = o;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if ((t % r) != r - 1) return;
+    float acc = float(raw);
+    for (int i = 1; i < r; ++i) acc += float(base[ulong(t - i) * 256UL + ulong(d)]);
+    const float x = float(half(acc / float(r)));
+    float v = simd_sum(x * x);
+    if ((d & 31u) == 0) red[d >> 5] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = rsqrt((red[0] + red[1] + red[2] + red[3]) / float(HD) + p.eps);
+    xs[d] = float(half(x * inv * float(kn_w[d])));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int ps = t - (r - 1);
+    float o = xs[d];
+    if (int(d) < 2 * R) {
+        const int j = int(d) % R;
+        const float c = float(cos_t[ulong(ps) * ulong(R) + ulong(j)]), sn = float(sin_t[ulong(ps) * ulong(R) + ulong(j)]);
+        o = (int(d) < R) ? xs[d] * c - xs[d + R] * sn : xs[d] * c + xs[d - R] * sn;
+    }
+    base[ulong(t) * 256UL + ulong(HD) + ulong(d)] = half(o);
 }
