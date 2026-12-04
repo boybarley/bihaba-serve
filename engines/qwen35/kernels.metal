@@ -4148,7 +4148,8 @@ template [[host_name("attn_pf_flash256_w_pf")]] [[kernel]] decltype(attn_pf_flas
 // diawali GatedResidual:  n = rms_per_grup(h)·w  →  d = W_down·n (lowrank + hc kolom)  →  mix = σ(W_up·silu(d[:lr]/hc))
 //   masukan cabang x = mean_s(mix ⊙ n)  →  cabang  →  h[s] += y · 2σ(d[lr+s]/hc).
 struct HCParams { int M, dim, hc, lowrank, dn, mode; float eps; };
-// mode: bit0 injeksi (h += y·2σ(d[lr+s]/hc)), bit1 set (h = y, aliran = embedding diulang), bit2 tambah PLE (h += pl)
+// mode: bit0 injeksi (h += y·2σ(d[lr+s]/hc)), bit1 set (h = y, aliran = embedding diulang), bit2 tambah PLE (h += pl),
+//       bit3 hn per aliran [hc][M][dim] (prefill split-K: tiap aliran = matriks M × dim bersebelahan)
 
 inline float tg_sum256(float v, threadgroup float* red, uint tid) {
     v = simd_sum(v);
@@ -4192,7 +4193,8 @@ kernel void q4_hc_in(device float* h [[buffer(0)]], device const half* y [[buffe
         ss = fma(v, v, ss);
     }
     const float inv = rsqrt(tg_sum1024(ss, red, tid, ntg) / float(D) + p.eps);
-    for (int i = int(tid); i < D; i += int(ntg)) hn[base + i] = half(h[base + i] * inv * float(w[s * D + i]));
+    const ulong ob = (p.mode & 8) ? (ulong(s) * ulong(p.M) + ulong(m)) * ulong(D) : base;
+    for (int i = int(tid); i < D; i += int(ntg)) hn[ob + i] = half(h[base + i] * inv * float(w[s * D + i]));
 }
 
 // grid (lowrank, M): a = silu(d[:lr] / hc)
@@ -4214,7 +4216,8 @@ kernel void q4_hc_mix(device const half* u [[buffer(0)]], device const half* hn 
     float acc = 0.0f;
     for (int s = 0; s < p.hc; ++s) {
         const float g = 1.0f / (1.0f + exp(-float(u[base + ulong(s * D)])));
-        acc = fma(g, float(hn[base + ulong(s * D)]), acc);
+        const ulong hi = (p.mode & 8) ? (ulong(s) * ulong(p.M) + ulong(m)) * ulong(D) + ulong(i) : base + ulong(s * D);
+        acc = fma(g, float(hn[hi]), acc);
     }
     xn[ulong(m) * ulong(D) + ulong(i)] = half(acc / float(p.hc));
     x_out[ulong(m) * ulong(D) + ulong(i)] = half(0.0f);
@@ -4481,4 +4484,20 @@ kernel void q4_dmm_bf16(device const half* A [[buffer(0)]], device const ushort*
     for (int i = 0; i < 4; ++i)
         #pragma unroll
         for (int j = 0; j < 4; ++j) q4_dm_store(c[i][j], mr + i * 8, nc + j * 8, p.M, p.N, C, fm, fn);
+}
+
+// Prefill split-K down: d = Σ_s d_s (parsial per aliran, [hc][M][dn]) → hd [M][dn] (half), a = silu(d[:lr]/hc).
+kernel void q4_hc_sumact(device const half* d4 [[buffer(0)]], device half* d [[buffer(1)]], device half* a [[buffer(2)]],
+                         constant HCParams& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]])
+{
+    const int j = int(gid.x), m = int(gid.y);
+    if (j >= p.dn || m >= p.M) return;
+    float t = 0.0f;
+    for (int s = 0; s < p.hc; ++s) t += float(d4[(ulong(s) * ulong(p.M) + ulong(m)) * ulong(p.dn) + ulong(j)]);
+    const half th = half(t);
+    d[ulong(m) * ulong(p.dn) + ulong(j)] = th;
+    if (j < p.lowrank) {
+        const float v = float(th) / float(p.hc);
+        a[ulong(m) * ulong(p.lowrank) + ulong(j)] = half(v / (1.0f + exp(-v)));
+    }
 }
