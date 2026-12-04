@@ -366,7 +366,7 @@ struct Qwen35Engine {
     id<MTLBuffer> b_h = nil, b_hn = nil, b_hd = nil, b_hw = nil, b_hu = nil, b_ple_emb = nil, b_ple_v = nil, b_ple_o = nil, b_ple_xc = nil;
     id<MTLComputePipelineState> pso_hc_in = nil, pso_hc_act = nil, pso_hc_mix = nil, pso_ple_gate = nil, pso_ple_conv = nil,
                                 pso_ple_state = nil, pso_dmv_bf16 = nil, pso_topk_f32 = nil, pso_hc_upmix = nil;
-    // BIHABA_Q4_FUSE=0 → jalur act + up + mix terpisah; BIHABA_Q4_SKIP=bit (profil, hasil rusak): 1 hc_in, 2 down, 4 up/mix, 8 PLE
+    // BIHABA_Q4_FUSE=0 → jalur act + up + mix terpisah; BIHABA_Q4_SKIP=bit (profil, hasil rusak): 1 hc_in, 2 down, 4 up/mix, 8 PLE GPU, 16 router BF16, 32 PLE CPU
     bool q4_fuse = true; int q4_skip = 0;
     id<MTLBuffer> b_router_f = nil;   // logit router f32 (Qwen4)
     int num_experts=0, top_k=4, moe_inter=512, shared_inter=512, dense_inter=0, max_seq=4096;
@@ -1766,6 +1766,7 @@ struct Qwen35Engine {
     void enc_qmv(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> inp, const QTensor& qt, id<MTLBuffer> outp,
                  bool add_res, int in_row = 0, int out_row = 0) {
         if (qt.bits == 16) {   // Qwen4 router BF16 → logit f32 (tanpa add_res; satu-satunya pemakai)
+            if (q4_skip & 16) return;
             QMVMultiParams p{M, qt.K, qt.N, 0};
             set_pso(e, pso_dmv_bf16);
             [e setBuffer:inp offset:NSUInteger(in_row) * NSUInteger(qt.K) * 2 atIndex:0];
@@ -2318,7 +2319,7 @@ struct Qwen35Engine {
         }
         const auto t_enc0 = std::chrono::steady_clock::now();
         memcpy([b_tok contents], ids, size_t(M) * sizeof(int32_t));
-        if (q4 && ple_layer >= 0) q4_ple_embed(ids, M);
+        if (q4 && ple_layer >= 0 && !(q4_skip & 32)) q4_ple_embed(ids, M);
         // vision: posisi MRoPE per baris (teks sebelum gambar: s; token gambar: pos3; sesudah gambar: s + delta)
         cur_mrope = vis.active;
         if (cur_mrope) {
