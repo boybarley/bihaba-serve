@@ -45,6 +45,7 @@ struct DeltaNetParams   { int32_t M, n_kh, n_vh, k_hd, v_hd; float eps; };
 struct HCParams         { int32_t M, dim, hc, lowrank, dn, mode; float eps; };
 struct PLEConvParams    { int32_t M, C, K, dil; };
 struct Q4DmmParams      { int32_t M, N, K; };
+struct IdxParams        { int32_t M, pos, n_heads, hd, rope_half, max_seq, r, kslot_base_div256, nb, k, words; float eps; };
 struct QKNormRopeParams { int32_t M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int32_t mrope = 0, mr_hlim = 0, mr_wlim = 0; };
 struct GQA256Params     { int32_t M, n_heads, n_kv_heads, pos, max_seq; };
 struct AttnSplitParams  { int32_t M, n_heads, n_kv_heads, pos, max_seq, n_blk; };
@@ -82,6 +83,8 @@ struct LayerMeta {
     QTensor hca_down, hca_up, hcm_down, hcm_up;
     QTensor hca_dn4[8], hcm_dn4[8];   // down dipecah per aliran (K = dim, N = lowrank) untuk prefill split-K
     BufSlice hca_inj, hcm_inj;        // baris inject W_down (hc × hc·dim) padat half untuk q4_hc_inj
+    QTensor idx_qk;                   // Qwen4 QSA: index_qk_proj [(nh + 1)·hd, dim]
+    BufSlice idx_qn, idx_kn;          // q_layernorm / k_layernorm (1+w)
 };
 
 struct MappedFile {
@@ -372,6 +375,12 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_hc_in = nil, pso_hc_act = nil, pso_hc_mix = nil, pso_ple_gate = nil, pso_ple_conv = nil,
                                 pso_ple_state = nil, pso_dmv_bf16 = nil, pso_topk_f32 = nil, pso_hc_upmix = nil, pso_dmm_bf16 = nil, pso_hc_sumact = nil, pso_hc_inj = nil, pso_hc_sumact2 = nil;
     id<MTLBuffer> b_inj = nil;
+    // QSA (konteks > qsa_budget): indexer per layer attention. Slot cache K ekstra (indeks n_kv_heads) = [kunci mentah | kunci blok].
+    bool qsa = false; int qsa_nh = 4, qsa_hd = 128, qsa_budget = 2048, qsa_r = 4, qsa_words = 0, qsa_nbmax = 0;
+    id<MTLBuffer> b_iqk = nil, b_iq = nil, b_isc = nil, b_imask = nil;
+    id<MTLComputePipelineState> pso_idx_prep = nil, pso_idx_block = nil, pso_idx_score = nil, pso_idx_topk = nil,
+                                pso_qsa_attn = nil, pso_qsa_pf = nil;
+    int kslots() const { return n_kv_heads + (qsa ? 1 : 0); }
     id<MTLBuffer> b_hd4 = nil;
     bool q4_splitk = true;   // BIHABA_Q4_SPLITK=0 → down prefill satu GEMM K = hc·dim
     // BIHABA_Q4_FUSE=0 → jalur act + up + mix terpisah; BIHABA_Q4_SKIP=bit (profil, hasil rusak): 1 hc_in, 2 down, 4 up/mix, 8 PLE GPU, 16 router BF16, 32 PLE CPU
@@ -831,11 +840,18 @@ struct Qwen35Engine {
             const uint64_t seed = tc[@"seed"] ? [tc[@"seed"] unsignedLongLongValue] : 1234ULL;
             const uint64_t half_ = std::max<uint64_t>(1, (0x7FFFFFFFFFFFFFFFULL / uint64_t(std::max(vocab, 1))) / 2);
             for (int i = 0; i < ng_n; ++i) ng_mult[i] = 2 * (smix(seed + 0x9E3779B97F4A7C15ULL * uint64_t(i + 1)) % half_) + 1;
-            const int qsa_budget = tc[@"indexer_budget"] ? [tc[@"indexer_budget"] intValue] : 2048;
-            if (max_seq > qsa_budget) {
-                fprintf(stderr, "  [Qwen4] konteks dibatasi %d token (indexer QSA untuk konteks lebih panjang belum diimplementasi)\n", qsa_budget);
+            qsa_budget = tc[@"indexer_budget"] ? [tc[@"indexer_budget"] intValue] : 2048;
+            qsa_r      = tc[@"indexer_compress_ratio"] ? [tc[@"indexer_compress_ratio"] intValue] : 4;
+            qsa_nh     = tc[@"indexer_n_heads"] ? [tc[@"indexer_n_heads"] intValue] : 4;
+            qsa_hd     = tc[@"indexer_head_dim"] ? [tc[@"indexer_head_dim"] intValue] : 128;
+            const int ikv = tc[@"indexer_kv_heads"] ? [tc[@"indexer_kv_heads"] intValue] : 1;
+            qsa = true;
+            if (ikv != 1 || qsa_nh != 4 || qsa_hd != 128 || qsa_r < 1 || qsa_budget % qsa_r) qsa = false;
+            if (!qsa && max_seq > qsa_budget) {
+                fprintf(stderr, "  [Qwen4] indexer QSA tidak didukung untuk konfigurasi ini → konteks dibatasi %d token\n", qsa_budget);
                 max_seq = qsa_budget;
             }
+            if (qsa && max_seq / qsa_r + 1 > 1024 * 32) { fprintf(stderr, "✗ Qwen4: --max-seq terlalu besar untuk QSA\n"); return false; }
         }
 
         // Layer types
@@ -1237,6 +1253,12 @@ struct Qwen35Engine {
                 L.o = qt_from_st(sa + ".o_proj", q_full);
                 small_refs.push_back({&L.q_norm, load_small_f16(sa + ".q_norm.weight")});
                 small_refs.push_back({&L.k_norm, load_small_f16(sa + ".k_norm.weight")});
+                if (q4 && qsa) {
+                    L.idx_qk = qt_from_st(sa + ".indexer.index_qk_proj", dim);
+                    small_refs.push_back({&L.idx_qn, load_small_f16(sa + ".indexer.q_layernorm.weight")});
+                    small_refs.push_back({&L.idx_kn, load_small_f16(sa + ".indexer.k_layernorm.weight")});
+                    if (L.idx_qk.N != (qsa_nh + 1) * qsa_hd) { fprintf(stderr, "✗ Qwen4 layer %d: index_qk_proj harus %d baris\n", i, (qsa_nh + 1) * qsa_hd); exit(1); }
+                }
             }
             std::string mp = sp + ".mlp";
             if (is_moe) {
@@ -1506,6 +1528,20 @@ struct Qwen35Engine {
             pso_hc_inj   = make_pso(dev, lib, "q4_hc_inj", false, bf);
             pso_hc_sumact2 = make_pso(dev, lib, "q4_hc_sumact2", false, bf);
             b_inj = mkbuf(size_t(MAX_P) * size_t(hc_count) * 4);
+            if (qsa) {
+                pso_idx_prep  = make_pso(dev, lib, "q4_idx_prep",  false, bf);
+                pso_idx_block = make_pso(dev, lib, "q4_idx_block", false, bf);
+                pso_idx_score = make_pso(dev, lib, "q4_idx_score", false, bf);
+                pso_idx_topk  = make_pso(dev, lib, "q4_idx_topk",  false, bf);
+                pso_qsa_attn  = make_pso(dev, lib, "q4_qsa_attn",  false, bf);
+                pso_qsa_pf    = make_pso(dev, lib, "q4_attn_pf_qsa", false, bf);
+                qsa_nbmax = max_seq / qsa_r;
+                qsa_words = (qsa_nbmax + 1 + 31) / 32;
+                b_iqk   = mkbuf(size_t(MAX_P) * size_t((qsa_nh + 1) * qsa_hd) * 2);
+                b_iq    = mkbuf(size_t(MAX_P) * size_t(qsa_nh * qsa_hd) * 4);
+                b_isc   = mkbuf(size_t(MAX_P) * size_t(std::max(qsa_nbmax, 1)) * 4);
+                b_imask = mkbuf(size_t(MAX_P) * size_t(qsa_words) * 4);
+            }
             if (const char* v = getenv("BIHABA_Q4_SPLITK")) q4_splitk = atoi(v) != 0;
             b_hd4 = mkbuf(size_t(MAX_P) * size_t(hc_count) * size_t(hc_lowrank + hc_count) * 2);
             if (const char* v = getenv("BIHABA_Q4_FUSE")) q4_fuse = atoi(v) != 0;
@@ -1599,7 +1635,8 @@ struct Qwen35Engine {
                 dn_hist_dec[i] = mkbuf(size_t(MAX_M) * size_t(lin_vh) * sizeof(float));
             } else {
                 size_t kv_bytes = size_t(n_kv_heads) * size_t(max_seq) * size_t(head_dim) * 2;
-                k_caches[i] = mkbuf(kv_bytes); v_caches[i] = mkbuf(kv_bytes);
+                k_caches[i] = mkbuf(size_t(kslots()) * size_t(max_seq) * size_t(head_dim) * 2);   // + slot indexer QSA
+                v_caches[i] = mkbuf(kv_bytes);
             }
         }
         reset_states();
@@ -1691,14 +1728,14 @@ struct Qwen35Engine {
                 snap.dn_data[l].resize(dl);
                 memcpy(snap.dn_data[l].data(), [dn_states[l] contents], dl);
             } else {
-                snap.k_data[l].resize(size_t(n_kv_heads) * pos_bytes);
+                snap.k_data[l].resize(size_t(kslots()) * pos_bytes);
                 snap.v_data[l].resize(size_t(n_kv_heads) * pos_bytes);
                 const uint8_t* kp = (const uint8_t*)[k_caches[l] contents];
                 const uint8_t* vp = (const uint8_t*)[v_caches[l] contents];
-                for (int h = 0; h < n_kv_heads; ++h) {
+                for (int h = 0; h < kslots(); ++h)
                     memcpy(snap.k_data[l].data() + size_t(h) * pos_bytes, kp + size_t(h) * head_stride_bytes, pos_bytes);
+                for (int h = 0; h < n_kv_heads; ++h)
                     memcpy(snap.v_data[l].data() + size_t(h) * pos_bytes, vp + size_t(h) * head_stride_bytes, pos_bytes);
-                }
             }
         }
     }
@@ -1715,10 +1752,10 @@ struct Qwen35Engine {
             } else {
                 uint8_t* kp = (uint8_t*)[k_caches[l] contents];
                 uint8_t* vp = (uint8_t*)[v_caches[l] contents];
-                for (int h = 0; h < n_kv_heads; ++h) {
+                for (int h = 0; h < kslots(); ++h)
                     memcpy(kp + size_t(h) * head_stride_bytes, snap.k_data[l].data() + size_t(h) * pos_bytes, pos_bytes);
+                for (int h = 0; h < n_kv_heads; ++h)
                     memcpy(vp + size_t(h) * head_stride_bytes, snap.v_data[l].data() + size_t(h) * pos_bytes, pos_bytes);
-                }
             }
         }
     }
@@ -1777,7 +1814,7 @@ struct Qwen35Engine {
             uint64_t sz[2] = {0, 0};
             if (fread(sz, sizeof(uint64_t), 2, f) != 2) return fail("data layer terpotong");
             const bool dn = (layers[l].type == 0);
-            const uint64_t e0 = dn ? uint64_t([conv_states[l] length]) : kv_bytes;
+            const uint64_t e0 = dn ? uint64_t([conv_states[l] length]) : kv_bytes / uint64_t(n_kv_heads) * uint64_t(kslots());
             const uint64_t e1 = dn ? uint64_t([dn_states[l] length])   : kv_bytes;
             if (sz[0] != e0 || sz[1] != e1) return fail("ukuran state layer tidak cocok");
             auto& d0 = dn ? snap.conv_data[l] : snap.k_data[l];
@@ -2262,7 +2299,39 @@ struct Qwen35Engine {
             bar(e);
         } else {
             enc_full_qkv(e, M, l);
+            const bool qsa_on = qsa && L.idx_qk.N > 0;
+            const bool qsa_act = qsa_on && pos + M > qsa_budget;   // mlx-lm: seleksi hanya bila KV > budget
+            IdxParams ip{M, pos, qsa_nh, qsa_hd, rope_dim / 2, max_seq, qsa_r, n_kv_heads * max_seq,
+                         (pos + M) / qsa_r, 0, qsa_words, rms_eps};
+            ip.k = std::min(qsa_budget / qsa_r, ip.nb);
+            if (qsa_on) enc_qmv(e, M, b_xn, L.idx_qk, b_iqk, false);   // serentak dengan proyeksi q/k/v
             bar(e);
+            if (qsa_on) {
+                set_pso(e, pso_idx_prep);
+                [e setBuffer:b_iqk offset:0 atIndex:0]; [e setBuffer:k_caches[l] offset:0 atIndex:1]; [e setBuffer:b_iq offset:0 atIndex:2];
+                [e setBuffer:L.idx_qn.buf offset:L.idx_qn.off atIndex:3];
+                [e setBuffer:cos_s.buf offset:cos_s.off atIndex:4]; [e setBuffer:sin_s.buf offset:sin_s.off atIndex:5];
+                [e setBytes:&ip length:sizeof(ip) atIndex:6];
+                [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(qsa_hd, 1, 1)];
+                bar(e);
+                set_pso(e, pso_idx_block);
+                [e setBuffer:k_caches[l] offset:0 atIndex:0]; [e setBuffer:L.idx_kn.buf offset:L.idx_kn.off atIndex:1];
+                [e setBuffer:cos_s.buf offset:cos_s.off atIndex:2]; [e setBuffer:sin_s.buf offset:sin_s.off atIndex:3];
+                [e setBytes:&ip length:sizeof(ip) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(qsa_hd, 1, 1)];
+                bar(e);
+            }
+            if (qsa_act) {
+                set_pso(e, pso_idx_score);
+                [e setBuffer:k_caches[l] offset:0 atIndex:0]; [e setBuffer:b_iq offset:0 atIndex:1]; [e setBuffer:b_isc offset:0 atIndex:2];
+                [e setBytes:&ip length:sizeof(ip) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake((ip.nb + 31) / 32, (M + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(e);
+                set_pso(e, pso_idx_topk);
+                [e setBuffer:b_isc offset:0 atIndex:0]; [e setBuffer:b_imask offset:0 atIndex:1]; [e setBytes:&ip length:sizeof(ip) atIndex:2];
+                [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(e);
+            }
 
             QKNormRopeParams qp{M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq, rms_eps};
             if (cur_mrope) { qp.mrope = 1; qp.mr_hlim = mr_hlim; qp.mr_wlim = mr_wlim; }
@@ -2277,7 +2346,20 @@ struct Qwen35Engine {
             [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             bar(e);
 
-            if (M <= MAX_M && pos + M >= attn_split_min && pso_attn_split) {
+            if (qsa_act) {   // Qwen4 QSA: attention hanya ke blok terpilih (bitmask per query)
+                GQA256Params gp{M, n_heads, n_kv_heads, pos, max_seq};
+                const int qw = qsa_words;
+                set_pso(e, M <= MAX_M ? pso_qsa_attn : pso_qsa_pf);
+                [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:b_gate offset:0 atIndex:1];
+                [e setBuffer:k_caches[l] offset:0 atIndex:2]; [e setBuffer:v_caches[l] offset:0 atIndex:3];
+                [e setBuffer:b_att offset:0 atIndex:4]; [e setBytes:&gp length:sizeof(gp) atIndex:5];
+                [e setBuffer:b_imask offset:0 atIndex:6]; [e setBytes:&qw length:sizeof(qw) atIndex:7];
+                if (M <= MAX_M)
+                    [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                else
+                    [e dispatchThreadgroups:MTLSizeMake((M + 31) / 32, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(e);
+            } else if (M <= MAX_M && pos + M >= attn_split_min && pso_attn_split) {
                 // Konteks panjang: bagi sekuens ke n_blk threadgroup per head (≈256 token per blok), lalu gabungkan.
                 const int nblk = std::min(int(ATTN_MAX_BLK), (pos + M + 255) / 256);
                 AttnSplitParams ap{M, n_heads, n_kv_heads, pos, max_seq, nblk};

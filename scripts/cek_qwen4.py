@@ -2,6 +2,7 @@
 """Oracle Qwen4-35B-A3B dari mlx-lm PR #2141: token greedy + top-5 logit per langkah + kecepatan.
 
   ~/q4-env/bin/python scripts/cek_qwen4.py ~/models/Qwen4-35B-A3B-4bit [--n 64] [--prompt "…"] [--out FILE.json] [--f32]
+      --panjang N: prompt ±N token (dokumen catatan berkode + pertanyaan tentang catatan awal) → menguji QSA (> 2048)
       --f32: skala/bias & aktivasi float32 = rujukan presisi tinggi (bihaba memakai aliran residual f32; acuan
              kebenaran yang adil, karena mlx-lm bf16 sendiri menyimpang dari f32 sesudah ±8 token)
   python3 scripts/cek_qwen4.py MODEL --bandingkan FILE.json [--bin ./build/bihaba-qwen35]
@@ -25,13 +26,15 @@ PROMPT = ("Jelaskan dalam tiga kalimat bagaimana mesin inferensi lokal di komput
 def main() -> None:
     args = sys.argv[1:]
     n, out, prompt, cmp_file, cmp_ids = 64, None, PROMPT, None, None
-    for flag in ("--n", "--out", "--prompt", "--bandingkan", "--ids-bihaba"):
+    panjang = 0
+    for flag in ("--n", "--out", "--prompt", "--bandingkan", "--ids-bihaba", "--panjang"):
         if flag in args:
             i = args.index(flag); v = args[i + 1]; del args[i:i + 2]
             if flag == "--n": n = int(v)
             elif flag == "--out": out = v
             elif flag == "--prompt": prompt = v
             elif flag == "--bandingkan": cmp_file = v
+            elif flag == "--panjang": panjang = int(v)
             else: cmp_ids = [int(x) for x in v.split()]
     if cmp_file:   # bandingkan id keluaran engine dengan oracle tersimpan
         ref = json.load(open(cmp_file))
@@ -45,7 +48,8 @@ def main() -> None:
             td = tempfile.mkdtemp()
             ids_f, t5_f = f"{td}/ids.txt", f"{td}/top5.txt"
             open(ids_f, "w").write(" ".join(map(str, ref["prompt_ids"])))
-            r = subprocess.run([binp, str(Path(args[0]).expanduser()), "--ids-gen", ids_f, str(len(a)), t5_f],
+            ms = str(max(4096, len(ref["prompt_ids"]) + len(a) + 64))
+            r = subprocess.run([binp, str(Path(args[0]).expanduser()), "--max-seq", ms, "--ids-gen", ids_f, str(len(a)), t5_f],
                                capture_output=True, text=True)
             if r.returncode != 0:
                 sys.exit(f"engine gagal ({r.returncode}):\n{r.stderr[-3000:]}")
@@ -93,6 +97,23 @@ def main() -> None:
     model, tok = load(model_dir)
     if f32:
         model.set_dtype(mx.float32)
+    if panjang:
+        import random
+        rng = random.Random(7)
+        suku = ["ka", "ri", "mo", "ta", "lu", "se", "pa", "no", "di", "ga", "ve", "zu"]
+        kota = ["Ambon", "Medan", "Kupang", "Sorong", "Padang", "Manado", "Jambi", "Palu", "Tegal", "Bima"]
+        bagian, i = [], 0
+        while True:
+            kode = "".join(rng.choice(suku) for _ in range(3)) + str(rng.randint(10, 99))
+            bagian.append(f"Catatan {i + 1}: tim di {rng.choice(kota)} menyimpan arsip nomor {rng.randint(100, 999)} "
+                          f"dengan kode akses {kode}; arsip ini diperiksa setiap {rng.randint(2, 9)} minggu sekali.")
+            i += 1
+            if len(tok.encode(" ".join(bagian))) >= panjang:
+                break
+        target = 3   # catatan awal: jauh di luar 2048 token terakhir
+        kode_t = bagian[target - 1].split("kode akses ")[1].split(";")[0]
+        prompt = (" ".join(bagian) + f"\n\nPertanyaan: apa kode akses pada Catatan {target}? Jawab hanya kodenya.")
+        print(f"prompt panjang: {i} catatan, jawaban benar = {kode_t}")
     msgs = [{"role": "user", "content": prompt}]
     try:
         text = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, enable_thinking=False)

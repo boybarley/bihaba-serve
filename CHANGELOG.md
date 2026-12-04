@@ -1,11 +1,11 @@
 # Changelog
 
 ## Unreleased (1.8.5.dev7)
-### Qwen4-35B-A3B (`qwen4_moe`), first stage: text up to 2048 tokens in the qwen35 engine
+### Qwen4-35B-A3B (`qwen4_moe`) in the qwen35 engine (text)
 - Written from the mlx-lm PR #2141 reference (`qwen4_exp`). The residual stream is 4 hyper-connection streams in f32. Each sub-layer starts with a GatedResidual: per-group RMSNorm, a low-rank mix and a per-stream inject. A final mixer replaces the final norm.
 - PLE n-gram at layer 2. The hash (splitmix64 over 2- and 3-grams, reset at EOS) and the lookup of 16 rows from the 4-bit tables (about 11 GB, zero-copy mmap) run on the CPU. The gate, the dilated conv and its state run in Metal. The PLE state and n-gram history live in the DeltaNet conv buffer, so reset, snapshot and `.tstate` include them automatically.
 - DeltaNet output gate is sigmoid (`output_gate_type`); the BF16 router uses a new dense matvec kernel.
-- Limits of this stage: context is capped at 2048 tokens (the QSA indexer only activates above that), speculation is off, vision is not supported yet.
+- Long context (QSA indexer, above 2048 tokens) is implemented: raw and block keys are cached in an extra K-cache slot, so snapshots and `.tstate` include them. Scores are computed in tiles, the top 512 blocks are chosen by a 4-pass radix select on the GPU, and attention runs on copies of the decode and flash-prefill kernels with a block bitmask. The Qwen3.5 kernels are untouched. Speculation is still off and vision is not supported yet.
 - Testing tools: `--ids-gen FILE [N] [TOP5]` and `scripts/cek_qwen4.py` (mlx-lm oracle and comparison).
 - Correctness is measured against MLX in float32 (`cek_qwen4.py --f32`, `cek_qwen4_lapis.py` per layer), because mlx-lm in bf16 already drifts from float32 after about 8 tokens. bihaba's hidden-state error is never above mlx-lm's at any of the 80 measured points, and is 2–7× lower through layer 16. Greedy 64 tokens vs float32: bihaba 27–35 identical, mlx-lm bf16 8. The router writes f32 logits (with half logits, near-tied experts swapped).
 - Speed vs mlx-lm PR #2141 (512-token prompt, interleaved rounds): decode 73.0 vs 41.4 tok/s (+76%), prefill 500 vs 460 tok/s (+9%). Load 1.6 s after `scripts/align_safetensors.py` (6 of 7 shards of the mlx-community checkpoint were misaligned, which forced 18 GB of copies).

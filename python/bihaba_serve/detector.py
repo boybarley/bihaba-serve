@@ -11,7 +11,7 @@ from pathlib import Path
 # Qwen3.8 dibangun di atas arsitektur Qwen3.5 (DeltaNet + gated attention); engine memvalidasi dimensinya sendiri.
 QWEN35_ARCHS = {"qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text",
                 "qwen3_8", "qwen3_8_moe", "qwen3_8_text", "qwen3_8_moe_text",
-                "qwen4_moe", "qwen4_moe_text"}   # Qwen4: + hyper-connection & PLE (engine qwen35, teks ≤ 2048 token)
+                "qwen4_moe", "qwen4_moe_text"}   # Qwen4: + hyper-connection, PLE & QSA (engine qwen35, teks)
 TRANSFORMER_ARCHS = {"qwen2", "qwen3", "llama", "mistral"}
 
 
