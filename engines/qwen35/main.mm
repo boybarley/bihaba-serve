@@ -361,7 +361,8 @@ struct Qwen35Engine {
     size_t ple_st_off = 0, ple_hist_off = 0;   // di dalam conv_states[ple_layer] → ikut reset/snapshot/.tstate
     id<MTLBuffer> b_h = nil, b_hn = nil, b_hd = nil, b_hw = nil, b_hu = nil, b_ple_emb = nil, b_ple_v = nil, b_ple_o = nil, b_ple_xc = nil;
     id<MTLComputePipelineState> pso_hc_in = nil, pso_hc_act = nil, pso_hc_mix = nil, pso_ple_gate = nil, pso_ple_conv = nil,
-                                pso_ple_state = nil, pso_dmv_bf16 = nil;
+                                pso_ple_state = nil, pso_dmv_bf16 = nil, pso_topk_f32 = nil;
+    id<MTLBuffer> b_router_f = nil;   // logit router f32 (Qwen4)
     int num_experts=0, top_k=4, moe_inter=512, shared_inter=512, dense_inter=0, max_seq=4096;
     float rms_eps = 1e-6f;
     std::vector<int32_t> eos_ids;
@@ -1398,6 +1399,8 @@ struct Qwen35Engine {
             pso_ple_conv = make_pso(dev, lib, "q4_ple_conv", false, bf);
             pso_ple_state= make_pso(dev, lib, "q4_ple_state",false, bf);
             pso_dmv_bf16 = make_pso(dev, lib, "q4_dmv_bf16", false, bf);
+            pso_topk_f32 = make_pso(dev, lib, "q4_moe_topk_f32", false, bf);
+            b_router_f   = mkbuf(size_t(MAX_P) * size_t(std::max(num_experts, 256)) * 4);
             const size_t hcd = size_t(hc_count) * size_t(dim);
             b_h  = mkbuf(MAX_P * hcd * 4);
             b_hn = mkbuf(MAX_P * hcd * 2);
@@ -1713,12 +1716,12 @@ struct Qwen35Engine {
     //   lainnya    : qmv multi-token; M>8 tanpa MMA (3/8-bit) dipecah per 8 baris (kernelnya hanya 8 akumulator)
     void enc_qmv(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> inp, const QTensor& qt, id<MTLBuffer> outp,
                  bool add_res, int in_row = 0, int out_row = 0) {
-        if (qt.bits == 16) {   // Qwen4 router BF16 (tanpa add_res; satu-satunya pemakai)
+        if (qt.bits == 16) {   // Qwen4 router BF16 → logit f32 (tanpa add_res; satu-satunya pemakai)
             QMVMultiParams p{M, qt.K, qt.N, 0};
             set_pso(e, pso_dmv_bf16);
             [e setBuffer:inp offset:NSUInteger(in_row) * NSUInteger(qt.K) * 2 atIndex:0];
             [e setBuffer:qt.w_buf offset:qt.w atIndex:1];
-            [e setBuffer:outp offset:NSUInteger(out_row) * NSUInteger(qt.N) * 2 atIndex:4];
+            [e setBuffer:outp offset:NSUInteger(out_row) * NSUInteger(qt.N) * 4 atIndex:4];
             [e setBytes:&p length:sizeof(p) atIndex:5];
             [e dispatchThreadgroups:MTLSizeMake((qt.N + 7) / 8, (M + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             return;
@@ -2138,7 +2141,7 @@ struct Qwen35Engine {
                     [e dispatchThreadgroups:MTLSizeMake((L.router.N + 3) / 4 + 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
             } else {
-                enc_qmv(e, M, b_xn, L.router,  b_router_l, false);
+                enc_qmv(e, M, b_xn, L.router,  L.router.bits == 16 ? b_router_f : b_router_l, false);
                 enc_qmv(e, M, b_xn, L.sh_gate, b_sh_gl,    false);
             }
             if (!ov) enc_swiglu(e, M, b_xn, L.sh_gp, L.sh_up, b_sh_h);
@@ -2146,8 +2149,8 @@ struct Qwen35Engine {
 
             // Wave 2 (Concurrent): TopK+Softmax + Shared-Expert Down
             TopKParams tp{M, num_experts, top_k};
-            set_pso(e, pso_topk);
-            [e setBuffer:b_router_l offset:0 atIndex:0]; [e setBuffer:b_sh_gl offset:0 atIndex:1];
+            set_pso(e, L.router.bits == 16 ? pso_topk_f32 : pso_topk);
+            [e setBuffer:(L.router.bits == 16 ? b_router_f : b_router_l) offset:0 atIndex:0]; [e setBuffer:b_sh_gl offset:0 atIndex:1];
             [e setBuffer:b_top_ids offset:0 atIndex:2];  [e setBuffer:b_top_w offset:0 atIndex:3];
             [e setBuffer:b_sh_g offset:0 atIndex:4];     [e setBytes:&tp length:sizeof(tp) atIndex:5];
             [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];

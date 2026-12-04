@@ -4267,8 +4267,8 @@ kernel void q4_ple_state(device const half* xc [[buffer(0)]], device half* st [[
     }
 }
 
-// Matvec padat BF16 (router MoE Qwen4 tidak dikuantisasi). grid (⌈N/8⌉, ⌈M/8⌉), TG 256: 1 simdgroup = 1 baris × 8 token.
-kernel void q4_dmv_bf16(device const half* x [[buffer(0)]], device const ushort* w [[buffer(1)]], device half* out [[buffer(4)]],
+// Matvec padat BF16 → f32 (router MoE Qwen4 tidak dikuantisasi). grid (⌈N/8⌉, ⌈M/8⌉), TG 256: 1 simdgroup = 1 baris × 8 token.
+kernel void q4_dmv_bf16(device const half* x [[buffer(0)]], device const ushort* w [[buffer(1)]], device float* out [[buffer(4)]],
                         constant QMVMultiParams& p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
 {
@@ -4286,6 +4286,57 @@ kernel void q4_dmv_bf16(device const half* x [[buffer(0)]], device const ushort*
     }
     for (int mm = 0; mm < mc; ++mm) {
         const float t = simd_sum(acc[mm]);
-        if (lane == 0) out[ulong(m0 + mm) * ulong(p.N) + ulong(n)] = half(t);
+        if (lane == 0) out[ulong(m0 + mm) * ulong(p.N) + ulong(n)] = t;   // logit router f32 (seperti MLX)
+    }
+}
+
+// Qwen4: salinan moe_topk_and_shgate dengan logit router f32 (router BF16 padat; logit half menukar expert yang nyaris seri)
+kernel void q4_moe_topk_f32(
+    device const float* router_logits [[buffer(0)]], device const half* sh_gate_logit [[buffer(1)]],
+    device int* top_ids [[buffer(2)]], device float* top_w [[buffer(3)]],
+    device float* out_sh_g [[buffer(4)]], constant TopKParams& p [[buffer(5)]],
+    uint tg_x [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int m = int(tg_x);
+    if (m >= p.M) return;
+    const device float* r_row = router_logits + m * p.E;
+    float v[8];
+    float local_mx = -1e30f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int e = int(lane) + i * 32;
+        const float val = (e < p.E) ? float(r_row[e]) : -1e30f;
+        v[i] = val; local_mx = max(local_mx, val);
+    }
+    const float mx = simd_max(local_mx);
+    float local_sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int e = int(lane) + i * 32;
+        const float ev = (e < p.E) ? exp(v[i] - mx) : 0.0f;
+        v[i] = ev; local_sum += ev;
+    }
+    const float inv = 1.0f / max(simd_sum(local_sum), 1e-12f);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= inv;
+
+    float w_sum = 0.0f;
+    for (int k = 0; k < p.top_k; ++k) {
+        float lv = v[0]; int lslot = 0;
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) if (v[i] > lv) { lv = v[i]; lslot = i; }
+        const float gv = simd_max(lv);
+        const int win_lane = simd_min((lv == gv) ? int(lane) : 32);
+        const int win_e = simd_broadcast(int(lane) + lslot * 32, ushort(win_lane));
+        if (int(lane) == win_lane) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) if (i == lslot) v[i] = -2.0f;
+        }
+        if (lane == 0) { top_ids[m * p.top_k + k] = win_e; top_w[m * p.top_k + k] = gv; w_sum += gv; }
+    }
+    if (lane == 0) {
+        out_sh_g[m] = 1.0f / (1.0f + exp(-float(sh_gate_logit[m])));
+        const float w_inv = 1.0f / max(w_sum, 1e-12f);
+        for (int k = 0; k < p.top_k; ++k) top_w[m * p.top_k + k] *= w_inv;
     }
 }

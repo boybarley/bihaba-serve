@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Oracle Qwen4-35B-A3B dari mlx-lm PR #2141: token greedy + top-5 logit per langkah + kecepatan.
 
-  ~/q4-env/bin/python scripts/cek_qwen4.py ~/models/Qwen4-35B-A3B-4bit [--n 64] [--prompt "…"] [--out FILE.json]
+  ~/q4-env/bin/python scripts/cek_qwen4.py ~/models/Qwen4-35B-A3B-4bit [--n 64] [--prompt "…"] [--out FILE.json] [--f32]
+      --f32: skala/bias & aktivasi float32 = rujukan presisi tinggi (bihaba memakai aliran residual f32; acuan
+             kebenaran yang adil, karena mlx-lm bf16 sendiri menyimpang dari f32 sesudah ±8 token)
   python3 scripts/cek_qwen4.py MODEL --bandingkan FILE.json [--bin ./build/bihaba-qwen35]
       → engine bihaba dijalankan dengan id prompt oracle (--ids-gen), lalu token & top-5 logit dibandingkan.
 
@@ -85,7 +87,12 @@ def main() -> None:
     from mlx_lm import load
     from mlx_lm.models.cache import make_prompt_cache
 
+    f32 = "--f32" in args
+    if f32:
+        args.remove("--f32")
     model, tok = load(model_dir)
+    if f32:
+        model.set_dtype(mx.float32)
     msgs = [{"role": "user", "content": prompt}]
     try:
         text = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, enable_thinking=False)
