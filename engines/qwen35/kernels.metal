@@ -17,6 +17,11 @@ using namespace metal;
 
 constant bool ADD_RES_C [[function_constant(0)]];
 constant bool IS_BF16_C [[function_constant(1)]];   // true for Direct Zero-Copy .safetensors (BF16 scales/biases), false for .taalas2 (FP16)
+// 1.8.5.dev7: gerbang keluaran DeltaNet — Qwen3.5 silu(z), Qwen4 σ(z) (output_gate_type sigmoid). Function constant
+// (bukan cabang runtime) agar pipeline Qwen3.5 dikompilasi persis seperti sebelumnya: cabang runtime mengubah susunan
+// aritmetika fast-math dan menggeser bit (regresi jawaban chat MoE di dev7 awal).
+constant bool DN_SIG_C [[function_constant(2)]];
+#define DN_GATE(z) (DN_SIG_C ? (1.0f / (1.0f + exp(-(z)))) : ((z) / (1.0f + exp(-(z)))))
 
 constant float LOG2E = 1.4426950408889634f;
 
@@ -24,9 +29,7 @@ struct NormParams       { int dim; float eps; };
 struct QMVParams        { int K, N, gs_shift; };
 struct QMVMultiParams   { int M, K, N, gs_shift; };
 struct Conv1dParams     { int M, C, k_size; };
-struct DeltaNetParams   { int M, n_kh, n_vh, k_hd, v_hd; float eps; int gate_sig; };
-// Gerbang keluaran DeltaNet: Qwen3.5 silu(z), Qwen4 (output_gate_type sigmoid) σ(z).
-inline float dn_gate(const float z, const int sig) { return sig ? 1.0f / (1.0f + exp(-z)) : z / (1.0f + exp(-z)); }
+struct DeltaNetParams   { int M, n_kh, n_vh, k_hd, v_hd; float eps; };
 struct QKNormRopeParams { int M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int mrope, mr_hlim, mr_wlim; };
 struct GQA256Params     { int M, n_heads, n_kv_heads, pos, max_seq; };
 struct TopKParams       { int M, E, top_k; };
@@ -1576,7 +1579,7 @@ inline void deltanet_recurrent_m1_impl(
     const float y_inv = rsqrt((sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3]) / float(p.v_hd) + p.eps);
     if (int(tid) < p.v_hd) {
         const float zv = float(z_buf[hv * p.v_hd + int(tid)]);
-        out[hv * p.v_hd + int(tid)] = half((yv_t * y_inv * float(norm_w[tid])) * dn_gate(zv, p.gate_sig));
+        out[hv * p.v_hd + int(tid)] = half((yv_t * y_inv * float(norm_w[tid])) * DN_GATE(zv));
     }
 }
 
@@ -1677,7 +1680,7 @@ kernel void deltanet_recurrent_spec(
         if (int(tid) < p.v_hd) {
             const int o_idx = m * v_dim + hv * p.v_hd + int(tid);
             const float zv = float(z_buf[o_idx]);
-            out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * dn_gate(zv, p.gate_sig));
+            out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * DN_GATE(zv));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1784,7 +1787,7 @@ kernel void deltanet_recurrent_prefill(
         if (int(tid) < p.v_hd) {
             const int o_idx = m * v_dim + hv * p.v_hd + int(tid);
             const float zv = float(z_buf[o_idx]);
-            out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * dn_gate(zv, p.gate_sig));
+            out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * DN_GATE(zv));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);   // sm_ss / q_s / y_s dipakai ulang token berikutnya
     }
@@ -1895,7 +1898,7 @@ kernel void deltanet_pf_gate(
     const float y_inv = rsqrt((sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3]) / float(p.v_hd) + p.eps);
     if (int(tid) < p.v_hd) {
         const float zv = float(z_buf[o_idx]);
-        out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * dn_gate(zv, p.gate_sig));
+        out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * DN_GATE(zv));
     }
 }
 

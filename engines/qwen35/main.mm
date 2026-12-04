@@ -41,7 +41,7 @@ struct NormParams       { int32_t dim; float eps; };
 struct QMVParams        { int32_t K, N, gs_shift; };
 struct QMVMultiParams   { int32_t M, K, N, gs_shift; };
 struct Conv1dParams     { int32_t M, C, k_size; };
-struct DeltaNetParams   { int32_t M, n_kh, n_vh, k_hd, v_hd; float eps; int32_t gate_sig = 0; };
+struct DeltaNetParams   { int32_t M, n_kh, n_vh, k_hd, v_hd; float eps; };
 struct HCParams         { int32_t M, dim, hc, lowrank, dn, mode; float eps; };
 struct PLEConvParams    { int32_t M, C, K, dil; };
 struct QKNormRopeParams { int32_t M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int32_t mrope = 0, mr_hlim = 0, mr_wlim = 0; };
@@ -244,6 +244,8 @@ static int kernel_group(const char* fn) {
     return G_OTHER;
 }
 
+static bool g_dn_sig = false;   // function constant 2 (DN_SIG_C) untuk semua pipeline; true hanya untuk Qwen4
+
 static id<MTLComputePipelineState> make_pso(
     id<MTLDevice> dev, id<MTLLibrary> lib, const char* fn, bool add_res = false, bool is_bf16 = false)
 {
@@ -251,6 +253,7 @@ static id<MTLComputePipelineState> make_pso(
     MTLFunctionConstantValues* fc = [MTLFunctionConstantValues new];
     [fc setConstantValue:&add_res type:MTLDataTypeBool atIndex:0];
     [fc setConstantValue:&is_bf16 type:MTLDataTypeBool atIndex:1];
+    [fc setConstantValue:&g_dn_sig type:MTLDataTypeBool atIndex:2];
     id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:fn] constantValues:fc error:&err];
     if (!f) { fprintf(stderr, "Missing/invalid Metal fn %s: %s\n", fn, [[err localizedDescription] UTF8String]); exit(1); }
     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:f error:&err];
@@ -1228,6 +1231,7 @@ struct Qwen35Engine {
         if (!lib) { fprintf(stderr, "Shader compile error:\n%s\n", [[serr localizedDescription] UTF8String]); return false; }
 
         const bool bf = scales_bf16;
+        g_dn_sig = dn_gate_sig;
         pso_embed         = make_pso(dev, lib, "embed_lookup_q",          false, bf);
         pso_rms           = make_pso(dev, lib, "rms_norm",                false, bf);
         pso_null          = make_pso(dev, lib, "null_kernel",             false, bf);
@@ -1999,7 +2003,6 @@ struct Qwen35Engine {
             bar(e);
 
             DeltaNetParams dp{M, lin_kh, lin_vh, lin_khd, lin_vhd, rms_eps};
-            dp.gate_sig = dn_gate_sig ? 1 : 0;
             const bool scan = dn_scan && prefill && M > 1 && pso_dn_pf_scan && b_dn_y && lin_khd == 128 && lin_vhd <= 128
                               && (lin_vhd % 4) == 0 && lin_kh > 0 && (lin_vh % lin_kh) == 0 && (lin_vh / lin_kh) <= 128;
             if (scan) {
