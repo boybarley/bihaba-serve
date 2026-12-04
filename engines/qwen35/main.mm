@@ -2092,6 +2092,51 @@ struct Qwen35Engine {
             if (M <= MAX_M)
                 printf("   upmix (fusi)     %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { q4_skip |= 2; enc_q4_hc_mix(e, M, L.hca_down, L.hca_up); q4_skip &= ~2; }));
             printf("   router BF16      %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_xn, L.router, b_router_f, false); }));
+            if (M > MAX_M && L.hca_dn4[0].N > 0) {   // diagnosis efisiensi GEMM prefill hyper-connection
+                auto tf = [&](double us, double n, double k, int reps) { return 2.0 * M * n * k * reps / (us * 1e6); };
+                double us;
+                us = tm([&](id<MTLComputeCommandEncoder> e) { for (int s_ = 0; s_ < hc_count; ++s_) enc_qmv(e, M, b_hn, L.hca_dn4[s_], b_hd4, false, s_ * M, s_ * M); });
+                printf("   [a] down split-K GEMM N=260 ×%d   %8.1f µs  %5.2f TFLOPS\n", hc_count, us, tf(us, 260, 2048, hc_count));
+                QTensor d256[8]; for (int s_ = 0; s_ < hc_count; ++s_) { d256[s_] = L.hca_dn4[s_]; d256[s_].N = hc_lowrank; }
+                us = tm([&](id<MTLComputeCommandEncoder> e) { for (int s_ = 0; s_ < hc_count; ++s_) enc_qmv(e, M, b_hn, d256[s_], b_hd4, false, s_ * M, s_ * M); });
+                printf("   [b] down split-K GEMM N=256 ×%d   %8.1f µs  %5.2f TFLOPS\n", hc_count, us, tf(us, 256, 2048, hc_count));
+                QTensor dfull = L.hca_down; dfull.N = hc_lowrank;
+                us = tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_hn, dfull, b_hd, false); });
+                printf("   [c] down satu GEMM N=256 K=8192  %8.1f µs  %5.2f TFLOPS\n", us, tf(us, 256, 8192, 1));
+                us = tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_hw, L.hca_up, b_hu, false); });
+                printf("   [d] up GEMM N=8192 K=256 (4-bit) %8.1f µs  %5.2f TFLOPS\n", us, tf(us, 8192, 256, 1));
+                if (ple_key.N > 0 && b_ple_emb) {
+                    us = tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_ple_emb, ple_key, b_hu, false); });
+                    printf("   [e] rujukan 4-bit N=8192 K=2048  %8.1f µs  %5.2f TFLOPS\n", us, tf(us, 8192, 2048, 1));
+                }
+                // bobot padat BF16 (dequant CPU) lewat q4_dmm_bf16: apakah dequant 4-bit di dalam GEMM penyebabnya?
+                auto deq = [&](const QTensor& q, int rows) -> QTensor {
+                    const uint32_t* W = (const uint32_t*)((const uint8_t*)[q.w_buf contents] + q.w);
+                    const uint16_t* S = (const uint16_t*)((const uint8_t*)[q.s_buf contents] + q.s);
+                    const uint16_t* B = (const uint16_t*)((const uint8_t*)[q.b_buf contents] + q.b);
+                    id<MTLBuffer> buf = [dev newBufferWithLength:size_t(rows) * size_t(q.K) * 2 options:MTLResourceStorageModeShared];
+                    uint16_t* o = (uint16_t*)[buf contents];
+                    const int kw = q.K / 8, kg = q.K / 64;
+                    for (int r = 0; r < rows; ++r)
+                        for (int k = 0; k < q.K; ++k) {
+                            const uint32_t qv = (W[size_t(r) * kw + (k >> 3)] >> (4 * (k & 7))) & 15u;
+                            const uint16_t sr = S[size_t(r) * kg + (k >> 6)], br = B[size_t(r) * kg + (k >> 6)];
+                            const float sc = scales_bf16 ? bf16_to_f32(sr) : f16_bits_to_f32(sr);
+                            const float bi = scales_bf16 ? bf16_to_f32(br) : f16_bits_to_f32(br);
+                            o[size_t(r) * q.K + k] = f32_to_bf16_bits(fmaf(float(qv), sc, bi));
+                        }
+                    fallback_bufs.push_back(buf);
+                    QTensor t{}; t.w_buf = t.s_buf = t.b_buf = buf; t.bits = 16; t.N = rows; t.K = q.K;
+                    return t;
+                };
+                QTensor dd[8]; for (int s_ = 0; s_ < hc_count; ++s_) dd[s_] = deq(L.hca_dn4[s_], hc_lowrank);
+                id<MTLBuffer> fo = [dev newBufferWithLength:size_t(M) * 8192 * 4 options:MTLResourceStorageModeShared];
+                us = tm([&](id<MTLComputeCommandEncoder> e) { for (int s_ = 0; s_ < hc_count; ++s_) enc_qmv(e, M, b_hn, dd[s_], fo, false, s_ * M, 0); });
+                printf("   [f] down split-K padat BF16 N=256 %8.1f µs  %5.2f TFLOPS\n", us, tf(us, 256, 2048, hc_count));
+                QTensor ud = deq(L.hca_up, L.hca_up.N);
+                us = tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_hw, ud, fo, false); });
+                printf("   [g] up padat BF16 N=8192 K=256   %8.1f µs  %5.2f TFLOPS\n", us, tf(us, 8192, 256, 1));
+            }
             printf("   layer ffn utuh   %8.1f  (HC + MoE)\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_layer_ffn(e, M, 0); }));
         }
     }
