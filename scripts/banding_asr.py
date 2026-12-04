@@ -38,6 +38,37 @@ TEKS = {
 }
 
 
+# 1.8.5.dev2: klip panjang dari kalimat BERVARIASI (dulu klip 50 s diulang 6× → model mengulang teks sampai mendekati
+# max_tokens 8192: 133 s untuk 295 s audio — artefak data uji, bukan ukuran kecepatan). Kalimat dibangkitkan
+# deterministik dari daftar kata, jadi teks acuannya tetap pasti untuk WER.
+def kalimat_panjang(bahasa: str, n: int) -> str:
+    if bahasa == "id":
+        siapa = ["Tim riset", "Para pengembang", "Guru kami", "Petani di desa", "Mahasiswa baru", "Pengusaha kecil",
+                 "Dokter muda", "Nelayan Aceh", "Penulis buku", "Kepala sekolah", "Pemain musik", "Arsitek kota"]
+        kerja = ["menguji", "memperbaiki", "mempelajari", "membandingkan", "mengukur", "merancang", "mencatat", "membagikan"]
+        apa = ["mesin cetak lama", "jaringan listrik", "sistem irigasi", "aplikasi sekolah", "peta wilayah",
+               "resep tradisional", "laporan keuangan", "jembatan bambu", "kebun kopi", "perpustakaan digital"]
+        kapan = ["pada pagi hari", "setelah hujan reda", "menjelang malam", "selama dua minggu", "di akhir bulan",
+                 "sebelum musim panen", "sejak tahun lalu", "di tengah liburan"]
+        hasil = ["hasilnya cukup memuaskan", "banyak warga merasa terbantu", "biayanya turun hampir separuh",
+                 "masalah utamanya akhirnya ditemukan", "semua catatan disimpan dengan rapi", "prosesnya menjadi lebih cepat"]
+    else:
+        siapa = ["The research team", "Our developers", "The teacher", "Local farmers", "New students", "A small business",
+                 "The young doctor", "Coastal fishermen", "The author", "The principal", "The band", "City architects"]
+        kerja = ["tested", "repaired", "studied", "compared", "measured", "designed", "recorded", "shared"]
+        apa = ["an old printing press", "the power grid", "the irrigation system", "a school app", "the regional map",
+               "a traditional recipe", "the annual report", "a bamboo bridge", "the coffee garden", "a digital library"]
+        kapan = ["in the morning", "after the rain stopped", "late in the evening", "for two weeks", "at the end of the month",
+                 "before the harvest", "since last year", "during the holiday"]
+        hasil = ["and the results were good", "and many people found it helpful", "and the cost fell by almost half",
+                 "and the main problem was finally found", "and every note was kept in order", "and the work became faster"]
+    out = []
+    for i in range(n):   # langkah relatif prima → kombinasi tidak berulang dalam n kalimat
+        out.append(f"{siapa[i % len(siapa)]} {kerja[(i * 3) % len(kerja)]} {apa[(i * 7) % len(apa)]} "
+                   f"{kapan[(i * 5) % len(kapan)]}, {hasil[(i * 11) % len(hasil)]}.")
+    return " ".join(out)
+
+
 def run(cmd: list[str], **kw) -> str:
     r = subprocess.run(cmd, capture_output=True, text=True, **kw)
     if r.returncode != 0:
@@ -61,17 +92,17 @@ def siapkan_klip() -> dict[str, tuple[Path, str, str]]:
             run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(wav)])
             aiff.unlink(missing_ok=True)
         klip[nama] = (wav, bahasa, teks)
-    panjang = OUT / "campur_5m.wav"
-    if not panjang.exists():
-        frames, params = [], None
-        for nama in ("id_30s", "en_30s"):
-            with wave.open(str(klip[nama][0])) as w:
-                params = w.getparams(); frames.append(w.readframes(w.getnframes()))
-        isi = b"".join(frames)
-        ulang = max(1, int(300 / ((len(isi) // 2) / 16000)))
-        with wave.open(str(panjang), "wb") as w:
-            w.setparams(params); w.writeframes(isi * ulang)
-    klip["campur_5m"] = (panjang, "", "")   # tanpa WER dan tanpa bahasa paksa (dua bahasa, berulang)
+    (OUT / "campur_5m.wav").unlink(missing_ok=True)   # klip berulang lama (dev1) tidak dipakai lagi
+    for nama, suara, bahasa, kode, n in (("id_5m", "Damayanti", "Indonesian", "id", 60),
+                                         ("en_5m", "Samantha", "English", "en", 60)):
+        teks = kalimat_panjang(kode, n)
+        wav = OUT / f"{nama}.wav"
+        if not wav.exists():
+            aiff = OUT / f"{nama}.aiff"
+            run(["say", "-v", suara, "-o", str(aiff), teks])
+            run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(wav)])
+            aiff.unlink(missing_ok=True)
+        klip[nama] = (wav, bahasa, teks)
     return klip
 
 
@@ -101,11 +132,11 @@ hasil = {"load_s": t_load, "klip": {}}
 for nama, (wav, bahasa) in klip.items():
     kw = {"language": bahasa} if bahasa else {}
     model.generate(wav, **kw)                      # pemanasan
-    best, teks = 1e30, ""
+    best, teks, ntok = 1e30, "", None
     for _ in range(ronde):
         t = time.perf_counter(); r = model.generate(wav, **kw); dt = time.perf_counter() - t
-        if dt < best: best, teks = dt, r.text
-    hasil["klip"][nama] = {"s": best, "teks": teks}
+        if dt < best: best, teks, ntok = dt, r.text, getattr(r, "generation_tokens", None)
+    hasil["klip"][nama] = {"s": best, "teks": teks, "tok": ntok}
 print("JSON:" + json.dumps(hasil))
 '''
 
@@ -126,11 +157,13 @@ def main() -> None:
     out = run([py, "-c", MLX_KODE, model, str(ronde), json.dumps({k: [str(v[0]), v[1]] for k, v in klip.items()})])
     js = json.loads(out.split("JSON:", 1)[1])
     print(f"   muat model {js['load_s']:.1f} s\n")
-    print(f"{'klip':12s} {'audio s':>8s} {'mlx-audio s':>12s} {'RTF':>7s} {'WER %':>7s}  teks (awal)")
+    print(f"{'klip':10s} {'audio s':>8s} {'mlx-audio s':>12s} {'RTF':>7s} {'WER %':>7s} {'kata ref/hasil':>15s} {'token':>6s}  teks (awal)")
     for nama, (wav, _, ref) in klip.items():
         r = js["klip"][nama]; dur = wav_secs(wav)
         w = wer(ref, r["teks"]) if ref else float("nan")
-        print(f"{nama:12s} {dur:8.1f} {r['s']:12.2f} {dur / r['s']:6.1f}× {w:7.1f}  {r['teks'][:70]!r}")
+        kata = f"{len(norm(ref))}/{len(norm(r['teks']))}"
+        tok = "-" if r.get("tok") is None else str(r["tok"])
+        print(f"{nama:10s} {dur:8.1f} {r['s']:12.2f} {dur / r['s']:6.1f}× {w:7.1f} {kata:>15s} {tok:>6s}  {r['teks'][:60]!r}")
     print("\nRTF = durasi audio / waktu transkripsi (lebih besar = lebih cepat). Sisi bihaba ditambahkan setelah engine siap.")
 
 
