@@ -4389,3 +4389,96 @@ kernel void q4_hc_upmix(device const half* d [[buffer(0)]], device const uint32_
         }
     }
 }
+
+// Qwen4 router BF16 prefill (M > 8): GEMM MMA 64×64 (porting dmm_bf16 engine transformer), keluaran logit f32.
+inline float q4_bf2f(ushort u) { return as_type<float>(uint(u) << 16); }
+struct Q4DmmParams { int M, N, K; };
+constant constexpr int Q4_DM_LD = 24;
+inline void q4_dm_fetch_a(const device half* src, int ld, int rows, int K, int k0, int r, int kc, thread half4& x0, thread half4& x1) {
+    const int k = k0 + kc;
+    if (r < rows && k + 8 <= K) { const device half4* s = (const device half4*)(src + long(r) * ld + k); x0 = s[0]; x1 = s[1]; }
+    else {
+        half t[8];
+        for (int i = 0; i < 8; ++i) t[i] = (r < rows && k + i < K) ? src[long(r) * ld + k + i] : half(0.0h);
+        x0 = half4(t[0], t[1], t[2], t[3]); x1 = half4(t[4], t[5], t[6], t[7]);
+    }
+}
+inline void q4_dm_fetch_w(const device ushort* src, int ld, int rows, int K, int k0, int r, int kc, thread half4& x0, thread half4& x1) {
+    const int k = k0 + kc;
+    if (r < rows && k + 8 <= K) {
+        const device ushort4* s = (const device ushort4*)(src + long(r) * ld + k);
+        const ushort4 a = s[0], b = s[1];
+        x0 = half4(q4_bf2f(a.x), q4_bf2f(a.y), q4_bf2f(a.z), q4_bf2f(a.w)); x1 = half4(q4_bf2f(b.x), q4_bf2f(b.y), q4_bf2f(b.z), q4_bf2f(b.w));
+    } else {
+        half t[8];
+        for (int i = 0; i < 8; ++i) t[i] = (r < rows && k + i < K) ? half(q4_bf2f(src[long(r) * ld + k + i])) : half(0.0h);
+        x0 = half4(t[0], t[1], t[2], t[3]); x1 = half4(t[4], t[5], t[6], t[7]);
+    }
+}
+inline void q4_dm_store(simdgroup_float8x8 c, int r0, int c0, int M, int N, device float* C, int fm, int fn) {
+    const int r = r0 + fm;
+    if (r >= M) return;
+    for (int e = 0; e < 2; ++e) {
+        const int col = c0 + fn + e;
+        if (col < N) C[long(r) * N + col] = c.thread_elements()[e];
+    }
+}
+[[max_total_threads_per_threadgroup(128)]]
+kernel void q4_dmm_bf16(device const half* A [[buffer(0)]], device const ushort* W [[buffer(1)]], device float* C [[buffer(4)]],
+              constant Q4DmmParams& p [[buffer(5)]],
+              uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half As[64 * Q4_DM_LD], Ws[64 * Q4_DM_LD];
+    const int n0 = int(tgp.x) * 64, m0 = int(tgp.y) * 64;
+    const int rowsA = min(64, p.M - m0), rowsW = min(64, p.N - n0);
+    const device half* Ab = A + long(m0) * p.K;
+    const device ushort* Wb = W + long(n0) * p.K;
+    const int sm = int(sg) >> 1, sn = int(sg) & 1;
+    const threadgroup half* ap = As + (sm * 32) * Q4_DM_LD;
+    const threadgroup half* bp = Ws + (sn * 32) * Q4_DM_LD;
+    simdgroup_float8x8 c[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) c[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const bool act = sm * 32 < rowsA && sn * 32 < rowsW;
+    const int lr = int(tid) >> 1, lk = (int(tid) & 1) * 8;
+    threadgroup half4* da = (threadgroup half4*)(As + lr * Q4_DM_LD + lk);
+    threadgroup half4* dw = (threadgroup half4*)(Ws + lr * Q4_DM_LD + lk);
+    half4 a0, a1, w0, w1;
+    q4_dm_fetch_a(Ab, p.K, rowsA, p.K, 0, lr, lk, a0, a1);
+    q4_dm_fetch_w(Wb, p.K, rowsW, p.K, 0, lr, lk, w0, w1);
+    for (int k0 = 0; k0 < p.K; k0 += 16) {
+        da[0] = a0; da[1] = a1; dw[0] = w0; dw[1] = w1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + 16 < p.K) {
+            q4_dm_fetch_a(Ab, p.K, rowsA, p.K, k0 + 16, lr, lk, a0, a1);
+            q4_dm_fetch_w(Wb, p.K, rowsW, p.K, k0 + 16, lr, lk, w0, w1);
+        }
+        if (act) {
+            #pragma unroll
+            for (int kk = 0; kk < 16; kk += 8) {
+                simdgroup_half8x8 x[4], y[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    simdgroup_load(x[i], ap + i * 8 * Q4_DM_LD + kk, Q4_DM_LD);
+                    simdgroup_load(y[i], bp + i * 8 * Q4_DM_LD + kk, Q4_DM_LD, ulong2(0, 0), true);
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(c[i][j], x[i], y[j], c[i][j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (!act) return;
+    const int qd = int(lane) / 4;
+    const int fm = (qd & 4) + ((int(lane) / 2) % 4), fn = (qd & 2) * 2 + (int(lane) % 2) * 2;
+    const int mr = m0 + sm * 32, nc = n0 + sn * 32;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) q4_dm_store(c[i][j], mr + i * 8, nc + j * 8, p.M, p.N, C, fm, fn);
+}

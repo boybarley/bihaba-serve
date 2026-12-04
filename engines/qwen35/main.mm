@@ -44,6 +44,7 @@ struct Conv1dParams     { int32_t M, C, k_size; };
 struct DeltaNetParams   { int32_t M, n_kh, n_vh, k_hd, v_hd; float eps; };
 struct HCParams         { int32_t M, dim, hc, lowrank, dn, mode; float eps; };
 struct PLEConvParams    { int32_t M, C, K, dil; };
+struct Q4DmmParams      { int32_t M, N, K; };
 struct QKNormRopeParams { int32_t M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int32_t mrope = 0, mr_hlim = 0, mr_wlim = 0; };
 struct GQA256Params     { int32_t M, n_heads, n_kv_heads, pos, max_seq; };
 struct AttnSplitParams  { int32_t M, n_heads, n_kv_heads, pos, max_seq, n_blk; };
@@ -365,7 +366,7 @@ struct Qwen35Engine {
     size_t ple_st_off = 0, ple_hist_off = 0;   // di dalam conv_states[ple_layer] → ikut reset/snapshot/.tstate
     id<MTLBuffer> b_h = nil, b_hn = nil, b_hd = nil, b_hw = nil, b_hu = nil, b_ple_emb = nil, b_ple_v = nil, b_ple_o = nil, b_ple_xc = nil;
     id<MTLComputePipelineState> pso_hc_in = nil, pso_hc_act = nil, pso_hc_mix = nil, pso_ple_gate = nil, pso_ple_conv = nil,
-                                pso_ple_state = nil, pso_dmv_bf16 = nil, pso_topk_f32 = nil, pso_hc_upmix = nil;
+                                pso_ple_state = nil, pso_dmv_bf16 = nil, pso_topk_f32 = nil, pso_hc_upmix = nil, pso_dmm_bf16 = nil;
     // BIHABA_Q4_FUSE=0 → jalur act + up + mix terpisah; BIHABA_Q4_SKIP=bit (profil, hasil rusak): 1 hc_in, 2 down, 4 up/mix, 8 PLE GPU, 16 router BF16, 32 PLE CPU
     bool q4_fuse = true; int q4_skip = 0;
     id<MTLBuffer> b_router_f = nil;   // logit router f32 (Qwen4)
@@ -1447,6 +1448,7 @@ struct Qwen35Engine {
             pso_dmv_bf16 = make_pso(dev, lib, "q4_dmv_bf16", false, bf);
             pso_topk_f32 = make_pso(dev, lib, "q4_moe_topk_f32", false, bf);
             pso_hc_upmix = make_pso(dev, lib, "q4_hc_upmix", false, bf);
+            pso_dmm_bf16 = make_pso(dev, lib, "q4_dmm_bf16", false, bf);
             if (const char* v = getenv("BIHABA_Q4_FUSE")) q4_fuse = atoi(v) != 0;
             if (const char* v = getenv("BIHABA_Q4_SKIP")) q4_skip = atoi(v);
             b_router_f   = mkbuf(size_t(MAX_P) * size_t(std::max(num_experts, 256)) * 4);
@@ -1767,6 +1769,16 @@ struct Qwen35Engine {
                  bool add_res, int in_row = 0, int out_row = 0) {
         if (qt.bits == 16) {   // Qwen4 router BF16 → logit f32 (tanpa add_res; satu-satunya pemakai)
             if (q4_skip & 16) return;
+            if (M > MAX_M && pso_dmm_bf16) {   // prefill: GEMM MMA 64×64 (matvec per baris membaca ulang x untuk tiap baris W)
+                Q4DmmParams dp{M, qt.N, qt.K};
+                set_pso(e, pso_dmm_bf16);
+                [e setBuffer:inp offset:NSUInteger(in_row) * NSUInteger(qt.K) * 2 atIndex:0];
+                [e setBuffer:qt.w_buf offset:qt.w atIndex:1];
+                [e setBuffer:outp offset:NSUInteger(out_row) * NSUInteger(qt.N) * 4 atIndex:4];
+                [e setBytes:&dp length:sizeof(dp) atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake((qt.N + 63) / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
             QMVMultiParams p{M, qt.K, qt.N, 0};
             set_pso(e, pso_dmv_bf16);
             [e setBuffer:inp offset:NSUInteger(in_row) * NSUInteger(qt.K) * 2 atIndex:0];
@@ -1923,7 +1935,8 @@ struct Qwen35Engine {
         [e setBuffer:w.buf offset:w.off atIndex:4];
         [e setBuffer:b_hn offset:0 atIndex:5];
         [e setBytes:&hp length:sizeof(hp) atIndex:6];
-        const NSUInteger nt = std::min<NSUInteger>(1024, pso_hc_in.maxTotalThreadsPerThreadgroup) & ~NSUInteger(31);
+        // decode: 1024 thread (hanya hc TG, latensi); prefill: 256 (banyak TG → okupansi)
+        const NSUInteger nt = std::min<NSUInteger>(M <= MAX_M ? 1024 : 256, pso_hc_in.maxTotalThreadsPerThreadgroup) & ~NSUInteger(31);
         [e dispatchThreadgroups:MTLSizeMake(hc_count, M, 1) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
         bar(e);
     }
@@ -1989,6 +2002,39 @@ struct Qwen35Engine {
         enc_q4_hc_in(e, M, 0, mode, ffn ? L.hcm_norm : L.hca_norm, dn);
         enc_q4_hc_mix(e, M, ffn ? L.hcm_down : L.hca_down, ffn ? L.hcm_up : L.hca_up);
     }
+    // BIHABA_Q4_MB=1 (--ids-gen): waktu GPU tiap komponen Qwen4 terisolasi, M = 1 dan 512 (isi buffer apa adanya).
+    void q4_microbench() {
+        const RepRowsParams rp{};
+        (void)rp;
+        const auto& L = layers[0];
+        const int dn = hc_lowrank + hc_count;
+        for (int M : {1, 512}) {
+            auto tm = [&](auto&& fn) {
+                double best = 1e30;
+                for (int t = 0; t < 4; ++t) {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    for (int r = 0; r < 10; ++r) { fn(e); bar(e); }
+                    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    if (t > 0) best = std::min(best, (cb.GPUEndTime - cb.GPUStartTime) * 1e6 / 10);
+                }
+                return best;
+            };
+            const bool fz = q4_fuse;
+            printf("▸ Qwen4 microbench M=%d (µs GPU per panggilan; ×81 per token/chunk):\n", M);
+            printf("   hc_in            %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_q4_hc_in(e, M, 0, 1, L.hca_norm, dn); }));
+            printf("   down (N=%d)     %8.1f\n", L.hca_down.N, tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_hn, L.hca_down, b_hd, false); }));
+            q4_fuse = false;
+            printf("   act+up+mix       %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { q4_skip |= 2; enc_q4_hc_mix(e, M, L.hca_down, L.hca_up); q4_skip &= ~2; }));
+            printf("     up saja        %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_hw, L.hca_up, b_hu, false); }));
+            q4_fuse = fz;
+            if (M <= MAX_M)
+                printf("   upmix (fusi)     %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { q4_skip |= 2; enc_q4_hc_mix(e, M, L.hca_down, L.hca_up); q4_skip &= ~2; }));
+            printf("   router BF16      %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_xn, L.router, b_router_f, false); }));
+            printf("   layer ffn utuh   %8.1f  (HC + MoE)\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_layer_ffn(e, M, 0); }));
+        }
+    }
+
     // Embedding n-gram PLE di CPU (16 baris acak dari tabel ±11 GB 4-bit per token; ter-mmap, zero-copy) → b_ple_emb.
     // Hash = _ngram_tokens + splitmix64 (layers.py NGramEmbedding); riwayat 2 token disimpan sebagai token ^ eos (nol = EOS).
     void q4_ple_embed(const int32_t* ids, int M) {
@@ -3430,6 +3476,7 @@ int main(int argc, char** argv) {
             }
             const double dms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tb).count();
             if (t5) fclose(t5);
+            if (getenv("BIHABA_Q4_MB") && eng.q4) eng.q4_microbench();
             printf("▸ ids-gen: prompt %zu token | prefill %.0f ms (%.0f tok/s; cold %.0f ms) | decode %zu token %.1f tok/s\n",
                    ids.size(), pms, 1000.0 * double(ids.size()) / std::max(pms, 0.01), pms_cold, out.size(),
                    out.size() > 1 ? 1000.0 * double(out.size() - 1) / dms : 0.0);
