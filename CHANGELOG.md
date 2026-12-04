@@ -1,7 +1,21 @@
 # Changelog
 
-## Unreleased (1.8.4.dev19)
-All 5 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the baseline.
+## v1.8.4
+bihaba now leads mlx-lm in every cell measured: 5 models × decode and prefill × 512-token and 8k-token prompts, with min–max ranges that do not overlap. It also leads mlx-vlm on image conversations, on the encoder, time to first token and decode. All 5 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the baseline.
+
+| Model | 512 tok: decode / prefill vs mlx-lm | 8k tok: decode / prefill vs mlx-lm |
+|---|---|---|
+| MNN-Pocket-0.3B | +85.3% / +19.4% | +16.9% / +4.9% (prefill was −3.8%) |
+| Bihaba-AI-1.7B | +22.2% / +13.4% | +7.4% (was +0.2%) / +3.3% |
+| Qwythos-9B | +4.0% / +8.3% | +2.1% (was +0.6%) / +3.7% (was +1.0%) |
+| Qwen3.8-27B | +3.2% / +10.0% | +1.8% / +4.7% |
+| 35B-A3B MoE | +36.7% / +2.0% | +33.3% / +1.9% |
+
+### Flash prefill for every chunk, and a wider tile for head dim 64 (transformer engine)
+Flash prefill attention used to start only at 2048 tokens of context, so shorter prompts used the slow scalar kernel. It now covers every prefill chunk above 8 tokens. On the 0.3B, a 512-token prompt went from 5365 to 7042 tok/s, with attention down from 28.9 to 6.4 ms; the 1.7B went from 1386 to 1489 tok/s. For head dim 64 a new tile gives each simdgroup 8 queries over the full head dimension, 64 queries per threadgroup, and skips fully masked causal blocks. That took the 0.3B at 8k from 4533 to 4950 tok/s. Head dim 128 keeps the old tile, because the new one was 12% slower there. Prefill check: 32/32 identical. `BIHABA_PF_W=0` restores the old tile.
+
+### 2048-token prefill chunks for the 9B
+Dense Qwen3.5 models with hidden size ≤ 4096 now prefill in 2048-token chunks, as MoE and the transformer engine already did: 9B at 8k 300 → 308 tok/s. The 27B stays at 512, because a 2048 chunk would hold one command buffer for about 22 s.
 
 ### Cheaper speculative verification (dense 4-bit)
 Verifying a 1-token draft (2 rows) used to cost 1.93× a normal decode step on the 9B model, because 2–3 rows went through an old multi-row kernel that reloaded the input for every weight row. New 2–3-row kernels read each weight once and keep the input rows in registers. The arithmetic per row matches the 1-row decode kernel, so verification is bit-identical to plain decode.

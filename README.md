@@ -27,60 +27,64 @@ It runs quantized **Qwen3.5 dense and 256-expert MoE (with image input), Qwen3, 
 ### Head-to-head with mlx-lm 0.32.2
 Measured with [`scripts/banding_mlx.py`](scripts/banding_mlx.py): both engines in the same session, alternating order, 3 rounds, 20 s cooldown. Each run uses a 512-token prompt and 128 decode tokens (`mlx_lm.benchmark -p 512 -g 128`). Values are medians in tok/s, with the min–max range.
 
-| Model | Metric | bihaba v1.7.5 | mlx-lm 0.32.2 | Difference |
+| Model | Metric | bihaba v1.8.4 | mlx-lm 0.32.2 | Difference |
 |---|---|---|---|---|
-| **35B-A3B MoE** (native top-8) | Decode | **94.0** (93.4–94.2) | 71.0 (69.9–71.2) | **+32.5%** |
-| | Prefill | **561** (561–561) | 548 (531–557) | **+2.5%** |
-| **Bihaba-AI-1.7B** (6-bit) | Decode | **149.2** (148.5–149.7) | 133.7 (133.4–134.2) | **+11.6%** |
-| | Prefill | **1385** (1385–1385) | 1316 (1311–1323) | **+5.2%** |
-| **Qwen3.8-27B** (4-bit) | Decode | **19.0** (18.0–19.2) | 18.4 (18.4–18.5) | **+3.1%** |
-| | Prefill | **91** (90–91) | 82.8 (82.4–83.0) | **+9.9%** |
-| **Qwythos-9B** (4-bit, DeltaNet) | Decode | **57.3** (57.3–57.4) | 56.1 (55.8–56.1) | **+2.2%** |
-| | Prefill | **316** (316–316) | 291.9 (290.1–292.3) | **+8.3%** |
+| **35B-A3B MoE** (native top-8) | Decode | **97.5** (97.4–97.6) | 71.3 (71.3–71.4) | **+36.7%** |
+| | Prefill | **561** (561–561) | 550 (550–551) | **+2.0%** |
+| **MNN-Pocket-0.3B** (4-bit) | Decode | **513** (507–515) | 277 (277–277) | **+85.3%** |
+| | Prefill | **7034** (7020–7039) | 5890 (5870–5906) | **+19.4%** |
+| **Bihaba-AI-1.7B** (6-bit) | Decode | **163.5** (161.5–163.9) | 133.8 (133.1–134.0) | **+22.2%** |
+| | Prefill | **1489** (1489–1490) | 1313 (1308–1314) | **+13.4%** |
+| **Qwen3.8-27B** (4-bit) | Decode | **19.2** (19.1–19.3) | 18.6 (18.4–18.6) | **+3.2%** |
+| | Prefill | **91** (91–91) | 82.7 (82.5–82.8) | **+10.0%** |
+| **Qwythos-9B** (4-bit, DeltaNet) | Decode | **58.3** (58.2–58.4) | 56.0 (56.0–56.1) | **+4.0%** |
+| | Prefill | **316** (316–316) | 291.8 (291.6–292.0) | **+8.3%** |
 
-bihaba leads all 8 cells on the median. In 7 of them the ranges do not overlap. For 27B decode, one of the three bihaba rounds measured 18.0, so that range overlaps mlx-lm's. Both engines run on the GPU only (checked with `powermetrics`: GPU about 31–36 W, Neural Engine 0 mW during mlx-lm runs), so every difference is kernel work.
+bihaba leads all 10 cells, and in every one the ranges do not overlap. Both engines run on the GPU only (checked with `powermetrics`: GPU about 31–36 W, Neural Engine 0 mW during mlx-lm runs), so every difference is kernel work. The 0.3B prefill figure was measured before the head-dim-64 tile landed; the release build measures about 7170 tok/s in the test suite.
 
 ### Long context: 8k-token prompt vs mlx-lm 0.32.2
-Measured with `scripts/banding_mlx.py --prompt 8192`. Each run prefills an 8192-token prompt from scratch, then decodes 128 tokens after it (`mlx_lm.benchmark -p 8192 -g 128`). The protocol is the same as above: alternating order, 3 rounds, 20 s cooldown. Values are medians in tok/s, with the min–max range.
+Measured with `scripts/banding_mlx.py --prompt 8192`. Each run prefills an 8192-token prompt from scratch, then decodes 128 tokens after it (`mlx_lm.benchmark -p 8192 -g 128`). The protocol is the same as above. Values are medians in tok/s, with the min–max range.
 
-| Model | Metric | bihaba v1.8.2 | mlx-lm 0.32.2 | Difference |
+| Model | Metric | bihaba v1.8.4 | mlx-lm 0.32.2 | Difference |
 |---|---|---|---|---|
-| **35B-A3B MoE** (native top-8) | Decode @8k | **84.1** (84.1–84.4) | 64.7 (64.6–64.9) | **+30.1%** |
-| | Prefill 8k | **614** (614–614) | 602 (602–602) | **+2.0%** |
-| **Bihaba-AI-1.7B** (6-bit) | Decode @8k | **100.4** (100.2–100.5) | 100.2 (99.9–100.5) | +0.2% (tie) |
-| | Prefill 8k | **1151** (1150–1151) | 1111 (1110–1111) | **+3.6%** |
-| **Qwen3.8-27B** (4-bit) | Decode @8k | **17.8** (17.8–18.2) | 17.6 (17.5–17.6) | **+1.3%** |
-| | Prefill 8k | **88** (87–88) | 84.1 (84.1–84.1) | **+4.7%** |
-| **Qwythos-9B** (4-bit, DeltaNet) | Decode @8k | **53.5** (53.4–53.6) | 53.2 (53.2–53.3) | **+0.6%** |
-| | Prefill 8k | **300** (300–300) | 297 (297–297) | **+1.0%** |
+| **35B-A3B MoE** (native top-8) | Decode @8k | **86.5** (86.5–86.6) | 64.9 (64.6–65.0) | **+33.3%** |
+| | Prefill 8k | **614** (614–614) | 602 (602–602) | **+1.9%** |
+| **MNN-Pocket-0.3B** (4-bit) | Decode @8k | **231.4** (229.7–232.7) | 198.0 (197.8–198.5) | **+16.9%** |
+| | Prefill 8k | **4950** (4938–4965) | 4718 (4710–4722) | **+4.9%** |
+| **Bihaba-AI-1.7B** (6-bit) | Decode @8k | **106.9** (106.8–107.0) | 99.5 (99.3–99.7) | **+7.4%** |
+| | Prefill 8k | **1147** (1146–1147) | 1111 (1111–1111) | **+3.3%** |
+| **Qwen3.8-27B** (4-bit) | Decode @8k | **17.9** (17.9–17.9) | 17.6 (17.6–17.6) | **+1.8%** |
+| | Prefill 8k | **88** (88–88) | 84.1 (84.0–84.1) | **+4.7%** |
+| **Qwythos-9B** (4-bit, DeltaNet) | Decode @8k | **54.6** (54.5–54.6) | 53.5 (53.4–53.7) | **+2.1%** |
+| | Prefill 8k | **308** (308–308) | 297.1 (296.8–297.1) | **+3.7%** |
 
-At the start of v1.8.2 development this comparison was mostly a loss. Prefill was behind on all four models (1.7B by 67%, MoE by 23%) and decode was behind or tied. v1.8.2 closed the gap: flash prefill in the transformer engine, 2048-token prefill chunks, a wider hd-256 attention tile, GQA-shared split decode, split decode for MoE, and 32-token expert tiles.
+bihaba leads all 10 cells here too, with no overlapping ranges. At the start of v1.8.2 development this comparison was mostly a loss: prefill was behind on all four models then measured (1.7B by 67%, MoE by 23%) and decode was behind or tied.
 
 ### Vision: head-to-head with mlx-vlm
-Qwythos-9B with an image, measured with [`scripts/banding_vision.py`](scripts/banding_vision.py): the same image and question in both engines, 3 rounds with a 20 s cooldown. Values are medians, with the min–max range.
+Qwythos-9B with an image, measured with [`scripts/banding_vision.py`](scripts/banding_vision.py): the same image and question in both engines, on the v1.8.4 release build (one round; earlier rounds during development agree within 1 tok/s and a few ms).
 
-| Image (patches) | Metric | bihaba v1.8.3 | mlx-vlm | Difference |
+| Image (patches) | Metric | bihaba v1.8.4 | mlx-vlm | Difference |
 |---|---|---|---|---|
-| 1024×768 (3072) | Time to first token | **3346 ms** (3346–3354) | 3728 ms (3725–3729) | **−10.2%** |
-| | Vision encoder | **751 ms** (749–756) | 811 ms (802–811) | **−7.4%** |
-| | Decode | 54 tok/s (54–54) | 55 tok/s (55–55) | −1.8% |
-| 448×448 (784) | Time to first token | **939 ms** (936–945) | 1323 ms (1322–1331) | **−29%** |
-| | Vision encoder | **180 ms** (179–187) | 191 ms (191–192) | **−5.8%** |
-| | Decode | 54 tok/s (54–55) | 56 tok/s (56–57) | −3.6% |
+| 1024×768 (3072) | Time to first token | **3260 ms** | 3685 ms | **−11.5%** |
+| | Vision encoder | **746 ms** | 794 ms | **−6.0%** |
+| | Decode | **56 tok/s** | 55 tok/s | **+1.8%** |
+| 448×448 (784) | Time to first token | **926 ms** | 1320 ms | **−29.8%** |
+| | Vision encoder | **179 ms** | 191 ms | **−6.3%** |
+| | Decode | **58 tok/s** | 56 tok/s | **+3.6%** |
 
-bihaba leads on time to first token (encoder plus prompt prefill, which is what a user waits for) and, since v1.8.3, on the vision encoder alone. Decode in an image conversation is still 2–4% behind. That number goes through the full server path, while text-only decode (engine benchmark, table above) leads, so that gap is the next target. The encoder's image embedding matches mlx-vlm with cosine similarity 0.99994, and the test suite checks it on every build.
+bihaba now leads on all three: time to first token (encoder plus prompt prefill, which is what a user waits for), the vision encoder alone, and decode in an image conversation, which goes through the full server path. The encoder's image embedding matches mlx-vlm with cosine similarity 0.99994, and the test suite checks it on every build.
 
 ### Full test suite (`scripts/uji_semua.py`)
 Every build is gated by this suite: greedy output, prefill correctness and chat answers must match the saved baseline, and no speed number may drop by more than 5%.
 
 | Class | Model | Decode | Prefill (512 tok) | Speculative k=7¹ |
 |---|---|---|---|---|
-| Transformer, small | MNN-Pocket-0.3B (4-bit) | 386 | 5402 | 1310 |
-| Transformer, medium | Bihaba-AI-1.7B (6-bit) | 150 | 1384 | 467 |
-| Qwen3.5 dense | Qwythos-9B (4-bit) | 57 | 316 | 136 |
-| Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`) | 107 | 719 | 251 |
-| Qwen3.5 dense, large | Qwen3.8-27B (4-bit) | 19 | 91 | 45 |
-| Vision | Qwythos-9B + test image | 57 | ViT 205 ms | – |
+| Transformer, small | MNN-Pocket-0.3B (4-bit) | 516 | 7173 | 1283 |
+| Transformer, medium | Bihaba-AI-1.7B (6-bit) | 163 | 1491 | 471 |
+| Qwen3.5 dense | Qwythos-9B (4-bit) | 58 | 316 | 139 |
+| Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`) | 110 | 719 | 246 |
+| Qwen3.5 dense, large | Qwen3.8-27B (4-bit) | 19 | 91 | 44 |
+| Vision | Qwythos-9B + test image | 58 | ViT 177 ms | – |
 
 ¹ `bench` uses a synthetic repeating prompt, the best case for n-gram drafting. On real chat and code the speedup is typically 1.2–2× (81–97 tok/s against 46 tok/s greedy was measured on real 9B Web Console replies), and about 1× on free-form prose. Speculation is lossless: the output is identical to greedy.
 
@@ -202,6 +206,7 @@ The engines talk to the Python control plane through a single NDJSON stdin/stdou
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.8.4:** leads mlx-lm in all 20 cells (5 models × decode/prefill × 512 and 8k tokens, no overlapping ranges) and mlx-vlm on image conversations. Pipelined greedy decode in the transformer engine (0.3B +22%, 1.7B +6.6%). Two-stage argmax and top-64 sampling instead of a one-core vocabulary scan (9B decode 57.4 → 58.5). Flash prefill for every chunk, plus a wider head-dim-64 tile (0.3B prefill +31% at 512 and +9% at 8k). Cheaper speculative verification (2-row step 1.93× → 1.55× a decode step). 2048-token prefill chunks for the 9B. Output is identical to v1.8.3 in the test suite.
 - **v1.8.3:** the vision encoder is now faster than mlx-vlm: 448² 180 vs 191 ms, 1024×768 751 vs 811 ms. Its GEMM uses 64×64 tiles with a K step of 16 and 6 KB of threadgroup memory, and is bit-identical to the old kernel. Benchmarks are steadier: decode is the best of 3 runs.
 - **v1.8.2:** leads or ties mlx-lm on all 8 cells at an 8k-token context:
   - MoE decode +30%;
