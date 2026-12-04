@@ -2195,3 +2195,174 @@ kernel void copy_half(device const half* src [[buffer(0)]], device half* dst [[b
 {
     if (i < n) dst[i] = src[i];
 }
+
+// ════════════════════════════════════════════════════════════════════════════════════════════════════════════
+// 1.8.5.dev6: bobot BF16 polos (tanpa kuantisasi) — checkpoint resmi seperti Qwen3-ASR. Bobot dibaca langsung dari
+// mmap (zero-copy), BF16 → float lewat geser 16 bit. Aktivasi half, akumulasi float.
+// ════════════════════════════════════════════════════════════════════════════════════════════════════════════
+inline float bf2f(ushort u) { return as_type<float>(uint(u) << 16); }
+
+kernel void embed_lookup_bf16(device const int* tok_ids [[buffer(0)]], device const ushort* w [[buffer(1)]],
+                              device half* out [[buffer(4)]], constant QMVParams& p [[buffer(5)]],
+                              uint2 gid [[thread_position_in_grid]])
+{
+    const int d = int(gid.x), m = int(gid.y);
+    if (d >= p.K) return;
+    out[ulong(m) * ulong(p.K) + ulong(d)] = half(bf2f(w[ulong(tok_ids[m]) * ulong(p.K) + ulong(d)]));
+}
+
+// GEMV dense M = 1..MM (MM ∈ {1, 2, 4, 8}): 4 simdgroup × 2 baris bobot; tiap lane 8 elemen K per langkah (16 B bobot),
+// x untuk MM baris dimuat sekali per langkah lalu dipakai 2 baris bobot. Baris input ≥ M dihitung tapi tidak ditulis.
+template <int MM, bool ADD>
+[[kernel]] void dmv_bf16(device const half* x [[buffer(0)]], device const ushort* W [[buffer(1)]],
+                         device half* out [[buffer(4)]], constant QMVMultiParams& p [[buffer(5)]],
+                         uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]])
+{
+    const int K = p.K, N = p.N, M = p.M;
+    const int row0 = (int(tg) * 4 + int(sg)) * 2;
+    if (row0 >= N) return;
+    const int r1 = min(row0 + 1, N - 1);
+    float acc0[MM], acc1[MM];
+    #pragma unroll
+    for (int m = 0; m < MM; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+    const device ushort* w0 = W + ulong(row0) * ulong(K);
+    const device ushort* w1 = W + ulong(r1) * ulong(K);
+    for (int k = int(lane) * 8; k < K; k += 256) {
+        const ushort4 a0 = *((const device ushort4*)(w0 + k)), a1 = *((const device ushort4*)(w0 + k + 4));
+        const ushort4 b0 = *((const device ushort4*)(w1 + k)), b1 = *((const device ushort4*)(w1 + k + 4));
+        const float4 wa0 = float4(bf2f(a0.x), bf2f(a0.y), bf2f(a0.z), bf2f(a0.w)), wa1 = float4(bf2f(a1.x), bf2f(a1.y), bf2f(a1.z), bf2f(a1.w));
+        const float4 wb0 = float4(bf2f(b0.x), bf2f(b0.y), bf2f(b0.z), bf2f(b0.w)), wb1 = float4(bf2f(b1.x), bf2f(b1.y), bf2f(b1.z), bf2f(b1.w));
+        #pragma unroll
+        for (int m = 0; m < MM; ++m) {
+            const device half4* xp = (const device half4*)(x + ulong(m) * ulong(K) + ulong(k));
+            const float4 x0 = float4(xp[0]), x1 = float4(xp[1]);
+            acc0[m] += dot(wa0, x0) + dot(wa1, x1);
+            acc1[m] += dot(wb0, x0) + dot(wb1, x1);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < MM; ++m) {
+        const float s0 = simd_sum(acc0[m]), s1 = simd_sum(acc1[m]);
+        if (lane == 0 && m < M) {
+            device half* o = out + ulong(m) * ulong(N);
+            if (ADD) { o[row0] = half(float(o[row0]) + s0); if (row0 + 1 < N) o[row0 + 1] = half(float(o[row0 + 1]) + s1); }
+            else     { o[row0] = half(s0);                  if (row0 + 1 < N) o[row0 + 1] = half(s1); }
+        }
+    }
+}
+template [[host_name("dmv_bf16_1")]]     [[kernel]] decltype(dmv_bf16<1, false>) dmv_bf16<1, false>;
+template [[host_name("dmv_bf16_2")]]     [[kernel]] decltype(dmv_bf16<2, false>) dmv_bf16<2, false>;
+template [[host_name("dmv_bf16_4")]]     [[kernel]] decltype(dmv_bf16<4, false>) dmv_bf16<4, false>;
+template [[host_name("dmv_bf16_8")]]     [[kernel]] decltype(dmv_bf16<8, false>) dmv_bf16<8, false>;
+template [[host_name("dmv_bf16_1_add")]] [[kernel]] decltype(dmv_bf16<1, true>)  dmv_bf16<1, true>;
+template [[host_name("dmv_bf16_2_add")]] [[kernel]] decltype(dmv_bf16<2, true>)  dmv_bf16<2, true>;
+template [[host_name("dmv_bf16_4_add")]] [[kernel]] decltype(dmv_bf16<4, true>)  dmv_bf16<4, true>;
+template [[host_name("dmv_bf16_8_add")]] [[kernel]] decltype(dmv_bf16<8, true>)  dmv_bf16<8, true>;
+
+// GEMM dense prefill: C[M,N] (half) = A[M,K] (half) · W[N,K]^T (bf16); ubin 64×64, langkah K 16, 4 sg 2×2 masing-masing
+// 32×32 (pola vis_gemm_k16). BF16 → half saat masuk threadgroup. ADD: C += hasil (residual).
+struct DmmParams { int M, N, K; };
+constant constexpr int DM_LD = 24;
+inline void dm_fetch_a(const device half* src, int ld, int rows, int K, int k0, int r, int kc, thread half4& x0, thread half4& x1) {
+    const int k = k0 + kc;
+    if (r < rows && k + 8 <= K) { const device half4* s = (const device half4*)(src + long(r) * ld + k); x0 = s[0]; x1 = s[1]; }
+    else {
+        half t[8];
+        for (int i = 0; i < 8; ++i) t[i] = (r < rows && k + i < K) ? src[long(r) * ld + k + i] : half(0.0h);
+        x0 = half4(t[0], t[1], t[2], t[3]); x1 = half4(t[4], t[5], t[6], t[7]);
+    }
+}
+inline void dm_fetch_w(const device ushort* src, int ld, int rows, int K, int k0, int r, int kc, thread half4& x0, thread half4& x1) {
+    const int k = k0 + kc;
+    if (r < rows && k + 8 <= K) {
+        const device ushort4* s = (const device ushort4*)(src + long(r) * ld + k);
+        const ushort4 a = s[0], b = s[1];
+        x0 = half4(bf2f(a.x), bf2f(a.y), bf2f(a.z), bf2f(a.w)); x1 = half4(bf2f(b.x), bf2f(b.y), bf2f(b.z), bf2f(b.w));
+    } else {
+        half t[8];
+        for (int i = 0; i < 8; ++i) t[i] = (r < rows && k + i < K) ? half(bf2f(src[long(r) * ld + k + i])) : half(0.0h);
+        x0 = half4(t[0], t[1], t[2], t[3]); x1 = half4(t[4], t[5], t[6], t[7]);
+    }
+}
+inline void dm_store(simdgroup_float8x8 c, int r0, int c0, int M, int N, device half* C, int fm, int fn, bool add) {
+    const int r = r0 + fm;
+    if (r >= M) return;
+    for (int e = 0; e < 2; ++e) {
+        const int col = c0 + fn + e;
+        if (col >= N) continue;
+        const float v = c.thread_elements()[e];
+        device half* d = C + long(r) * N + col;
+        *d = add ? half(float(*d) + v) : half(v);
+    }
+}
+template <bool ADD>
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void dmm_bf16(device const half* A [[buffer(0)]], device const ushort* W [[buffer(1)]], device half* C [[buffer(4)]],
+              constant DmmParams& p [[buffer(5)]],
+              uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half As[64 * DM_LD], Ws[64 * DM_LD];
+    const int n0 = int(tgp.x) * 64, m0 = int(tgp.y) * 64;
+    const int rowsA = min(64, p.M - m0), rowsW = min(64, p.N - n0);
+    const device half* Ab = A + long(m0) * p.K;
+    const device ushort* Wb = W + long(n0) * p.K;
+    const int sm = int(sg) >> 1, sn = int(sg) & 1;
+    const threadgroup half* ap = As + (sm * 32) * DM_LD;
+    const threadgroup half* bp = Ws + (sn * 32) * DM_LD;
+    simdgroup_float8x8 c[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) c[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const bool act = sm * 32 < rowsA && sn * 32 < rowsW;
+    const int lr = int(tid) >> 1, lk = (int(tid) & 1) * 8;
+    threadgroup half4* da = (threadgroup half4*)(As + lr * DM_LD + lk);
+    threadgroup half4* dw = (threadgroup half4*)(Ws + lr * DM_LD + lk);
+    half4 a0, a1, w0, w1;
+    dm_fetch_a(Ab, p.K, rowsA, p.K, 0, lr, lk, a0, a1);
+    dm_fetch_w(Wb, p.K, rowsW, p.K, 0, lr, lk, w0, w1);
+    for (int k0 = 0; k0 < p.K; k0 += 16) {
+        da[0] = a0; da[1] = a1; dw[0] = w0; dw[1] = w1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + 16 < p.K) {
+            dm_fetch_a(Ab, p.K, rowsA, p.K, k0 + 16, lr, lk, a0, a1);
+            dm_fetch_w(Wb, p.K, rowsW, p.K, k0 + 16, lr, lk, w0, w1);
+        }
+        if (act) {
+            #pragma unroll
+            for (int kk = 0; kk < 16; kk += 8) {
+                simdgroup_half8x8 x[4], y[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    simdgroup_load(x[i], ap + i * 8 * DM_LD + kk, DM_LD);
+                    simdgroup_load(y[i], bp + i * 8 * DM_LD + kk, DM_LD, ulong2(0, 0), true);
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(c[i][j], x[i], y[j], c[i][j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (!act) return;
+    const int qd = int(lane) / 4;
+    const int fm = (qd & 4) + ((int(lane) / 2) % 4), fn = (qd & 2) * 2 + (int(lane) % 2) * 2;
+    const int mr = m0 + sm * 32, nc = n0 + sn * 32;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) dm_store(c[i][j], mr + i * 8, nc + j * 8, p.M, p.N, C, fm, fn, ADD);
+}
+template [[host_name("dmm_bf16")]]     [[kernel]] decltype(dmm_bf16<false>) dmm_bf16<false>;
+template [[host_name("dmm_bf16_add")]] [[kernel]] decltype(dmm_bf16<true>)  dmm_bf16<true>;
+
+kernel void silu_mul(device const half* g [[buffer(0)]], device const half* u [[buffer(1)]], device half* out [[buffer(2)]],
+                     constant uint& n [[buffer(3)]], uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    const float a = float(g[i]);
+    out[i] = half((a / (1.0f + exp(-a))) * float(u[i]));
+}

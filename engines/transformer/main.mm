@@ -417,6 +417,11 @@ struct TransformerEngine {
     id<MTLComputePipelineState> pso_embed=nil, pso_rms=nil, pso_rep=nil, pso_argmax=nil, pso_topk64=nil;
     // 1.8.5.dev5: injeksi embedding audio (Qwen3-ASR): baris pids [audio_p0, audio_p0 + audio_n) diganti b_audio saat prefill
     id<MTLComputePipelineState> pso_copy_h = nil; id<MTLBuffer> b_audio = nil; int audio_p0 = -1, audio_n = 0;
+    // 1.8.5.dev6: bobot BF16 polos (bits = 16)
+    bool has_dense = false;
+    id<MTLComputePipelineState> pso_dmv[4][2] = {{nil, nil}, {nil, nil}, {nil, nil}, {nil, nil}}, pso_dmm[2] = {nil, nil};
+    id<MTLComputePipelineState> pso_embed_bf16 = nil, pso_silu_mul = nil;
+    id<MTLBuffer> b_dg = nil, b_du = nil;
     id<MTLComputePipelineState> pso_qmv1[9], pso_qmv1_add[9];
     id<MTLComputePipelineState> pso_qmvm[9], pso_qmvm_add[9], pso_sw[9];
     id<MTLComputePipelineState> pso_sw1[9] = {nil};   // 1.7.0.dev6: SwiGLU M=1 skalar (env BIHABA_SW1=0 → kernel lama)
@@ -578,7 +583,8 @@ struct TransformerEngine {
         auto has_key = [&](const std::string& k) -> bool {
             return wmap[[NSString stringWithUTF8String:k.c_str()]] != nil;
         };
-        std::string pfx = has_key("language_model.model.norm.weight") ? "language_model." : "";
+        std::string pfx = has_key("language_model.model.norm.weight") ? "language_model."
+                        : (has_key("thinker.model.norm.weight") ? "thinker." : "");   // 1.8.5: Qwen3-ASR resmi
 
         struct RawRef { int shard; uint64_t off, len; std::string dtype; std::vector<int64_t> shape; };
         auto find_tensor = [&](const std::string& k) -> RawRef {
@@ -668,6 +674,15 @@ struct TransformerEngine {
 
         bool dtype_detected = false;
         auto qt_from_st = [&](const std::string& st_pfx, int K_expect) -> QTensor {
+            if (!has_key(st_pfx + ".scales")) {   // 1.8.5.dev6: bobot BF16 polos (zero-copy), bits = 16
+                RawRef rw = find_tensor(st_pfx + ".weight");
+                if (rw.dtype != "BF16" || rw.shape.size() != 2 || int(rw.shape[1]) != K_expect) {
+                    fprintf(stderr, "Tensor dense %s: harus BF16 [N, %d] (dapat %s)\n", st_pfx.c_str(), K_expect, rw.dtype.c_str()); exit(1);
+                }
+                BufSlice sw = bind_zero_copy(rw, 16);
+                has_dense = true;
+                return QTensor{sw.buf, sw.buf, sw.buf, sw.off, sw.off, sw.off, 16, 0, 31, int(rw.shape[0]), K_expect};
+            }
             RawRef rw = find_tensor(st_pfx + ".weight");
             RawRef rs = find_tensor(st_pfx + ".scales");
             RawRef rb = find_tensor(st_pfx + ".biases");
@@ -765,6 +780,16 @@ struct TransformerEngine {
         const bool bf = scales_bf16;
         pso_embed         = make_pso(dev, lib, "embed_lookup_q",          false, bf);
         pso_copy_h        = make_pso(dev, lib, "copy_half",               false, bf);
+        if (has_dense) {
+            const char* mmn[4] = {"1", "2", "4", "8"};
+            for (int i = 0; i < 4; ++i) {
+                pso_dmv[i][0] = make_pso(dev, lib, (std::string("dmv_bf16_") + mmn[i]).c_str(), false, bf);
+                pso_dmv[i][1] = make_pso(dev, lib, (std::string("dmv_bf16_") + mmn[i] + "_add").c_str(), false, bf);
+            }
+            pso_dmm[0] = make_pso(dev, lib, "dmm_bf16", false, bf); pso_dmm[1] = make_pso(dev, lib, "dmm_bf16_add", false, bf);
+            pso_embed_bf16 = make_pso(dev, lib, "embed_lookup_bf16", false, bf);
+            pso_silu_mul   = make_pso(dev, lib, "silu_mul", false, bf);
+        }
         pso_rms           = make_pso(dev, lib, "rms_norm",                false, bf);
         pso_null          = make_pso(dev, lib, "null_kernel",             false, bf);
         pso_rep           = make_pso(dev, lib, "apply_rep_penalty_rows",  false, bf);
@@ -865,6 +890,7 @@ struct TransformerEngine {
         b_v          = mkbuf(MAX_P * kv_full_dim * 2);
         b_att        = mkbuf(MAX_P * q_full_dim * 2);
         b_dense_h    = mkbuf(MAX_P * dense_inter * 2);
+        if (has_dense) { b_dg = mkbuf(MAX_P * dense_inter * 2); b_du = mkbuf(MAX_P * dense_inter * 2); }
         b_logits     = mkbuf(MAX_M * vocab * 2);
         b_out_tok    = mkbuf(MAX_M * sizeof(int32_t));
         b_ring       = mkbuf(512);
@@ -991,8 +1017,30 @@ struct TransformerEngine {
     //   M=4..8     : MMA 1 tile   (verifikasi spekulatif)
     //   M=9..128   : GEMM 32×64   (prefill) — tile bobot dipakai ulang untuk 32 token, grid y = M/32
     //   lainnya    : qmv multi-token; M>8 tanpa MMA (3/8-bit) dipecah per 8 baris (kernelnya hanya 8 akumulator)
+    // 1.8.5.dev6: proyeksi dense BF16 — M ≤ 8: dmv_bf16 (MM = 1/2/4/8 ≥ M), M > 8: dmm_bf16 (MMA)
+    void enc_dense(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> inp, const QTensor& qt, id<MTLBuffer> outp,
+                   bool add_res, int in_row, int out_row) {
+        const NSUInteger ioff = NSUInteger(in_row) * NSUInteger(qt.K) * 2;
+        const NSUInteger ooff = NSUInteger(out_row) * NSUInteger(qt.N) * 2;
+        if (M <= MAX_M) {
+            const int mi = M <= 1 ? 0 : M <= 2 ? 1 : M <= 4 ? 2 : 3;
+            set_pso(e, pso_dmv[mi][add_res ? 1 : 0]);
+            QMVMultiParams p{M, qt.K, qt.N, 0};
+            [e setBuffer:inp offset:ioff atIndex:0]; [e setBuffer:qt.w_buf offset:qt.w atIndex:1];
+            [e setBuffer:outp offset:ooff atIndex:4]; [e setBytes:&p length:sizeof(p) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger((qt.N + 7) / 8), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            set_pso(e, pso_dmm[add_res ? 1 : 0]);
+            struct { int M, N, K; } p{M, qt.N, qt.K};
+            [e setBuffer:inp offset:ioff atIndex:0]; [e setBuffer:qt.w_buf offset:qt.w atIndex:1];
+            [e setBuffer:outp offset:ooff atIndex:4]; [e setBytes:&p length:sizeof(p) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger((qt.N + 63) / 64), NSUInteger((M + 63) / 64), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    }
+
     void enc_qmv(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> inp, const QTensor& qt, id<MTLBuffer> outp,
                  bool add_res, int in_row = 0, int out_row = 0) {
+        if (qt.bits == 16) { enc_dense(e, M, inp, qt, outp, add_res, in_row, out_row); return; }
         const bool mma_ok = qt.bits >= 2 && qt.bits <= 8 && pso_mm[qt.bits][0][0] != nil && (qt.K % 64 == 0);
         if (M > MAX_M && !mma_ok) {
             for (int r0 = 0; r0 < M; r0 += MAX_M)
@@ -1023,6 +1071,17 @@ struct TransformerEngine {
 
     void enc_swiglu(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> inp, const QTensor& gp, const QTensor& up, id<MTLBuffer> outp,
                     int row0 = 0) {
+        if (gp.bits == 16) {   // 1.8.5.dev6: dense BF16 → gate, up (bersamaan), lalu silu(g)·u
+            enc_dense(e, M, inp, gp, b_dg, false, row0, 0);
+            enc_dense(e, M, inp, up, b_du, false, row0, 0);
+            bar(e);
+            const uint32_t n = uint32_t(M) * uint32_t(gp.N);
+            set_pso(e, pso_silu_mul);
+            [e setBuffer:b_dg offset:0 atIndex:0]; [e setBuffer:b_du offset:0 atIndex:1];
+            [e setBuffer:outp offset:NSUInteger(row0) * NSUInteger(gp.N) * 2 atIndex:2]; [e setBytes:&n length:sizeof(n) atIndex:3];
+            [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
         const bool mma_ok = gp.bits >= 2 && gp.bits <= 8 && pso_swm[gp.bits][0] != nil && gp.bits == up.bits && (gp.K % 64 == 0);
         if (M > MAX_M && !mma_ok) {
             for (int r0 = 0; r0 < M; r0 += MAX_M) enc_swiglu(e, std::min(MAX_M, M - r0), inp, gp, up, outp, row0 + r0);
@@ -1138,7 +1197,7 @@ struct TransformerEngine {
 
         QMVParams ep{dim, vocab, embed.gs_shift};
         int ebits = embed.bits;
-        set_pso(e, pso_embed);
+        set_pso(e, embed.bits == 16 ? pso_embed_bf16 : pso_embed);
         if (pipe_in) [e setBuffer:b_ring offset:pipe_in_off atIndex:0];
         else         [e setBuffer:b_tok offset:0 atIndex:0];
         [e setBuffer:embed.w_buf offset:embed.w atIndex:1]; [e setBuffer:embed.s_buf offset:embed.s atIndex:2]; [e setBuffer:embed.b_buf offset:embed.b atIndex:3];
