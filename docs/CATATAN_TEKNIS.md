@@ -1416,3 +1416,11 @@ Sisa: decode bergambar seri, belum unggul. Batasnya kini decode M = 1 itu sendir
   hd64 8k: 4533 → **4950 tok/s** (attention 896 → 744 ms), 512: 7041 → 7164; hd128 (1.7B) RUGI: 8k 1153 → 1016,
   512: 1490 → 1465 (dugaan: register). Prefill check 32/32 identik semua.
 - dev25: kernel lebar hanya hd64 (`BIHABA_PF_W=0` kernel lama); hd128 tetap kernel lama.
+
+### 37.6 1.8.4.dev26: peta qwen35 terbaru dan chunk prefill dense 9B = 2048
+banding_mlx (3 ronde, semua sel unggul, rentang tidak bersinggungan): 512 — 9B decode 58.3/56.0 (+4.0%), prefill
+316/292 (+8.3%); 27B 19.2/18.6 (+3.2%), 91/82.7 (+10.0%). 8k — 9B 54.5/53.2 (+2.4%), **300/296 (+1.2%, tertipis)**;
+27B 17.9/17.6 (+1.8%), 88/84.1 (+4.7%).
+9B 8k per chunk: 512/1024/2048 = 300/306/308 tok/s. Atribusi (chunk 512): konteks 0 → 7680, attention 18 → 170 ms
+per 512 token (1% → 10%); proyeksi/FFN tetap. Rata-rata 8k attention ±5% → kernel hd256 bukan tuas utama.
+Daemon: dense hidden ≤ 4096 → chunk 2048 (satu chunk ±6.6 s); 27B tetap 512 (±22 s per command buffer bila 2048).

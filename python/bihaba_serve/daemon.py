@@ -158,8 +158,11 @@ def default_prefill_chunk(info) -> int:
     (chunk 128 → 512, prefill check 32/32 identik). Tetap per kelas agar tiap kelas bisa disetel sendiri."""
     if getattr(info, "engine", "") == "qwen35":
         # 1.8.2.dev8: MoE 2048 (expert per chunk lebih penuh; 8k: 128/256/512 = 340/413/471 tok/s, belum jenuh).
-        # Dense tetap 512: 9B datar (272/286/289) dan 27B: satu chunk 2048 ≈ 22 s di satu command buffer.
-        return 2048 if getattr(info, "is_moe", False) else 512
+        # 1.8.4.dev26: dense hidden ≤ 4096 (9B) juga 2048 — 8k: 512/1024/2048 = 300/306/308 tok/s (vs MLX 296);
+        # satu chunk 2048 ±6.6 s. Dense lebih besar (27B) tetap 512: satu chunk 2048 ≈ 22 s di satu command buffer.
+        if getattr(info, "is_moe", False):
+            return 2048
+        return 2048 if 0 < getattr(info, "hidden_size", 0) <= 4096 else 512
     # 1.8.2.dev19: transformer 2048 (1.7B @8k: 128/256/512 = 940/982/1065 tok/s, belum jenuh)
     return 2048
 
