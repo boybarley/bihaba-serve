@@ -4340,3 +4340,39 @@ kernel void q4_moe_topk_f32(
         for (int k = 0; k < p.top_k; ++k) top_w[m * p.top_k + k] *= w_inv;
     }
 }
+
+// Qwen4 decode (M ≤ 8): silu(d/hc) → W_up (4-bit, grup 64, K = lowrank = 256) → mix, satu kernel (ganti act + up + mix).
+// grid (⌈dim/4⌉), TG 128: simdgroup = satu kolom i, menghitung hc baris W_up (s·dim + i) → x_i = mean_s σ(u_s)·hn_s.
+// Lane memegang 8 elemen K (32 lane × 8 = 256): satu uint32 bobot per baris per lane, terkoalesensi.
+kernel void q4_hc_upmix(device const half* d [[buffer(0)]], device const uint32_t* w [[buffer(1)]],
+                        device const ushort* scales [[buffer(2)]], device const ushort* biases [[buffer(3)]],
+                        device const half* hn [[buffer(4)]], device half* xn [[buffer(5)]], device half* x_out [[buffer(6)]],
+                        constant HCParams& p [[buffer(7)]], uint tg [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int i = int(tg) * 4 + int(sg), D = p.dim;
+    if (i >= D) return;
+    const int kw = p.lowrank >> 3, kg = p.lowrank >> 6, g = int(lane) >> 3;
+    const float inv_hc = 1.0f / float(p.hc);
+    for (int m = 0; m < p.M; ++m) {
+        float a[8];
+        for (int j = 0; j < 8; ++j) {
+            const float v = float(d[ulong(m) * ulong(p.dn) + ulong(int(lane) * 8 + j)]) * inv_hc;
+            a[j] = float(half(v / (1.0f + exp(-v))));   // jalur lama menyimpan a dalam half
+        }
+        float acc = 0.0f;
+        for (int s = 0; s < p.hc; ++s) {
+            const ulong row = ulong(s * D + i);
+            const uint32_t wv = w[row * ulong(kw) + lane];
+            const float sc = load_sb_f(scales, row * ulong(kg) + ulong(g)), bi = load_sb_f(biases, row * ulong(kg) + ulong(g));
+            float t = 0.0f;
+            for (int j = 0; j < 8; ++j) t = fma(fma(float((wv >> (4 * j)) & 15u), sc, bi), a[j], t);
+            const float u = simd_sum(t);
+            acc = fma(1.0f / (1.0f + exp(-u)), float(hn[ulong(m) * ulong(p.hc * D) + row]), acc);
+        }
+        if (lane == 0) {
+            xn[ulong(m) * ulong(D) + ulong(i)] = half(acc * inv_hc);
+            x_out[ulong(m) * ulong(D) + ulong(i)] = half(0.0f);
+        }
+    }
+}

@@ -87,6 +87,10 @@ struct MappedFile {
     size_t fsize = 0;
     size_t map_len = 0;
     id<MTLBuffer> mtl_buf = nil;
+    // 1.8.5.dev7: file berisi tensor khusus-CPU (tabel n-gram PLE Qwen4, ±11 GB) → buffer Metal per segmen di luar
+    // rentang itu, agar tabel tidak ikut resident/di-wire GPU (prefill pertama 11 s). Kosong = satu buffer (mtl_buf).
+    struct Seg { uint64_t off = 0, len = 0; id<MTLBuffer> buf = nil; };
+    std::vector<Seg> segs;
     uint64_t data_off = 0;
     NSDictionary* header = nil;
 };
@@ -361,7 +365,9 @@ struct Qwen35Engine {
     size_t ple_st_off = 0, ple_hist_off = 0;   // di dalam conv_states[ple_layer] → ikut reset/snapshot/.tstate
     id<MTLBuffer> b_h = nil, b_hn = nil, b_hd = nil, b_hw = nil, b_hu = nil, b_ple_emb = nil, b_ple_v = nil, b_ple_o = nil, b_ple_xc = nil;
     id<MTLComputePipelineState> pso_hc_in = nil, pso_hc_act = nil, pso_hc_mix = nil, pso_ple_gate = nil, pso_ple_conv = nil,
-                                pso_ple_state = nil, pso_dmv_bf16 = nil, pso_topk_f32 = nil;
+                                pso_ple_state = nil, pso_dmv_bf16 = nil, pso_topk_f32 = nil, pso_hc_upmix = nil;
+    // BIHABA_Q4_FUSE=0 → jalur act + up + mix terpisah; BIHABA_Q4_SKIP=bit (profil, hasil rusak): 1 hc_in, 2 down, 4 up/mix, 8 PLE
+    bool q4_fuse = true; int q4_skip = 0;
     id<MTLBuffer> b_router_f = nil;   // logit router f32 (Qwen4)
     int num_experts=0, top_k=4, moe_inter=512, shared_inter=512, dense_inter=0, max_seq=4096;
     float rms_eps = 1e-6f;
@@ -622,7 +628,7 @@ struct Qwen35Engine {
         }
     }
 
-    bool mmap_file_mtl(const std::string& fpath, bool willneed, MappedFile& out_mf) {
+    bool mmap_file_mtl(const std::string& fpath, bool willneed, MappedFile& out_mf, bool make_buf = true) {
         out_mf.fd = open(fpath.c_str(), O_RDONLY);
         if (out_mf.fd < 0) { perror(("open " + fpath).c_str()); return false; }
         struct stat st; fstat(out_mf.fd, &st);
@@ -632,6 +638,9 @@ struct Qwen35Engine {
         out_mf.mapped = mmap(nullptr, out_mf.fsize, PROT_READ, MAP_PRIVATE, out_mf.fd, 0);
         if (out_mf.mapped == MAP_FAILED) { perror(("mmap " + fpath).c_str()); return false; }
         madvise(out_mf.mapped, out_mf.fsize, willneed ? MADV_WILLNEED : MADV_NORMAL);
+        total_mapped_bytes += out_mf.fsize;
+        if (!make_buf) return true;
+        total_mapped_bytes -= out_mf.fsize;
         out_mf.mtl_buf = [dev newBufferWithBytesNoCopy:out_mf.mapped length:out_mf.map_len
                                               options:MTLResourceStorageModeShared deallocator:nil];
         if (!out_mf.mtl_buf) {
@@ -862,12 +871,40 @@ struct Qwen35Engine {
             auto it = shard_idx_map.find(fname);
             if (it != shard_idx_map.end()) return it->second;
             MappedFile mf;
-            if (!mmap_file_mtl(dir_path + "/" + fname, force_willneed, mf)) exit(1);
+            if (!mmap_file_mtl(dir_path + "/" + fname, force_willneed, mf, /*make_buf=*/!q4)) exit(1);
             uint64_t hlen = 0; memcpy(&hlen, mf.mapped, 8);
             mf.data_off = 8 + hlen;
             NSData* hdata = [NSData dataWithBytesNoCopy:(uint8_t*)mf.mapped + 8 length:hlen freeWhenDone:NO];
             mf.header = [NSJSONSerialization JSONObjectWithData:hdata options:0 error:nil];
             if (!mf.header) { fprintf(stderr, "Bad safetensors header in %s\n", fname.c_str()); exit(1); }
+            if (q4) {   // segmen GPU = komplemen rentang tabel n-gram (dibulatkan ke halaman)
+                std::vector<std::pair<uint64_t, uint64_t>> cpu;
+                for (NSString* k in mf.header) {
+                    if (![k containsString:@".ngram_embedding."]) continue;
+                    NSArray* o = mf.header[k][@"data_offsets"];
+                    cpu.push_back({mf.data_off + [o[0] unsignedLongLongValue], mf.data_off + [o[1] unsignedLongLongValue]});
+                }
+                std::sort(cpu.begin(), cpu.end());
+                const uint64_t pg = uint64_t(getpagesize());
+                uint64_t cur = 0;
+                auto add_seg = [&](uint64_t a, uint64_t b) {
+                    a &= ~(pg - 1); b = std::min<uint64_t>((b + pg - 1) & ~(pg - 1), mf.map_len);
+                    if (b <= a) return;
+                    MappedFile::Seg sg; sg.off = a; sg.len = b - a;
+                    sg.buf = [dev newBufferWithBytesNoCopy:(uint8_t*)mf.mapped + a length:sg.len
+                                                   options:MTLResourceStorageModeShared deallocator:nil];
+                    if (!sg.buf) { fprintf(stderr, "newBufferWithBytesNoCopy (segmen) gagal di %s\n", fname.c_str()); exit(1); }
+                    mf.segs.push_back(sg);
+                };
+                for (auto& r : cpu) {
+                    if (r.first > cur) add_seg(cur, r.first);
+                    cur = std::max(cur, r.second);
+                    // tabel: baca ke page cache di latar belakang (CPU membaca baris acak per token)
+                    const uint64_t a = r.first & ~(pg - 1);
+                    madvise((uint8_t*)mf.mapped + a, size_t(r.second - a), MADV_WILLNEED);
+                }
+                if (cur < mf.fsize) add_seg(cur, mf.fsize);
+            }
             int id_i = int(mapped_files.size());
             mapped_files.push_back(mf);
             shard_idx_map[fname] = id_i;
@@ -1009,7 +1046,14 @@ struct Qwen35Engine {
         // Zero-copy slice binding with automatic alignment guard (8-byte for weight, 2-byte for scales/biases)
         int misaligned_copies = 0;
         auto bind_zero_copy = [&](const RawRef& r, size_t req_align) -> BufSlice {
-            if ((r.off % req_align) == 0) {
+            const MappedFile& mfz = mapped_files[r.shard];
+            if (!mfz.segs.empty()) {   // Qwen4: segmen yang memuat tensor ini (alamat segmen selaras halaman)
+                for (const auto& sg : mfz.segs)
+                    if (r.off >= sg.off && r.off + r.len <= sg.off + sg.len) {
+                        if ((r.off % req_align) == 0) return {sg.buf, r.off - sg.off};
+                        break;
+                    }
+            } else if ((r.off % req_align) == 0) {
                 return {mapped_files[r.shard].mtl_buf, r.off};
             }
             misaligned_copies++;
@@ -1400,6 +1444,9 @@ struct Qwen35Engine {
             pso_ple_state= make_pso(dev, lib, "q4_ple_state",false, bf);
             pso_dmv_bf16 = make_pso(dev, lib, "q4_dmv_bf16", false, bf);
             pso_topk_f32 = make_pso(dev, lib, "q4_moe_topk_f32", false, bf);
+            pso_hc_upmix = make_pso(dev, lib, "q4_hc_upmix", false, bf);
+            if (const char* v = getenv("BIHABA_Q4_FUSE")) q4_fuse = atoi(v) != 0;
+            if (const char* v = getenv("BIHABA_Q4_SKIP")) q4_skip = atoi(v);
             b_router_f   = mkbuf(size_t(MAX_P) * size_t(std::max(num_experts, 256)) * 4);
             const size_t hcd = size_t(hc_count) * size_t(dim);
             b_h  = mkbuf(MAX_P * hcd * 4);
@@ -1863,6 +1910,7 @@ struct Qwen35Engine {
     // Langkah 1 GatedResidual: perbarui aliran h (mode HCParams) baris r0.., lalu RMSNorm per grup → b_hn (baris 0..)
     void enc_q4_hc_in(id<MTLComputeCommandEncoder> e, int M, int r0, int mode, const BufSlice& w, int dn) {
         const size_t hcd = size_t(hc_count) * size_t(dim);
+        if (q4_skip & 1) return;
         HCParams hp{M, dim, hc_count, hc_lowrank, dn, mode, rms_eps};
         set_pso(e, pso_hc_in);
         [e setBuffer:b_h offset:NSUInteger(r0) * hcd * 4 atIndex:0];
@@ -1877,9 +1925,19 @@ struct Qwen35Engine {
     }
     // Langkah 2..4: d = W_down·hn → a = silu(d[:lr]/hc) → u = W_up·a → b_xn = mean_s σ(u_s)·hn_s ; b_x = 0
     void enc_q4_hc_mix(id<MTLComputeCommandEncoder> e, int M, const QTensor& down, const QTensor& up) {
-        enc_qmv(e, M, b_hn, down, b_hd, false);
-        bar(e);
+        if (!(q4_skip & 2)) { enc_qmv(e, M, b_hn, down, b_hd, false); bar(e); }
         HCParams hp{M, dim, hc_count, hc_lowrank, down.N, 0, rms_eps};
+        if (q4_skip & 4) return;
+        if (q4_fuse && M <= MAX_M && hc_lowrank == 256 && hc_count <= 8 && up.bits == 4 && up.gs == 64 && up.K == 256) {
+            set_pso(e, pso_hc_upmix);
+            [e setBuffer:b_hd offset:0 atIndex:0];
+            [e setBuffer:up.w_buf offset:up.w atIndex:1]; [e setBuffer:up.s_buf offset:up.s atIndex:2]; [e setBuffer:up.b_buf offset:up.b atIndex:3];
+            [e setBuffer:b_hn offset:0 atIndex:4]; [e setBuffer:b_xn offset:0 atIndex:5]; [e setBuffer:b_x offset:0 atIndex:6];
+            [e setBytes:&hp length:sizeof(hp) atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake((dim + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            bar(e);
+            return;
+        }
         set_pso(e, pso_hc_act);
         [e setBuffer:b_hd offset:0 atIndex:0]; [e setBuffer:b_hw offset:0 atIndex:1]; [e setBytes:&hp length:sizeof(hp) atIndex:2];
         [e dispatchThreads:MTLSizeMake(hc_lowrank, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -1897,7 +1955,7 @@ struct Qwen35Engine {
         const auto& L = layers[l];
         const int dn = hc_lowrank + hc_count;
         int mode = (l == 0 && !ffn) ? 2 : 1;
-        if (!ffn && l == ple_layer) {
+        if (!ffn && l == ple_layer && !(q4_skip & 8)) {
             // PLE: query = norm_query(h) (sesudah injeksi layer sebelumnya), kunci/nilai dari embedding n-gram (CPU)
             enc_q4_hc_in(e, M, 0, mode, ple_nq, dn);
             enc_qmv(e, M, b_ple_emb, ple_key, b_hu, false);
@@ -3356,7 +3414,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> out{t};
             auto tb = std::chrono::high_resolution_clock::now();
             for (int k = 1; k < ngen; ++k) {
-                if (std::find(eng.eos_ids.begin(), eng.eos_ids.end(), t) != eng.eos_ids.end()) break;
+                if (!eng.q4_skip && std::find(eng.eos_ids.begin(), eng.eos_ids.end(), t) != eng.eos_ids.end()) break;
                 eng.run_step_m(&t, 1, pos, &t, true, RepRowsParams{}); pos++;
                 dump5();
                 out.push_back(t);
