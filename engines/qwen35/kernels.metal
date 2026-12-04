@@ -4175,8 +4175,9 @@ inline float tg_sum1024(float v, threadgroup float* red, uint tid, uint ntg) {
 kernel void q4_hc_in(device float* h [[buffer(0)]], device const half* y [[buffer(1)]], device const half* d [[buffer(2)]],
                      device const float* pl [[buffer(3)]], device const half* w [[buffer(4)]], device half* hn [[buffer(5)]],
                      constant HCParams& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                     uint ntg [[threads_per_threadgroup]])
+                     uint2 ntg2 [[threads_per_threadgroup]])
 {
+    const uint ntg = ntg2.x;   // Metal: atribut posisi vektor harus sama lebar dengan tg (uint2)
     threadgroup float red[32];
     const int s = int(tg.x), m = int(tg.y), D = p.dim;
     const ulong base = ulong(m) * ulong(p.hc * D) + ulong(s * D);
