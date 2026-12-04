@@ -3913,9 +3913,7 @@ kernel void attn_pf_flash256_q4(
 // head query yang berbagi head K/V: baris K dan V dimuat SEKALI untuk GT head, GT rantai bebas berjalan berdampingan.
 // Aritmetika per head (urutan dot per e, simd_sum, pembaruan, penggabungan 8 sg) sama persis dengan attn_split_impl
 // → identik bit; partisi blok & tata letak parsial sama → attn_merge_* tidak berubah. Grid (n_kv_heads·(G/GT), n_blk, M).
-// 1.8.4.dev27: PRE = prefetch register — K dan V token t+1 dimuat selagi token t dihitung (dulu satu baris per sg
-// dalam perjalanan: muat → langsung pakai). Aritmetika & urutan sama → identik bit dengan PRE = false.
-template <int HD, int GT, bool PRE = false>
+template <int HD, int GT>
 inline void attn_split_g_impl(device const half* q_buf, device const half* k_cache, device const half* v_cache,
                               device float* part_ml, device float* part_o, constant AttnSplitParams& p,
                               threadgroup float* sm_m, threadgroup float* sm_s, threadgroup float* sm_o,
@@ -3940,28 +3938,11 @@ inline void attn_split_g_impl(device const half* q_buf, device const half* k_cac
         ms[j] = -1e30f; se[j] = 0.0f;
     }
     const ulong base = ulong(kv_h) * ulong(p.max_seq) * ulong(HD) + ulong(lane) * ulong(E);
-    half kn[E], vn[E];
-    if (PRE && t0 < t1) {
-        const ulong ko = base + ulong(t0) * ulong(HD);
-        #pragma unroll
-        for (int e = 0; e < E; ++e) { kn[e] = k_cache[ko + e]; vn[e] = v_cache[ko + e]; }
-    }
     for (int t = t0; t < t1; ++t) {
         const ulong ko = base + ulong(t) * ulong(HD);
         float kv[E];
-        half vh[E];
-        if (PRE) {
-            #pragma unroll
-            for (int e = 0; e < E; ++e) { kv[e] = float(kn[e]); vh[e] = vn[e]; }
-            if (t + 1 < t1) {
-                const ulong kn_o = ko + ulong(HD);
-                #pragma unroll
-                for (int e = 0; e < E; ++e) { kn[e] = k_cache[kn_o + e]; vn[e] = v_cache[kn_o + e]; }
-            }
-        } else {
-            #pragma unroll
-            for (int e = 0; e < E; ++e) kv[e] = float(k_cache[ko + e]);
-        }
+        #pragma unroll
+        for (int e = 0; e < E; ++e) kv[e] = float(k_cache[ko + e]);
         float w[GT], al[GT];
         #pragma unroll
         for (int j = 0; j < GT; ++j) {
@@ -3976,7 +3957,7 @@ inline void attn_split_g_impl(device const half* q_buf, device const half* k_cac
             ms[j] = nm;
         }
         #pragma unroll
-        for (int e = 0; e < E; ++e) kv[e] = PRE ? float(vh[e]) : float(v_cache[ko + e]);
+        for (int e = 0; e < E; ++e) kv[e] = float(v_cache[ko + e]);
         #pragma unroll
         for (int j = 0; j < GT; ++j) {
             #pragma unroll
@@ -4009,17 +3990,15 @@ inline void attn_split_g_impl(device const half* q_buf, device const half* k_cac
         for (int e = 0; e < E; ++e) part_o[ulong(pi) * HD + int(lane) * E + e] = acc[e];
     }
 }
-#define DECL_ATTN_SPLIT_G(NAME, HD, GT) DECL_ATTN_SPLIT_G_P(NAME, HD, GT, false)
-#define DECL_ATTN_SPLIT_G_P(NAME, HD, GT, PRE) \
+#define DECL_ATTN_SPLIT_G(NAME, HD, GT) \
 kernel void NAME(device const half* q [[buffer(0)]], device const half* kc [[buffer(1)]], device const half* vc [[buffer(2)]], \
     device float* pml [[buffer(3)]], device float* po [[buffer(4)]], constant AttnSplitParams& p [[buffer(5)]], \
     uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
 { \
     threadgroup float sm_m[8 * GT], sm_s[8 * GT], sm_o[8 * GT * HD]; \
-    attn_split_g_impl<HD, GT, PRE>(q, kc, vc, pml, po, p, sm_m, sm_s, sm_o, tg, sg, lane); \
+    attn_split_g_impl<HD, GT>(q, kc, vc, pml, po, p, sm_m, sm_s, sm_o, tg, sg, lane); \
 }
 DECL_ATTN_SPLIT_G(attn_split_g2_256, 256, 2)
-DECL_ATTN_SPLIT_G_P(attn_split_g2_256_pf, 256, 2, true)
 
 // ─── 1.8.2.dev14 (uji): attn_pf_flash256_w — 32 posisi query × 4 perempat dimensi, blok kunci 16, 16 simdgroup.
 // Atribusi MoE chunk 2048 (§33.7): attention ±1.9 TF vs kernel hd 128 ±4.3 TF. q4 memakai tiap blok K/V (32 KB) untuk

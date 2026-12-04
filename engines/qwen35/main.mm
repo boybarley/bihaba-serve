@@ -1138,10 +1138,7 @@ struct Qwen35Engine {
         if (const char* tv = getenv("BIHABA_TOPK2")) topk2 = atoi(tv) != 0;
         pso_bw            = make_pso(dev, lib, "bw_probe",                false, bf);
         pso_attn_split    = make_pso(dev, lib, "attn_split_256",          false, bf);
-        // 1.8.4.dev27: varian prefetch register (identik bit); BIHABA_SPLIT_PF=0 → tanpa prefetch
-        {   const char* spf = getenv("BIHABA_SPLIT_PF"); const bool pf = !spf || atoi(spf) != 0;
-            pso_attn_split_g = make_pso(dev, lib, pf ? "attn_split_g2_256_pf" : "attn_split_g2_256", false, bf);
-            if (!pso_attn_split_g && pf) pso_attn_split_g = make_pso(dev, lib, "attn_split_g2_256", false, bf); }
+        pso_attn_split_g  = make_pso(dev, lib, "attn_split_g2_256",       false, bf);
         if (const char* sg = getenv("BIHABA_SPLIT_G")) split_g = atoi(sg) != 0;
         if (!pso_attn_split_g || n_kv_heads <= 0 || (n_heads / n_kv_heads) % 2 != 0) split_g = false;
         pso_attn_merge    = make_pso(dev, lib, "attn_merge_256_gated",    false, bf);
