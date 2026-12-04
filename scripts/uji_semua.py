@@ -31,6 +31,7 @@ MODEL = [  # (kelas, folder model, argumen tambahan)
     ("qwen35 dense",         HOME / "models/Qwythos-9B-Claude",        []),
     ("qwen35 MoE",           HOME / "models/Bihaba-bagus-pakai",       ["--top-k", "4"]),
     ("qwen35 dense besar",   HOME / "models/qwen3.8-27b",              []),   # Qwen3.8-27B (sejak 1.7.0.dev18)
+    ("qwen4 MoE",            HOME / "models/Qwen4-35B-A3B-4bit",       []),   # Qwen4-35B-A3B (sejak 1.8.5.dev7, ≤ 2048 token)
 ]
 
 ENV = dict(os.environ, BIHABA_SERVE_HOME=str(REPO), BIHABA_SHADER_DIR=str(REPO / "build"),

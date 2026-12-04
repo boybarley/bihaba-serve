@@ -7,6 +7,9 @@
 - DeltaNet output gate is sigmoid (`output_gate_type`); the BF16 router uses a new dense matvec kernel.
 - Limits of this stage: context is capped at 2048 tokens (the QSA indexer only activates above that), speculation is off, vision is not supported yet.
 - Testing tools: `--ids-gen FILE [N] [TOP5]` and `scripts/cek_qwen4.py` (mlx-lm oracle and comparison).
+- Correctness is measured against MLX in float32 (`cek_qwen4.py --f32`, `cek_qwen4_lapis.py` per layer), because mlx-lm in bf16 already drifts from float32 after about 8 tokens. bihaba's hidden-state error is never above mlx-lm's at any of the 80 measured points, and is 2–7× lower through layer 16. Greedy 64 tokens vs float32: bihaba 27–35 identical, mlx-lm bf16 8. The router writes f32 logits (with half logits, near-tied experts swapped).
+- Speed vs mlx-lm PR #2141 (512-token prompt, interleaved rounds): decode 73.0 vs 41.4 tok/s (+76%), prefill 500 vs 460 tok/s (+9%). Load 1.6 s after `scripts/align_safetensors.py` (6 of 7 shards of the mlx-community checkpoint were misaligned, which forced 18 GB of copies).
+- Speed work: n-gram tables are kept out of GPU residency (Metal buffers per segment), fused act+up+mix for decode, the BF16 router uses an MMA GEMM in prefill, and the down-proj is split-K per stream in prefill. Profiling switches: `BIHABA_Q4_MB`, `BIHABA_Q4_SKIP`, `BIHABA_Q4_FUSE`, `BIHABA_Q4_SPLITK`.
 
 ## 1.8.5.dev6
 ### Speech-to-text, first stage: Qwen3-ASR in the transformer engine
