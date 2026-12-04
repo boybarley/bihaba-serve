@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased (1.8.5.dev6)
+## Unreleased (1.8.5.dev7)
+### Qwen4-35B-A3B (`qwen4_moe`), first stage: text up to 2048 tokens in the qwen35 engine
+- Written from the mlx-lm PR #2141 reference (`qwen4_exp`). The residual stream is 4 hyper-connection streams in f32. Each sub-layer starts with a GatedResidual: per-group RMSNorm, a low-rank mix and a per-stream inject. A final mixer replaces the final norm.
+- PLE n-gram at layer 2. The hash (splitmix64 over 2- and 3-grams, reset at EOS) and the lookup of 16 rows from the 4-bit tables (about 11 GB, zero-copy mmap) run on the CPU. The gate, the dilated conv and its state run in Metal. The PLE state and n-gram history live in the DeltaNet conv buffer, so reset, snapshot and `.tstate` include them automatically.
+- DeltaNet output gate is sigmoid (`output_gate_type`); the BF16 router uses a new dense matvec kernel.
+- Limits of this stage: context is capped at 2048 tokens (the QSA indexer only activates above that), speculation is off, vision is not supported yet.
+- Testing tools: `--ids-gen FILE [N] [TOP5]` and `scripts/cek_qwen4.py` (mlx-lm oracle and comparison).
+
+## 1.8.5.dev6
 ### Speech-to-text, first stage: Qwen3-ASR in the transformer engine
 - Audio encoder (AuT) in Metal: log-mel features on the CPU through Accelerate, a convolution stem built from im2col and the existing GEMM, windowed attention over 104 tokens, and 24 encoder layers. It matches a NumPy reference written from the specification with cosine 1.000000.
 - Audio embeddings are injected into the Qwen3 decoder during prefill, and greedy decode is pipelined.

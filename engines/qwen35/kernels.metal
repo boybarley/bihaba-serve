@@ -24,7 +24,9 @@ struct NormParams       { int dim; float eps; };
 struct QMVParams        { int K, N, gs_shift; };
 struct QMVMultiParams   { int M, K, N, gs_shift; };
 struct Conv1dParams     { int M, C, k_size; };
-struct DeltaNetParams   { int M, n_kh, n_vh, k_hd, v_hd; float eps; };
+struct DeltaNetParams   { int M, n_kh, n_vh, k_hd, v_hd; float eps; int gate_sig; };
+// Gerbang keluaran DeltaNet: Qwen3.5 silu(z), Qwen4 (output_gate_type sigmoid) σ(z).
+inline float dn_gate(const float z, const int sig) { return sig ? 1.0f / (1.0f + exp(-z)) : z / (1.0f + exp(-z)); }
 struct QKNormRopeParams { int M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int mrope, mr_hlim, mr_wlim; };
 struct GQA256Params     { int M, n_heads, n_kv_heads, pos, max_seq; };
 struct TopKParams       { int M, E, top_k; };
@@ -1574,7 +1576,7 @@ inline void deltanet_recurrent_m1_impl(
     const float y_inv = rsqrt((sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3]) / float(p.v_hd) + p.eps);
     if (int(tid) < p.v_hd) {
         const float zv = float(z_buf[hv * p.v_hd + int(tid)]);
-        out[hv * p.v_hd + int(tid)] = half((yv_t * y_inv * float(norm_w[tid])) * (zv / (1.0f + exp(-zv))));
+        out[hv * p.v_hd + int(tid)] = half((yv_t * y_inv * float(norm_w[tid])) * dn_gate(zv, p.gate_sig));
     }
 }
 
@@ -1675,7 +1677,7 @@ kernel void deltanet_recurrent_spec(
         if (int(tid) < p.v_hd) {
             const int o_idx = m * v_dim + hv * p.v_hd + int(tid);
             const float zv = float(z_buf[o_idx]);
-            out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * (zv / (1.0f + exp(-zv))));
+            out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * dn_gate(zv, p.gate_sig));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1782,7 +1784,7 @@ kernel void deltanet_recurrent_prefill(
         if (int(tid) < p.v_hd) {
             const int o_idx = m * v_dim + hv * p.v_hd + int(tid);
             const float zv = float(z_buf[o_idx]);
-            out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * (zv / (1.0f + exp(-zv))));
+            out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * dn_gate(zv, p.gate_sig));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);   // sm_ss / q_s / y_s dipakai ulang token berikutnya
     }
@@ -1893,7 +1895,7 @@ kernel void deltanet_pf_gate(
     const float y_inv = rsqrt((sm_ss[0] + sm_ss[1] + sm_ss[2] + sm_ss[3]) / float(p.v_hd) + p.eps);
     if (int(tid) < p.v_hd) {
         const float zv = float(z_buf[o_idx]);
-        out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * (zv / (1.0f + exp(-zv))));
+        out[o_idx] = half((yv_t * y_inv * float(norm_w[tid])) * dn_gate(zv, p.gate_sig));
     }
 }
 
@@ -4137,3 +4139,150 @@ void attn_pf_flash256_w_t(
 }
 template [[host_name("attn_pf_flash256_w")]]    [[kernel]] decltype(attn_pf_flash256_w_t<false>) attn_pf_flash256_w_t<false>;
 template [[host_name("attn_pf_flash256_w_pf")]] [[kernel]] decltype(attn_pf_flash256_w_t<true>)  attn_pf_flash256_w_t<true>;
+
+// ═══════════════════════ 1.8.5.dev7: Qwen4 (qwen4_moe) — hyper-connection, PLE n-gram, router BF16 ═══════════════════════
+// Rujukan: mlx-lm PR #2141 (qwen4_exp/layers.py). Aliran residual h = [M, hc·dim] f32 (hc = 4 aliran); tiap sub-layer
+// diawali GatedResidual:  n = rms_per_grup(h)·w  →  d = W_down·n (lowrank + hc kolom)  →  mix = σ(W_up·silu(d[:lr]/hc))
+//   masukan cabang x = mean_s(mix ⊙ n)  →  cabang  →  h[s] += y · 2σ(d[lr+s]/hc).
+struct HCParams { int M, dim, hc, lowrank, dn, mode; float eps; };
+// mode: bit0 injeksi (h += y·2σ(d[lr+s]/hc)), bit1 set (h = y, aliran = embedding diulang), bit2 tambah PLE (h += pl)
+
+inline float tg_sum256(float v, threadgroup float* red, uint tid) {
+    v = simd_sum(v);
+    if ((tid & 31u) == 0) red[tid >> 5] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float t = 0.0f;
+    for (uint i = 0; i < 8; ++i) t += red[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return t;
+}
+
+// grid (hc, M), TG 256: perbarui aliran s baris m, lalu RMSNorm grupnya (bobot sudah 1+w) → hn
+kernel void q4_hc_in(device float* h [[buffer(0)]], device const half* y [[buffer(1)]], device const half* d [[buffer(2)]],
+                     device const float* pl [[buffer(3)]], device const half* w [[buffer(4)]], device half* hn [[buffer(5)]],
+                     constant HCParams& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float red[8];
+    const int s = int(tg.x), m = int(tg.y), D = p.dim;
+    const ulong base = ulong(m) * ulong(p.hc * D) + ulong(s * D);
+    float c = 0.0f;
+    if (p.mode & 1) c = 2.0f / (1.0f + exp(-float(d[ulong(m) * ulong(p.dn) + ulong(p.lowrank + s)]) / float(p.hc)));
+    float ss = 0.0f;
+    for (int i = int(tid); i < D; i += 256) {
+        float v = (p.mode & 2) ? float(y[ulong(m) * ulong(D) + ulong(i)]) : h[base + i];
+        if (p.mode & 1) v = fma(float(y[ulong(m) * ulong(D) + ulong(i)]), c, v);
+        if (p.mode & 4) v += pl[base + i];
+        h[base + i] = v;
+        ss = fma(v, v, ss);
+    }
+    const float inv = rsqrt(tg_sum256(ss, red, tid) / float(D) + p.eps);
+    for (int i = int(tid); i < D; i += 256) hn[base + i] = half(h[base + i] * inv * float(w[s * D + i]));
+}
+
+// grid (lowrank, M): a = silu(d[:lr] / hc)
+kernel void q4_hc_act(device const half* d [[buffer(0)]], device half* a [[buffer(1)]], constant HCParams& p [[buffer(2)]],
+                      uint2 gid [[thread_position_in_grid]])
+{
+    if (int(gid.x) >= p.lowrank || int(gid.y) >= p.M) return;
+    const float v = float(d[ulong(gid.y) * ulong(p.dn) + gid.x]) / float(p.hc);
+    a[ulong(gid.y) * ulong(p.lowrank) + gid.x] = half(v / (1.0f + exp(-v)));
+}
+
+// grid (dim, M): x = mean_s σ(u_s) · hn_s  → xn (masukan cabang); x_out = 0 (cabang menambah ke sini = keluaran y)
+kernel void q4_hc_mix(device const half* u [[buffer(0)]], device const half* hn [[buffer(1)]], device half* xn [[buffer(2)]],
+                      device half* x_out [[buffer(3)]], constant HCParams& p [[buffer(4)]], uint2 gid [[thread_position_in_grid]])
+{
+    const int i = int(gid.x), m = int(gid.y), D = p.dim;
+    if (i >= D || m >= p.M) return;
+    const ulong base = ulong(m) * ulong(p.hc * D) + ulong(i);
+    float acc = 0.0f;
+    for (int s = 0; s < p.hc; ++s) {
+        const float g = 1.0f / (1.0f + exp(-float(u[base + ulong(s * D)])));
+        acc = fma(g, float(hn[base + ulong(s * D)]), acc);
+    }
+    xn[ulong(m) * ulong(D) + ulong(i)] = half(acc / float(p.hc));
+    x_out[ulong(m) * ulong(D) + ulong(i)] = half(0.0f);
+}
+
+// ─── PLE (layer ple_layer_ids): gerbang per aliran dari kunci n-gram × query aliran, lalu conv depthwise berdilatasi ───
+// grid (hc, M), TG 256. key = key_proj(emb) [M, hc·D], q = norm_query(h) [M, hc·D], v = value_proj(emb) [M, D].
+//   g = <norm_key(key_s), q_s>/√D ; g = sign(g)·√max(|g|, 1e-6) ; gated_s = σ(g)·v  → pl (f32)
+//   xc_s = norm_conv(gated_s) → masukan conv (dan state conv)
+kernel void q4_ple_gate(device const half* key [[buffer(0)]], device const half* wk [[buffer(1)]], device const half* q [[buffer(2)]],
+                        device const half* v [[buffer(3)]], device const half* wc [[buffer(4)]], device float* pl [[buffer(5)]],
+                        device half* xc [[buffer(6)]], constant HCParams& p [[buffer(7)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float red[8];
+    const int s = int(tg.x), m = int(tg.y), D = p.dim;
+    const ulong base = ulong(m) * ulong(p.hc * D) + ulong(s * D), vb = ulong(m) * ulong(D);
+    float sk = 0.0f, dkq = 0.0f, sv = 0.0f;
+    for (int i = int(tid); i < D; i += 256) {
+        const float kv = float(key[base + i]);
+        sk = fma(kv, kv, sk);
+        dkq = fma(kv * float(wk[s * D + i]), float(q[base + i]), dkq);
+        const float vv = float(v[vb + i]);
+        sv = fma(vv, vv, sv);
+    }
+    sk = tg_sum256(sk, red, tid); dkq = tg_sum256(dkq, red, tid); sv = tg_sum256(sv, red, tid);
+    float g = dkq * rsqrt(sk / float(D) + p.eps) * rsqrt(float(D));
+    g = sqrt(max(fabs(g), 1e-6f)) * sign(g);
+    const float sg = 1.0f / (1.0f + exp(-g));
+    const float inv_c = rsqrt(sg * sg * sv / float(D) + p.eps);
+    for (int i = int(tid); i < D; i += 256) {
+        const float gv = sg * float(v[vb + i]);
+        pl[base + i] = gv;
+        xc[base + i] = half(gv * inv_c * float(wc[s * D + i]));
+    }
+}
+
+struct PLEConvParams { int M, C, K, dil; };
+// grid (C, M): pl += silu(Σ_k w[c,k] · xc[t − (K−1−k)·dil]); baris sebelum chunk dari state [ (K−1)·dil, C ]
+kernel void q4_ple_conv(device const half* xc [[buffer(0)]], device const half* st [[buffer(1)]], device const half* w [[buffer(2)]],
+                        device float* pl [[buffer(3)]], constant PLEConvParams& p [[buffer(4)]], uint2 gid [[thread_position_in_grid]])
+{
+    const int c = int(gid.x), m = int(gid.y), C = p.C, S = (p.K - 1) * p.dil;
+    if (c >= C || m >= p.M) return;
+    float acc = 0.0f;
+    for (int k = 0; k < p.K; ++k) {
+        const int r = m - S + k * p.dil;
+        const float xv = (r >= 0) ? float(xc[ulong(r) * ulong(C) + ulong(c)]) : float(st[ulong(S + r) * ulong(C) + ulong(c)]);
+        acc = fma(float(w[c * p.K + k]), xv, acc);
+    }
+    pl[ulong(m) * ulong(C) + ulong(c)] += acc / (1.0f + exp(-acc));
+}
+
+// grid (C): state ← S baris terakhir dari [state; xc] (naik berurutan → aman in-place)
+kernel void q4_ple_state(device const half* xc [[buffer(0)]], device half* st [[buffer(1)]], constant PLEConvParams& p [[buffer(2)]],
+                         uint gid [[thread_position_in_grid]])
+{
+    const int c = int(gid), C = p.C, S = (p.K - 1) * p.dil;
+    if (c >= C) return;
+    for (int i = 0; i < S; ++i) {
+        const int j = i + p.M;
+        st[ulong(i) * ulong(C) + ulong(c)] = (j < S) ? st[ulong(j) * ulong(C) + ulong(c)] : xc[ulong(j - S) * ulong(C) + ulong(c)];
+    }
+}
+
+// Matvec padat BF16 (router MoE Qwen4 tidak dikuantisasi). grid (⌈N/8⌉, ⌈M/8⌉), TG 256: 1 simdgroup = 1 baris × 8 token.
+kernel void q4_dmv_bf16(device const half* x [[buffer(0)]], device const ushort* w [[buffer(1)]], device half* out [[buffer(4)]],
+                        constant QMVMultiParams& p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int n = int(tg.x) * 8 + int(sg), m0 = int(tg.y) * 8, K = p.K;
+    if (n >= p.N) return;
+    const int mc = min(8, p.M - m0);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const device ushort4* wr = (const device ushort4*)(w + ulong(n) * ulong(K));
+    for (int k4 = int(lane); k4 < (K >> 2); k4 += 32) {
+        const ushort4 wb = wr[k4];
+        const float4 wf = float4(as_type<float>(uint(wb.x) << 16), as_type<float>(uint(wb.y) << 16),
+                                 as_type<float>(uint(wb.z) << 16), as_type<float>(uint(wb.w) << 16));
+        for (int mm = 0; mm < mc; ++mm)
+            acc[mm] += dot(float4(((const device half4*)(x + ulong(m0 + mm) * ulong(K)))[k4]), wf);
+    }
+    for (int mm = 0; mm < mc; ++mm) {
+        const float t = simd_sum(acc[mm]);
+        if (lane == 0) out[ulong(m0 + mm) * ulong(p.N) + ulong(n)] = half(t);
+    }
+}

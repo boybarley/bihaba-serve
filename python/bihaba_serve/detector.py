@@ -10,7 +10,8 @@ from pathlib import Path
 
 # Qwen3.8 dibangun di atas arsitektur Qwen3.5 (DeltaNet + gated attention); engine memvalidasi dimensinya sendiri.
 QWEN35_ARCHS = {"qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text",
-                "qwen3_8", "qwen3_8_moe", "qwen3_8_text", "qwen3_8_moe_text"}
+                "qwen3_8", "qwen3_8_moe", "qwen3_8_text", "qwen3_8_moe_text",
+                "qwen4_moe", "qwen4_moe_text"}   # Qwen4: + hyper-connection & PLE (engine qwen35, teks ≤ 2048 token)
 TRANSFORMER_ARCHS = {"qwen2", "qwen3", "llama", "mistral"}
 
 
@@ -66,7 +67,7 @@ def detect_model(model_path: str | Path) -> ModelInfo:
         is_moe=int(tc.get("num_experts", 0) or 0) > 0,
         num_layers=int(tc.get("num_hidden_layers", 0) or 0),
         hidden_size=int(tc.get("hidden_size", 0) or 0),
-        vision=engine == "qwen35" and _has_vision_weights(p, cfg),
+        vision=engine == "qwen35" and not mtype.startswith("qwen4") and _has_vision_weights(p, cfg),
     )
 
 

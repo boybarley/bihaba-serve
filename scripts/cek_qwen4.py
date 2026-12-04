@@ -2,7 +2,8 @@
 """Oracle Qwen4-35B-A3B dari mlx-lm PR #2141: token greedy + top-5 logit per langkah + kecepatan.
 
   ~/q4-env/bin/python scripts/cek_qwen4.py ~/models/Qwen4-35B-A3B-4bit [--n 64] [--prompt "…"] [--out FILE.json]
-  ~/q4-env/bin/python scripts/cek_qwen4.py MODEL --bandingkan FILE.json --ids-bihaba "id id id …"
+  python3 scripts/cek_qwen4.py MODEL --bandingkan FILE.json [--bin ./build/bihaba-qwen35]
+      → engine bihaba dijalankan dengan id prompt oracle (--ids-gen), lalu token & top-5 logit dibandingkan.
 
 Prompt dibentuk dengan templat obrolan tokenizer (enable_thinking False bila didukung). Keluaran JSON: id prompt,
 id keluaran greedy, top-5 (id, logit) tiap langkah, waktu prefill dan decode. Dipakai engine bihaba sebagai acuan
@@ -33,6 +34,39 @@ def main() -> None:
     if cmp_file:   # bandingkan id keluaran engine dengan oracle tersimpan
         ref = json.load(open(cmp_file))
         a, b = ref["out"], cmp_ids or []
+        top_b = []
+        if not b:
+            import subprocess, tempfile
+            binp = "./build/bihaba-qwen35"
+            if "--bin" in args:
+                i = args.index("--bin"); binp = args[i + 1]; del args[i:i + 2]
+            td = tempfile.mkdtemp()
+            ids_f, t5_f = f"{td}/ids.txt", f"{td}/top5.txt"
+            open(ids_f, "w").write(" ".join(map(str, ref["prompt_ids"])))
+            r = subprocess.run([binp, str(Path(args[0]).expanduser()), "--ids-gen", ids_f, str(len(a)), t5_f],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                sys.exit(f"engine gagal ({r.returncode}):\n{r.stderr[-3000:]}")
+            for ln in r.stdout.splitlines():
+                if ln.startswith("▸ ids-gen:"):
+                    print("bihaba:", ln[len("▸ ids-gen:"):].strip())
+                if ln.startswith("▸ ids-gen ids:"):
+                    b = [int(x) for x in ln.split(":", 1)[1].split()]
+            for ln in open(t5_f):
+                v = ln.split()
+                top_b.append([[int(v[j]), float(v[j + 1])] for j in range(0, len(v), 2)])
+            print(f"mlx-lm: prefill {ref['prefill_ms']:.0f} ms | decode {len(a) / ref['decode_ms'] * 1e3:.1f} tok/s (loop per langkah)")
+        if top_b:   # selisih logit token teratas oracle di langkah yang sama (sampai token pertama yang beda)
+            diffs = []
+            for k in range(min(len(top_b), len(ref["top5"]))):
+                oid, olg = ref["top5"][k][0]
+                bl = dict((i_, l_) for i_, l_ in top_b[k])
+                if oid in bl:
+                    diffs.append(abs(bl[oid] - olg))
+                if k < len(b) and k < len(a) and a[k] != b[k]:
+                    break
+            if diffs:
+                print(f"selisih logit token teratas: rata-rata {sum(diffs) / len(diffs):.3f}, maks {max(diffs):.3f} ({len(diffs)} langkah)")
         same = 0
         while same < min(len(a), len(b)) and a[same] == b[same]:
             same += 1
@@ -40,6 +74,8 @@ def main() -> None:
         if same < min(len(a), len(b)):
             top = ref["top5"][same]
             print(f"  beda di langkah {same}: oracle {a[same]} (top-5 {top}), bihaba {b[same]}")
+            if top_b and same < len(top_b):
+                print(f"  top-5 bihaba di langkah itu: {top_b[same]}")
         return
     if not args:
         sys.exit(__doc__)

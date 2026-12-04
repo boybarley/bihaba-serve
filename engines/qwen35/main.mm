@@ -41,7 +41,9 @@ struct NormParams       { int32_t dim; float eps; };
 struct QMVParams        { int32_t K, N, gs_shift; };
 struct QMVMultiParams   { int32_t M, K, N, gs_shift; };
 struct Conv1dParams     { int32_t M, C, k_size; };
-struct DeltaNetParams   { int32_t M, n_kh, n_vh, k_hd, v_hd; float eps; };
+struct DeltaNetParams   { int32_t M, n_kh, n_vh, k_hd, v_hd; float eps; int32_t gate_sig = 0; };
+struct HCParams         { int32_t M, dim, hc, lowrank, dn, mode; float eps; };
+struct PLEConvParams    { int32_t M, C, K, dil; };
 struct QKNormRopeParams { int32_t M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int32_t mrope = 0, mr_hlim = 0, mr_wlim = 0; };
 struct GQA256Params     { int32_t M, n_heads, n_kv_heads, pos, max_seq; };
 struct AttnSplitParams  { int32_t M, n_heads, n_kv_heads, pos, max_seq, n_blk; };
@@ -74,6 +76,9 @@ struct LayerMeta {
     BufSlice q_norm, k_norm;
     QTensor router, sh_gate, sh_gp, sh_up, sh_dp, moe_gp, moe_up, moe_dp;
     QTensor gate, up, down;
+    // Qwen4: GatedResidual per sub-layer (hc_norm 1+w, input_mix_weight_down [lr+hc, hc·dim], _up [hc·dim, lr])
+    BufSlice hca_norm, hcm_norm;
+    QTensor hca_down, hca_up, hcm_down, hcm_up;
 };
 
 struct MappedFile {
@@ -121,6 +126,14 @@ static inline float bf16_to_f32(uint16_t u) {
     float f = 0.0f;
     memcpy(&f, &x, 4);
     return f;
+}
+
+static inline uint16_t f32_to_bf16_bits(float f) {   // round-to-nearest-even (seperti cast MLX)
+    uint32_t x = 0;
+    memcpy(&x, &f, 4);
+    if ((x & 0x7F800000u) == 0x7F800000u) return uint16_t(x >> 16);
+    x += 0x7FFFu + ((x >> 16) & 1u);
+    return uint16_t(x >> 16);
 }
 
 static inline uint16_t f32_to_f16_bits(float f) {
@@ -332,6 +345,20 @@ struct Qwen35Engine {
     int lin_kh=16, lin_vh=32, lin_khd=128, lin_vhd=128, conv_k=4;
     int qkv_lin_dim=0, val_lin_dim=0, q_full_dim=0, kv_full_dim=0;
     bool is_moe = false;
+    // 1.8.5.dev7 Qwen4 (qwen4_moe): hyper-connection hc aliran + PLE n-gram + router BF16 + gerbang DeltaNet sigmoid.
+    // Tahap 1: konteks ≤ 2048 (indexer QSA hanya aktif di atas indexer_budget), tanpa spekulasi (state PLE belum di-commit).
+    bool q4 = false, dn_gate_sig = false;
+    int hc_count = 1, hc_lowrank = 0, ple_layer = -1, ple_ck = 4, ple_dim = 0, ng_n = 3, ng_hp = 8, ng_hd = 128;
+    int32_t ng_eos = 248044;
+    uint64_t ng_mult[8] = {0};
+    struct NgTab { const uint32_t* w = nullptr; const uint16_t* s = nullptr; const uint16_t* b = nullptr; bool sbf = true, bbf = true; uint64_t rows = 0; };
+    std::vector<NgTab> ng_tabs;
+    BufSlice hcx_norm, ple_nk, ple_nq, ple_nc, ple_cw;
+    QTensor hcx_down, hcx_up, ple_key, ple_val;
+    size_t ple_st_off = 0, ple_hist_off = 0;   // di dalam conv_states[ple_layer] → ikut reset/snapshot/.tstate
+    id<MTLBuffer> b_h = nil, b_hn = nil, b_hd = nil, b_hw = nil, b_hu = nil, b_ple_emb = nil, b_ple_v = nil, b_ple_o = nil, b_ple_xc = nil;
+    id<MTLComputePipelineState> pso_hc_in = nil, pso_hc_act = nil, pso_hc_mix = nil, pso_ple_gate = nil, pso_ple_conv = nil,
+                                pso_ple_state = nil, pso_dmv_bf16 = nil;
     int num_experts=0, top_k=4, moe_inter=512, shared_inter=512, dense_inter=0, max_seq=4096;
     float rms_eps = 1e-6f;
     std::vector<int32_t> eos_ids;
@@ -752,6 +779,43 @@ struct Qwen35Engine {
         shared_inter = tc[@"shared_expert_intermediate_size"] ? [tc[@"shared_expert_intermediate_size"] intValue] : 512;
         dense_inter  = tc[@"intermediate_size"] ? [tc[@"intermediate_size"] intValue] : 0;
         arch_name    = is_moe ? "qwen3_5_moe" : "qwen3_5";
+        {
+            NSString* mt = cfg[@"model_type"];
+            q4 = tc[@"hc_count"] != nil || (mt && [mt hasPrefix:@"qwen4"]);
+        }
+        if (q4) {
+            arch_name   = "qwen4_moe";
+            hc_count    = tc[@"hc_count"] ? [tc[@"hc_count"] intValue] : 4;
+            hc_lowrank  = tc[@"hc_lowrank"] ? [tc[@"hc_lowrank"] intValue] : 256;
+            NSString* og = tc[@"output_gate_type"] ?: tc[@"hidden_act"];
+            dn_gate_sig = og && [og isEqualToString:@"sigmoid"];
+            ng_n  = tc[@"ngram_size"] ? [tc[@"ngram_size"] intValue] : 3;
+            ng_hp = tc[@"heads_per_ngram"] ? [tc[@"heads_per_ngram"] intValue] : 8;
+            ple_dim = tc[@"ple_embed_dim"] ? [tc[@"ple_embed_dim"] intValue] : 2048;
+            ple_ck  = tc[@"ple_conv_kernel_size"] ? [tc[@"ple_conv_kernel_size"] intValue] : 4;
+            id te = tc[@"eos_token_id"];
+            ng_eos = [te isKindOfClass:[NSArray class]] ? [((NSArray*)te)[0] intValue] : (te ? [te intValue] : 248044);
+            NSArray* pl = tc[@"ple_layer_ids"];
+            if (pl.count > 1) { fprintf(stderr, "✗ Qwen4: lebih dari satu layer PLE belum didukung\n"); return false; }
+            ple_layer = pl.count == 1 ? [pl[0] intValue] - 1 : -1;   // ple_layer_ids dihitung dari 1
+            if (ng_n < 2 || ng_n > 8) { fprintf(stderr, "✗ Qwen4: ngram_size %d tidak didukung\n", ng_n); return false; }
+            ng_hd = ple_dim / ((ng_n - 1) * ng_hp);
+            // Pengali hash n-gram (splitmix64), sama dengan _ngram_multipliers(seed + 10007 · indeks PLE); indeks PLE = 0
+            auto smix = [](uint64_t v) {
+                v += 0x9E3779B97F4A7C15ULL;
+                v = (v ^ (v >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                v = (v ^ (v >> 27)) * 0x94D049BB133111EBULL;
+                return v ^ (v >> 31);
+            };
+            const uint64_t seed = tc[@"seed"] ? [tc[@"seed"] unsignedLongLongValue] : 1234ULL;
+            const uint64_t half_ = std::max<uint64_t>(1, (0x7FFFFFFFFFFFFFFFULL / uint64_t(std::max(vocab, 1))) / 2);
+            for (int i = 0; i < ng_n; ++i) ng_mult[i] = 2 * (smix(seed + 0x9E3779B97F4A7C15ULL * uint64_t(i + 1)) % half_) + 1;
+            const int qsa_budget = tc[@"indexer_budget"] ? [tc[@"indexer_budget"] intValue] : 2048;
+            if (max_seq > qsa_budget) {
+                fprintf(stderr, "  [Qwen4] konteks dibatasi %d token (indexer QSA untuk konteks lebih panjang belum diimplementasi)\n", qsa_budget);
+                max_seq = qsa_budget;
+            }
+        }
 
         // Layer types
         std::vector<int> ltypes(n_layers, 0);
@@ -936,7 +1000,7 @@ struct Qwen35Engine {
         }
         uint64_t cos_off_sm = append_small(cos_f16.data(), cos_f16.size() * 2);
         uint64_t sin_off_sm = append_small(sin_f16.data(), sin_f16.size() * 2);
-        uint64_t fn_off_sm  = load_small_f16(pfx + "model.norm.weight");
+        uint64_t fn_off_sm  = q4 ? 0 : load_small_f16(pfx + "model.norm.weight");   // Qwen4: mixer menggantikan norm akhir
 
         // Zero-copy slice binding with automatic alignment guard (8-byte for weight, 2-byte for scales/biases)
         int misaligned_copies = 0;
@@ -953,6 +1017,17 @@ struct Qwen35Engine {
 
         bool dtype_detected = false;
         auto qt_from_st = [&](const std::string& st_pfx, int K_expect, bool is_switch = false) -> QTensor {
+            if (!is_switch && !has_key(st_pfx + ".scales")) {   // Qwen4: router MoE BF16 tidak dikuantisasi
+                RawRef rd = find_tensor(st_pfx + ".weight");
+                if (rd.dtype != "BF16" || rd.shape.size() != 2 || int(rd.shape[1]) != K_expect || (K_expect % 4)) {
+                    fprintf(stderr, "Tensor padat %s harus BF16 [N, %d]\n", st_pfx.c_str(), K_expect); exit(1);
+                }
+                BufSlice sd = bind_zero_copy(rd, 8);
+                QTensor q{};
+                q.w_buf = sd.buf; q.w = sd.off; q.s_buf = sd.buf; q.b_buf = sd.buf;
+                q.bits = 16; q.gs = 0; q.gs_shift = 31; q.N = int(rd.shape[0]); q.K = K_expect;
+                return q;
+            }
             RawRef rw = find_tensor(st_pfx + ".weight");
             RawRef rs = find_tensor(st_pfx + ".scales");
             RawRef rb = find_tensor(st_pfx + ".biases");
@@ -996,15 +1071,52 @@ struct Qwen35Engine {
         std::vector<SmallRef> small_refs;
         small_refs.push_back({&cos_s, cos_off_sm});
         small_refs.push_back({&sin_s, sin_off_sm});
-        small_refs.push_back({&fnorm_s, fn_off_sm});
+        if (!q4) small_refs.push_back({&fnorm_s, fn_off_sm});
 
         layers.resize(n_layers);
         for (int i = 0; i < n_layers; ++i) {
             std::string sp = pfx + "model.layers." + std::to_string(i);
             auto& L = layers[i];
             L.type = ltypes[i];
+            if (q4) {
+                const int hcd = hc_count * dim;
+                small_refs.push_back({&L.hca_norm, load_small_f16(sp + ".attn_hyper_connection.hc_norm.weight")});
+                small_refs.push_back({&L.hcm_norm, load_small_f16(sp + ".mlp_hyper_connection.hc_norm.weight")});
+                L.hca_down = qt_from_st(sp + ".attn_hyper_connection.input_mix_weight_down", hcd);
+                L.hca_up   = qt_from_st(sp + ".attn_hyper_connection.input_mix_weight_up",   hc_lowrank);
+                L.hcm_down = qt_from_st(sp + ".mlp_hyper_connection.input_mix_weight_down",  hcd);
+                L.hcm_up   = qt_from_st(sp + ".mlp_hyper_connection.input_mix_weight_up",    hc_lowrank);
+                if (L.hca_down.N != hc_lowrank + hc_count || L.hcm_down.N != hc_lowrank + hc_count || L.hca_up.N != hcd) {
+                    fprintf(stderr, "✗ Qwen4 layer %d: input_mix_weight_down harus %d baris (lowrank + inject)\n", i, hc_lowrank + hc_count);
+                    exit(1);
+                }
+                if (i == ple_layer) {
+                    const std::string pp = sp + ".ple";
+                    ple_key = qt_from_st(pp + ".key_proj", ple_dim);
+                    ple_val = qt_from_st(pp + ".value_proj", ple_dim);
+                    small_refs.push_back({&ple_nk, load_small_f16(pp + ".norm_key.weight")});
+                    small_refs.push_back({&ple_nq, load_small_f16(pp + ".norm_query.weight")});
+                    small_refs.push_back({&ple_nc, load_small_f16(pp + ".norm_conv.weight")});
+                    small_refs.push_back({&ple_cw, load_small_f16(pp + ".conv1d.weight")});
+                    const int nh = (ng_n - 1) * ng_hp;
+                    for (int hh = 0; hh < nh; ++hh) {
+                        const std::string tp = pp + ".ple_embedding.ngram_embedding." + std::to_string(hh);
+                        RawRef rw = find_tensor(tp + ".weight"), rs = find_tensor(tp + ".scales"), rb = find_tensor(tp + ".biases");
+                        if (int(rw.shape[1]) * 32 / ng_hd != 4 || int(rs.shape[1]) * 64 != ng_hd) {
+                            fprintf(stderr, "✗ Qwen4: tabel n-gram %d harus 4-bit grup 64 (dim %d)\n", hh, ng_hd); exit(1);
+                        }
+                        NgTab t;
+                        t.w = (const uint32_t*)((const uint8_t*)mapped_files[rw.shard].mapped + rw.off);
+                        t.s = (const uint16_t*)((const uint8_t*)mapped_files[rs.shard].mapped + rs.off);
+                        t.b = (const uint16_t*)((const uint8_t*)mapped_files[rb.shard].mapped + rb.off);
+                        t.sbf = rs.dtype == "BF16"; t.bbf = rb.dtype == "BF16"; t.rows = uint64_t(rw.shape[0]);
+                        ng_tabs.push_back(t);
+                    }
+                }
+            } else {
             small_refs.push_back({&L.in_norm,   load_small_f16(sp + ".input_layernorm.weight")});
             small_refs.push_back({&L.post_norm, load_small_f16(sp + ".post_attention_layernorm.weight")});
+            }
             if (L.type == 0) {
                 std::string la = sp + ".linear_attn";
                 L.in_qkv = qt_from_st(la + ".in_proj_qkv", dim);
@@ -1042,6 +1154,11 @@ struct Qwen35Engine {
             }
         }
 
+        if (q4) {   // mixer akhir (tanpa injeksi)
+            small_refs.push_back({&hcx_norm, load_small_f16(pfx + "model.hyper_connection_mixer.hc_norm.weight")});
+            hcx_down = qt_from_st(pfx + "model.hyper_connection_mixer.input_mix_weight_down", hc_count * dim);
+            hcx_up   = qt_from_st(pfx + "model.hyper_connection_mixer.input_mix_weight_up",   hc_lowrank);
+        }
         id<MTLBuffer> small_buf = [dev newBufferWithBytes:small_blob.data() length:small_blob.size() options:MTLResourceStorageModeShared];
         fallback_bufs.push_back(small_buf);
         for (auto& sr : small_refs) { sr.dst->buf = small_buf; sr.dst->off = sr.off; }
@@ -1269,6 +1386,27 @@ struct Qwen35Engine {
             return [dev newBufferWithLength:std::max<size_t>(bytes, 256) options:MTLResourceStorageModeShared];
         };
         b_tok       = mkbuf(MAX_P * sizeof(int32_t));
+        if (q4) {
+            pso_hc_in    = make_pso(dev, lib, "q4_hc_in",    false, bf);
+            pso_hc_act   = make_pso(dev, lib, "q4_hc_act",   false, bf);
+            pso_hc_mix   = make_pso(dev, lib, "q4_hc_mix",   false, bf);
+            pso_ple_gate = make_pso(dev, lib, "q4_ple_gate", false, bf);
+            pso_ple_conv = make_pso(dev, lib, "q4_ple_conv", false, bf);
+            pso_ple_state= make_pso(dev, lib, "q4_ple_state",false, bf);
+            pso_dmv_bf16 = make_pso(dev, lib, "q4_dmv_bf16", false, bf);
+            const size_t hcd = size_t(hc_count) * size_t(dim);
+            b_h  = mkbuf(MAX_P * hcd * 4);
+            b_hn = mkbuf(MAX_P * hcd * 2);
+            b_hd = mkbuf(size_t(MAX_P) * size_t(hc_lowrank + hc_count) * 2);
+            b_hw = mkbuf(size_t(MAX_P) * size_t(hc_lowrank) * 2);
+            b_hu = mkbuf(MAX_P * hcd * 2);
+            if (ple_layer >= 0) {
+                b_ple_emb = mkbuf(size_t(MAX_P) * size_t(ple_dim) * 2);
+                b_ple_v   = mkbuf(size_t(MAX_P) * size_t(dim) * 2);
+                b_ple_o   = mkbuf(MAX_P * hcd * 4);
+                b_ple_xc  = mkbuf(MAX_P * hcd * 2);
+            }
+        }
         b_x         = mkbuf(MAX_P * dim * 2);
         b_mpos      = mkbuf(size_t(MAX_P) * 3 * sizeof(int32_t));
         b_xn        = mkbuf(MAX_P * dim * 2);
@@ -1330,7 +1468,13 @@ struct Qwen35Engine {
 
         for (int i = 0; i < n_layers; ++i) {
             if (layers[i].type == 0) {
-                conv_states[i] = mkbuf(size_t(conv_k - 1) * size_t(qkv_lin_dim) * 2);
+                size_t cbytes = size_t(conv_k - 1) * size_t(qkv_lin_dim) * 2;
+                if (q4 && i == ple_layer) {   // + state conv PLE [(K−1)·dil, hc·dim] half + riwayat n-gram (token ^ eos)
+                    ple_st_off   = (cbytes + 255) & ~size_t(255);
+                    ple_hist_off = ple_st_off + size_t((ple_ck - 1) * ng_n) * size_t(hc_count) * size_t(dim) * 2;
+                    cbytes = ple_hist_off + 64;
+                }
+                conv_states[i] = mkbuf(cbytes);
                 dn_states[i]   = mkbuf(size_t(lin_vh) * size_t(lin_vhd) * size_t(lin_khd) * sizeof(float));
                 conv_hist[i]   = mkbuf(size_t(MAX_M) * size_t(qkv_lin_dim) * 2);
                 dn_hist_k[i]   = mkbuf(size_t(MAX_M) * size_t(lin_vh) * size_t(lin_khd) * sizeof(float));
@@ -1377,6 +1521,13 @@ struct Qwen35Engine {
             for (const auto& L : layers) {
                 if ((L.moe_gp.bits < 2 || L.moe_gp.bits > 4) || (L.moe_up.bits < 2 || L.moe_up.bits > 4) || (L.moe_dp.bits < 2 || L.moe_dp.bits > 4))
                     return bad("MoE expert hanya mendukung 2/3/4-bit");
+            }
+        }
+        if (q4) {
+            if (hc_count < 1 || hc_count > 8 || hc_lowrank <= 0) return bad("Qwen4: hc_count harus 1..8 dan hc_lowrank > 0");
+            if (ple_layer >= 0) {
+                if (ple_layer >= n_layers || layers[ple_layer].type != 0) return bad("Qwen4: layer PLE harus layer DeltaNet");
+                if (ng_hd % 64 || int(ng_tabs.size()) != (ng_n - 1) * ng_hp) return bad("Qwen4: tabel n-gram tidak lengkap");
             }
         }
         if (is_moe && (num_experts > 256 || top_k < 1 || top_k > num_experts || top_k > 16))
@@ -1558,6 +1709,16 @@ struct Qwen35Engine {
     //   lainnya    : qmv multi-token; M>8 tanpa MMA (3/8-bit) dipecah per 8 baris (kernelnya hanya 8 akumulator)
     void enc_qmv(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> inp, const QTensor& qt, id<MTLBuffer> outp,
                  bool add_res, int in_row = 0, int out_row = 0) {
+        if (qt.bits == 16) {   // Qwen4 router BF16 (tanpa add_res; satu-satunya pemakai)
+            QMVMultiParams p{M, qt.K, qt.N, 0};
+            set_pso(e, pso_dmv_bf16);
+            [e setBuffer:inp offset:NSUInteger(in_row) * NSUInteger(qt.K) * 2 atIndex:0];
+            [e setBuffer:qt.w_buf offset:qt.w atIndex:1];
+            [e setBuffer:outp offset:NSUInteger(out_row) * NSUInteger(qt.N) * 2 atIndex:4];
+            [e setBytes:&p length:sizeof(p) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake((qt.N + 7) / 8, (M + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
         const bool mma_ok = qt.bits >= 2 && qt.bits <= 8 && pso_mm[qt.bits][0][0] != nil && (qt.K % 64 == 0);
         if (M > MAX_M && !mma_ok) {
             for (int r0 = 0; r0 < M; r0 += MAX_M)
@@ -1691,14 +1852,127 @@ struct Qwen35Engine {
             }
     }
 
+    // ─── Qwen4 ───
+    // Langkah 1 GatedResidual: perbarui aliran h (mode HCParams) baris r0.., lalu RMSNorm per grup → b_hn (baris 0..)
+    void enc_q4_hc_in(id<MTLComputeCommandEncoder> e, int M, int r0, int mode, const BufSlice& w, int dn) {
+        const size_t hcd = size_t(hc_count) * size_t(dim);
+        HCParams hp{M, dim, hc_count, hc_lowrank, dn, mode, rms_eps};
+        set_pso(e, pso_hc_in);
+        [e setBuffer:b_h offset:NSUInteger(r0) * hcd * 4 atIndex:0];
+        [e setBuffer:b_x offset:NSUInteger(r0) * NSUInteger(dim) * 2 atIndex:1];
+        [e setBuffer:b_hd offset:NSUInteger(r0) * NSUInteger(dn) * 2 atIndex:2];
+        [e setBuffer:(b_ple_o ?: b_h) offset:(b_ple_o ? NSUInteger(r0) * hcd * 4 : 0) atIndex:3];
+        [e setBuffer:w.buf offset:w.off atIndex:4];
+        [e setBuffer:b_hn offset:0 atIndex:5];
+        [e setBytes:&hp length:sizeof(hp) atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake(hc_count, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar(e);
+    }
+    // Langkah 2..4: d = W_down·hn → a = silu(d[:lr]/hc) → u = W_up·a → b_xn = mean_s σ(u_s)·hn_s ; b_x = 0
+    void enc_q4_hc_mix(id<MTLComputeCommandEncoder> e, int M, const QTensor& down, const QTensor& up) {
+        enc_qmv(e, M, b_hn, down, b_hd, false);
+        bar(e);
+        HCParams hp{M, dim, hc_count, hc_lowrank, down.N, 0, rms_eps};
+        set_pso(e, pso_hc_act);
+        [e setBuffer:b_hd offset:0 atIndex:0]; [e setBuffer:b_hw offset:0 atIndex:1]; [e setBytes:&hp length:sizeof(hp) atIndex:2];
+        [e dispatchThreads:MTLSizeMake(hc_lowrank, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        bar(e);
+        enc_qmv(e, M, b_hw, up, b_hu, false);
+        bar(e);
+        set_pso(e, pso_hc_mix);
+        [e setBuffer:b_hu offset:0 atIndex:0]; [e setBuffer:b_hn offset:0 atIndex:1];
+        [e setBuffer:b_xn offset:0 atIndex:2]; [e setBuffer:b_x offset:0 atIndex:3]; [e setBytes:&hp length:sizeof(hp) atIndex:4];
+        [e dispatchThreads:MTLSizeMake(dim, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        bar(e);
+    }
+    // Sebelum cabang attention/DeltaNet (ffn=false) atau MoE (ffn=true) layer l. Layer 0 attention: h = embedding diulang.
+    void enc_q4_pre(id<MTLComputeCommandEncoder> e, int M, int l, bool ffn) {
+        const auto& L = layers[l];
+        const int dn = hc_lowrank + hc_count;
+        int mode = (l == 0 && !ffn) ? 2 : 1;
+        if (!ffn && l == ple_layer) {
+            // PLE: query = norm_query(h) (sesudah injeksi layer sebelumnya), kunci/nilai dari embedding n-gram (CPU)
+            enc_q4_hc_in(e, M, 0, mode, ple_nq, dn);
+            enc_qmv(e, M, b_ple_emb, ple_key, b_hu, false);
+            enc_qmv(e, M, b_ple_emb, ple_val, b_ple_v, false);
+            bar(e);
+            HCParams hp{M, dim, hc_count, hc_lowrank, dn, 0, rms_eps};
+            set_pso(e, pso_ple_gate);
+            [e setBuffer:b_hu offset:0 atIndex:0]; [e setBuffer:ple_nk.buf offset:ple_nk.off atIndex:1];
+            [e setBuffer:b_hn offset:0 atIndex:2]; [e setBuffer:b_ple_v offset:0 atIndex:3];
+            [e setBuffer:ple_nc.buf offset:ple_nc.off atIndex:4]; [e setBuffer:b_ple_o offset:0 atIndex:5];
+            [e setBuffer:b_ple_xc offset:0 atIndex:6]; [e setBytes:&hp length:sizeof(hp) atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake(hc_count, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar(e);
+            PLEConvParams cp{M, hc_count * dim, ple_ck, ng_n};
+            set_pso(e, pso_ple_conv);
+            [e setBuffer:b_ple_xc offset:0 atIndex:0]; [e setBuffer:conv_states[l] offset:ple_st_off atIndex:1];
+            [e setBuffer:ple_cw.buf offset:ple_cw.off atIndex:2]; [e setBuffer:b_ple_o offset:0 atIndex:3];
+            [e setBytes:&cp length:sizeof(cp) atIndex:4];
+            [e dispatchThreads:MTLSizeMake(NSUInteger(hc_count * dim), M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar(e);
+            set_pso(e, pso_ple_state);
+            [e setBuffer:b_ple_xc offset:0 atIndex:0]; [e setBuffer:conv_states[l] offset:ple_st_off atIndex:1];
+            [e setBytes:&cp length:sizeof(cp) atIndex:2];
+            [e dispatchThreads:MTLSizeMake(NSUInteger(hc_count * dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            mode = 4;   // h += keluaran PLE (injeksi sudah dilakukan di atas)
+        }
+        enc_q4_hc_in(e, M, 0, mode, ffn ? L.hcm_norm : L.hca_norm, dn);
+        enc_q4_hc_mix(e, M, ffn ? L.hcm_down : L.hca_down, ffn ? L.hcm_up : L.hca_up);
+    }
+    // Embedding n-gram PLE di CPU (16 baris acak dari tabel ±11 GB 4-bit per token; ter-mmap, zero-copy) → b_ple_emb.
+    // Hash = _ngram_tokens + splitmix64 (layers.py NGramEmbedding); riwayat 2 token disimpan sebagai token ^ eos (nol = EOS).
+    void q4_ple_embed(const int32_t* ids, int M) {
+        int32_t* hist = (int32_t*)((uint8_t*)[conv_states[ple_layer] contents] + ple_hist_off);
+        const int n = ng_n, nh = (n - 1) * ng_hp, hd = ng_hd;
+        const int64_t eos = ng_eos;
+        int64_t prev[8];
+        for (int i = 0; i < n - 1; ++i) prev[i] = int64_t(hist[i] ^ ng_eos);   // prev[n−2] = token terakhir
+        uint16_t* out = (uint16_t*)[b_ple_emb contents];
+        const int words = hd / 8, groups = hd / 64;
+        for (int m = 0; m < M; ++m) {
+            int64_t tok[8];
+            tok[0] = ids[m];
+            tok[1] = prev[n - 2];
+            for (int sft = 2; sft < n; ++sft) tok[sft] = (tok[sft - 1] == eos) ? eos : prev[n - 1 - sft];
+            uint64_t mixed = uint64_t(tok[0]) * ng_mult[0];
+            for (int sft = 1; sft < n; ++sft) {
+                mixed ^= uint64_t(tok[sft]) * ng_mult[sft];
+                for (int j = 0; j < ng_hp; ++j) {
+                    const int h = (sft - 1) * ng_hp + j;
+                    const NgTab& t = ng_tabs[size_t(h)];
+                    const uint64_t row = mixed % t.rows;
+                    const uint32_t* wr = t.w + row * uint64_t(words);
+                    uint16_t* o = out + size_t(m) * size_t(ple_dim) + size_t(h) * size_t(hd);
+                    for (int g = 0; g < groups; ++g) {
+                        const uint16_t sr = t.s[row * uint64_t(groups) + uint64_t(g)], br = t.b[row * uint64_t(groups) + uint64_t(g)];
+                        const float sc = t.sbf ? bf16_to_f32(sr) : f16_bits_to_f32(sr);
+                        const float bi = t.bbf ? bf16_to_f32(br) : f16_bits_to_f32(br);
+                        for (int k = g * 64; k < g * 64 + 64; ++k) {
+                            const uint32_t q = (wr[k >> 3] >> (4 * (k & 7))) & 15u;
+                            o[k] = f32_to_f16_bits(bf16_to_f32(f32_to_bf16_bits(fmaf(float(q), sc, bi))));
+                        }
+                    }
+                }
+            }
+            (void)nh;
+            for (int i = 0; i < n - 2; ++i) prev[i] = prev[i + 1];
+            prev[n - 2] = ids[m];
+        }
+        for (int i = 0; i < n - 1; ++i) hist[i] = int32_t(prev[i]) ^ ng_eos;
+    }
+
     void enc_layer_attn(id<MTLComputeCommandEncoder> e, int M, int l, int pos, bool prefill = false) {
         const auto& L = layers[l];
+        if (q4) enc_q4_pre(e, M, l, false);
+        else {
         NormParams np{dim, rms_eps};
         set_pso(e, pso_rms);
         [e setBuffer:b_x offset:0 atIndex:0]; [e setBuffer:L.in_norm.buf offset:L.in_norm.off atIndex:1];
         [e setBuffer:b_xn offset:0 atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
         [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         bar(e);
+        }
 
         if (L.type == 0) {
             enc_dn_inproj(e, M, l);
@@ -1725,6 +1999,7 @@ struct Qwen35Engine {
             bar(e);
 
             DeltaNetParams dp{M, lin_kh, lin_vh, lin_khd, lin_vhd, rms_eps};
+            dp.gate_sig = dn_gate_sig ? 1 : 0;
             const bool scan = dn_scan && prefill && M > 1 && pso_dn_pf_scan && b_dn_y && lin_khd == 128 && lin_vhd <= 128
                               && (lin_vhd % 4) == 0 && lin_kh > 0 && (lin_vh % lin_kh) == 0 && (lin_vh / lin_kh) <= 128;
             if (scan) {
@@ -1829,12 +2104,15 @@ struct Qwen35Engine {
 
     void enc_layer_ffn(id<MTLComputeCommandEncoder> e, int M, int l) {
         const auto& L = layers[l];
+        if (q4) enc_q4_pre(e, M, l, true);
+        else {
         NormParams np{dim, rms_eps};
         set_pso(e, pso_rms);
         [e setBuffer:b_x offset:0 atIndex:0]; [e setBuffer:L.post_norm.buf offset:L.post_norm.off atIndex:1];
         [e setBuffer:b_xn offset:0 atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
         [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         bar(e);
+        }
 
         if (is_moe) {
             const bool grp = moe_group >= 1 && M > MAX_M && pso_moe_group && L.moe_gp.bits == 4 && L.moe_up.bits == 4
@@ -1973,6 +2251,7 @@ struct Qwen35Engine {
         }
         const auto t_enc0 = std::chrono::steady_clock::now();
         memcpy([b_tok contents], ids, size_t(M) * sizeof(int32_t));
+        if (q4 && ple_layer >= 0) q4_ple_embed(ids, M);
         // vision: posisi MRoPE per baris (teks sebelum gambar: s; token gambar: pos3; sesudah gambar: s + delta)
         cur_mrope = vis.active;
         if (cur_mrope) {
@@ -2022,7 +2301,10 @@ struct Qwen35Engine {
         }
 
         const int HM = head_last_only ? 1 : M;
-        if (run_head) {
+        if (run_head && q4) {   // Qwen4: injeksi MoE layer terakhir + mixer aliran (tanpa norm akhir) → b_xn baris 0..HM−1
+            enc_q4_hc_in(e, HM, M - HM, 1, hcx_norm, hc_lowrank + hc_count);
+            enc_q4_hc_mix(e, HM, hcx_down, hcx_up);
+        } else if (run_head) {
             NormParams np{dim, rms_eps};
             set_pso(e, pso_rms);
             [e setBuffer:b_x offset:(head_last_only ? NSUInteger(M - 1) * NSUInteger(dim) * 2 : 0) atIndex:0];
@@ -2030,6 +2312,8 @@ struct Qwen35Engine {
             [e setBuffer:b_xn offset:0 atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
             [e dispatchThreadgroups:MTLSizeMake(HM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             bar(e);
+        }
+        if (run_head) {
 
             cur_head = true;
             enc_qmv(e, HM, b_xn, lm_head, b_logits, false);
@@ -2760,6 +3044,7 @@ static SpecStats generate_adaptive(
     Qwen35Engine& eng, const std::vector<int32_t>& pids, int prefix_len, int max_tokens,
     int max_spec, const SamplingConfig& sc, const double cost[9], bool stream_stdout, bool ignore_eos = false)
 {
+    if (eng.q4) max_spec = 0;   // Qwen4 tahap 1: state conv & riwayat n-gram PLE belum punya commit spekulatif
     SpecStats st;
     const bool do_sample = (sc.temperature > 1e-4f);
     std::mt19937 rng(sc.seed ? sc.seed : uint32_t(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
@@ -3017,6 +3302,53 @@ int main(int argc, char** argv) {
 
         // 1.7.6.dev8 — vision V3: gambar + prompt (id token sudah berisi token pad gambar) → greedy, dibandingkan dengan mlx-vlm
         //   bihaba-qwen35 <model_dir> --vision-gen <gambar> <ids.txt> [n_token]
+        // 1.8.5.dev7: --ids-gen FILE [N] [TOP5_OUT] — prompt berupa id token (mis. dari scripts/cek_qwen4.py), prefill + greedy N token.
+        //   TOP5_OUT: per langkah "id logit ×5" (logit baris head) untuk dibandingkan dengan oracle MLX.
+        for (int i = 2; i + 1 < argc; ++i) if (strcmp(argv[i], "--ids-gen") == 0) {
+            const int ngen = (i + 2 < argc && argv[i + 2][0] != '-') ? atoi(argv[i + 2]) : 64;
+            const char* t5p = (i + 3 < argc && argv[i + 3][0] != '-') ? argv[i + 3] : nullptr;
+            std::vector<int32_t> ids;
+            if (FILE* f = fopen(argv[i + 1], "r")) { int v; while (fscanf(f, "%d", &v) == 1) ids.push_back(v); fclose(f); }
+            if (ids.empty()) { fprintf(stderr, "--ids-gen: %s kosong/tidak terbaca\n", argv[i + 1]); return 1; }
+            FILE* t5 = t5p ? fopen(t5p, "w") : nullptr;
+            auto dump5 = [&]() {
+                if (!t5) return;
+                const __fp16* lg = (const __fp16*)[eng.b_logits contents];
+                int best[5] = {0, 0, 0, 0, 0}; float bv[5] = {-1e30f, -1e30f, -1e30f, -1e30f, -1e30f};
+                for (int v = 0; v < eng.vocab; ++v) {
+                    const float x = float(lg[v]);
+                    if (x <= bv[4]) continue;
+                    int j = 4; while (j > 0 && x > bv[j - 1]) { bv[j] = bv[j - 1]; best[j] = best[j - 1]; --j; }
+                    bv[j] = x; best[j] = v;
+                }
+                for (int j = 0; j < 5; ++j) fprintf(t5, "%d %.4f ", best[j], bv[j]);
+                fprintf(t5, "\n");
+            };
+            eng.reset_states(); eng.ram_snap = StateSnapshot{};
+            int pos = 0; int32_t t = 0;
+            auto ta = std::chrono::high_resolution_clock::now();
+            eng.prefill_range(ids, 0, ids.size(), pos, true, false, &t, nullptr, nullptr);
+            const double pms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
+            dump5();
+            std::vector<int32_t> out{t};
+            auto tb = std::chrono::high_resolution_clock::now();
+            for (int k = 1; k < ngen; ++k) {
+                if (std::find(eng.eos_ids.begin(), eng.eos_ids.end(), t) != eng.eos_ids.end()) break;
+                eng.run_step_m(&t, 1, pos, &t, true, RepRowsParams{}); pos++;
+                dump5();
+                out.push_back(t);
+            }
+            const double dms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tb).count();
+            if (t5) fclose(t5);
+            printf("▸ ids-gen: prompt %zu token | prefill %.0f ms (%.0f tok/s) | decode %zu token %.1f tok/s\n",
+                   ids.size(), pms, 1000.0 * double(ids.size()) / std::max(pms, 0.01), out.size(),
+                   out.size() > 1 ? 1000.0 * double(out.size() - 1) / dms : 0.0);
+            printf("▸ ids-gen ids:");
+            for (int32_t v : out) printf(" %d", v);
+            printf("\n");
+            return 0;
+        }
+
         for (int i = 2; i + 2 < argc; ++i) if (strcmp(argv[i], "--vision-gen") == 0) {
             const int ngen = (i + 3 < argc && argv[i + 3][0] != '-') ? atoi(argv[i + 3]) : 48;
             std::string err;
