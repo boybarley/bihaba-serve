@@ -377,8 +377,9 @@ struct Qwen35Engine {
     id<MTLBuffer> b_inj = nil;
     // QSA (konteks > qsa_budget): indexer per layer attention. Slot cache K ekstra (indeks n_kv_heads) = [kunci mentah | kunci blok].
     bool qsa = false; int qsa_nh = 4, qsa_hd = 128, qsa_budget = 2048, qsa_r = 4, qsa_words = 0, qsa_nbmax = 0;
-    id<MTLBuffer> b_iqk = nil, b_iq = nil, b_isc = nil, b_imask = nil;
-    id<MTLComputePipelineState> pso_idx_prep = nil, pso_idx_block = nil, pso_idx_score = nil, pso_idx_topk = nil, pso_idx_dec = nil,
+    id<MTLBuffer> b_iqk = nil, b_iq = nil, b_isc = nil, b_imask = nil, b_ilist = nil, b_icnt = nil;
+    int qsa_lcap = 0;
+    id<MTLComputePipelineState> pso_idx_prep = nil, pso_idx_block = nil, pso_idx_score = nil, pso_idx_topk = nil, pso_idx_dec = nil, pso_idx_list = nil, pso_qsa_split = nil, pso_qsa_pf_w = nil,
                                 pso_qsa_attn = nil, pso_qsa_pf = nil;
     int kslots() const { return n_kv_heads + (qsa ? 1 : 0); }
     id<MTLBuffer> b_hd4 = nil;
@@ -1534,6 +1535,12 @@ struct Qwen35Engine {
                 pso_idx_score = make_pso(dev, lib, "q4_idx_score", false, bf);
                 pso_idx_topk  = make_pso(dev, lib, "q4_idx_topk",  false, bf);
                 pso_idx_dec   = make_pso(dev, lib, "q4_idx_dec",   false, bf);
+                pso_idx_list  = make_pso(dev, lib, "q4_idx_list",  false, bf);
+                pso_qsa_split = make_pso(dev, lib, "q4_qsa_split", false, bf);
+                pso_qsa_pf_w  = make_pso(dev, lib, "q4_attn_pf_qsa_w", false, bf);
+                if (pso_qsa_pf_w && [pso_qsa_pf_w maxTotalThreadsPerThreadgroup] < 512) pso_qsa_pf_w = nil;   // → q4_attn_pf_qsa
+                if (const char* v = getenv("BIHABA_QSA_W")) if (atoi(v) == 0) pso_qsa_pf_w = nil;
+                if (const char* v = getenv("BIHABA_QSA_SPLIT")) if (atoi(v) == 0) pso_qsa_split = nil;
                 pso_qsa_attn  = make_pso(dev, lib, "q4_qsa_attn",  false, bf);
                 pso_qsa_pf    = make_pso(dev, lib, "q4_attn_pf_qsa", false, bf);
                 qsa_nbmax = max_seq / qsa_r;
@@ -1542,6 +1549,9 @@ struct Qwen35Engine {
                 b_iq    = mkbuf(size_t(MAX_P) * size_t(qsa_nh * qsa_hd) * 4);
                 b_isc   = mkbuf(size_t(MAX_P) * size_t(std::max(qsa_nbmax, 1)) * 4);
                 b_imask = mkbuf(size_t(MAX_P) * size_t(qsa_words) * 4);
+                qsa_lcap = qsa_budget / qsa_r + 2;
+                b_ilist = mkbuf(size_t(MAX_M) * size_t(qsa_lcap) * 4);
+                b_icnt  = mkbuf(size_t(MAX_M) * 4);
             }
             if (const char* v = getenv("BIHABA_Q4_SPLITK")) q4_splitk = atoi(v) != 0;
             b_hd4 = mkbuf(size_t(MAX_P) * size_t(hc_count) * size_t(hc_lowrank + hc_count) * 2);
@@ -2338,6 +2348,13 @@ struct Qwen35Engine {
                 set_pso(e, pso_idx_topk);
                 [e setBuffer:b_isc offset:0 atIndex:0]; [e setBuffer:b_imask offset:0 atIndex:1]; [e setBytes:&ip length:sizeof(ip) atIndex:2];
                 [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (M <= MAX_M && pso_qsa_split) {   // decode: daftar blok untuk attention terpecah
+                    bar(e);
+                    set_pso(e, pso_idx_list);
+                    [e setBuffer:b_imask offset:0 atIndex:0]; [e setBuffer:b_ilist offset:0 atIndex:1]; [e setBuffer:b_icnt offset:0 atIndex:2];
+                    [e setBytes:&ip length:sizeof(ip) atIndex:3]; [e setBytes:&qsa_lcap length:sizeof(qsa_lcap) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
             }
             // qk_rope tidak bergantung pada indexer (slot cache berbeda) → serentak; barrier sesudah qk_rope menutup keduanya
 
@@ -2354,10 +2371,25 @@ struct Qwen35Engine {
             [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             bar(e);
 
-            if (qsa_act) {   // Qwen4 QSA: attention hanya ke blok terpilih (bitmask per query)
+            if (qsa_act && M <= MAX_M && pso_qsa_split) {   // Qwen4 QSA decode: daftar blok, 16 TG per head + merge
+                const int nblk = 16;
+                AttnSplitParams ap{M, n_heads, n_kv_heads, pos, max_seq, nblk};
+                set_pso(e, pso_qsa_split);
+                [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:k_caches[l] offset:0 atIndex:1]; [e setBuffer:v_caches[l] offset:0 atIndex:2];
+                [e setBuffer:b_part_ml offset:0 atIndex:3]; [e setBuffer:b_part_o offset:0 atIndex:4]; [e setBytes:&ap length:sizeof(ap) atIndex:5];
+                [e setBuffer:b_ilist offset:0 atIndex:6]; [e setBuffer:b_icnt offset:0 atIndex:7]; [e setBytes:&qsa_lcap length:sizeof(qsa_lcap) atIndex:8];
+                [e dispatchThreadgroups:MTLSizeMake(n_heads, nblk, M) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(e);
+                set_pso(e, pso_attn_merge);
+                [e setBuffer:b_part_ml offset:0 atIndex:0]; [e setBuffer:b_part_o offset:0 atIndex:1]; [e setBuffer:b_gate offset:0 atIndex:2];
+                [e setBuffer:b_att offset:0 atIndex:3]; [e setBytes:&ap length:sizeof(ap) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                bar(e);
+            } else if (qsa_act) {   // Qwen4 QSA: attention hanya ke blok terpilih (bitmask per query)
                 GQA256Params gp{M, n_heads, n_kv_heads, pos, max_seq};
                 const int qw = qsa_words;
-                set_pso(e, M <= MAX_M ? pso_qsa_attn : pso_qsa_pf);
+                const bool pfw = M > MAX_M && pso_qsa_pf_w;
+                set_pso(e, M <= MAX_M ? pso_qsa_attn : (pfw ? pso_qsa_pf_w : pso_qsa_pf));
                 [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:b_gate offset:0 atIndex:1];
                 [e setBuffer:k_caches[l] offset:0 atIndex:2]; [e setBuffer:v_caches[l] offset:0 atIndex:3];
                 [e setBuffer:b_att offset:0 atIndex:4]; [e setBytes:&gp length:sizeof(gp) atIndex:5];
@@ -2365,7 +2397,7 @@ struct Qwen35Engine {
                 if (M <= MAX_M)
                     [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 else
-                    [e dispatchThreadgroups:MTLSizeMake((M + 31) / 32, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [e dispatchThreadgroups:MTLSizeMake((M + 31) / 32, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(pfw ? 512 : 256, 1, 1)];
                 bar(e);
             } else if (M <= MAX_M && pos + M >= attn_split_min && pso_attn_split) {
                 // Konteks panjang: bagi sekuens ke n_blk threadgroup per head (≈256 token per blok), lalu gabungkan.
