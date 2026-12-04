@@ -1424,3 +1424,6 @@ banding_mlx (3 ronde, semua sel unggul, rentang tidak bersinggungan): 512 — 9B
 9B 8k per chunk: 512/1024/2048 = 300/306/308 tok/s. Atribusi (chunk 512): konteks 0 → 7680, attention 18 → 170 ms
 per 512 token (1% → 10%); proyeksi/FFN tetap. Rata-rata 8k attention ±5% → kernel hd256 bukan tuas utama.
 Daemon: dense hidden ≤ 4096 → chunk 2048 (satu chunk ±6.6 s); 27B tetap 512 (±22 s per command buffer bila 2048).
+- dev27 (dibatalkan di dev28): prefetch register K/V token t+1 di `attn_split_g2_256`. 8k decode: 9B 53.9 → 54.6
+  (run tanpa prefetch kali ini di bawah angka biasanya 54.5–54.6), 27B 18.0 → 17.9 → dalam variasi, tanpa untung.
+  Selisih biaya konteks (9B: +1.2 ms vs MLX +0.95 ms per token dari 512 → 8k) bukan latensi muat per simdgroup.
