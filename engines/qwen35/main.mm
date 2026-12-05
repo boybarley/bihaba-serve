@@ -3980,8 +3980,13 @@ int main(int argc, char** argv) {
                     const RepRowsParams rpl{};
                     std::vector<int32_t> lp(static_cast<size_t>(L));
                     for (size_t i = 0; i < lp.size(); ++i) lp[i] = int32_t((i * 7919u + 13u) % uint32_t(std::min(eng.vocab, 150000)));
-                    {   // pemanasan singkat (seperti warmup mlx_lm.benchmark)
-                        std::vector<int32_t> w(lp.begin(), lp.begin() + std::min(L, 256));
+                    {   // pemanasan: 1.8.5.dev7 — prompt L penuh (seperti mlx_lm.benchmark: run pemanasan dengan panjang prompt
+                        // yang sama sebelum percobaan terukur). Pemanasan 256 token lama tidak menyentuh jalur konteks panjang (QSA
+                        // Qwen4 aktif > 2048) maupun halaman cache KV di atas 256 → prefill 8k terukur 355–565 tok/s antar-run,
+                        // sedangkan prefill kedua stabil 592. BIHABA_BENCH_LONG_WARM=256 → perilaku lama.
+                        int wl = L;
+                        if (const char* wv = getenv("BIHABA_BENCH_LONG_WARM")) wl = std::max(1, std::min(L, atoi(wv)));
+                        std::vector<int32_t> w(lp.begin(), lp.begin() + wl);
                         eng.reset_states(); int p = 0; int32_t o = 0;
                         eng.prefill_range(w, 0, w.size(), p, true, false, &o, nullptr, nullptr);
                     }
