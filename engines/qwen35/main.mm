@@ -379,7 +379,7 @@ struct Qwen35Engine {
     bool qsa = false; int qsa_nh = 4, qsa_hd = 128, qsa_budget = 2048, qsa_r = 4, qsa_words = 0, qsa_nbmax = 0;
     id<MTLBuffer> b_iqk = nil, b_iq = nil, b_isc = nil, b_imask = nil, b_ilist = nil, b_icnt = nil;
     int qsa_lcap = 0;
-    id<MTLComputePipelineState> pso_idx_prep = nil, pso_idx_block = nil, pso_idx_score = nil, pso_idx_topk = nil, pso_idx_dec = nil, pso_idx_list = nil, pso_qsa_split = nil, pso_qsa_pf_w = nil,
+    id<MTLComputePipelineState> pso_idx_prep = nil, pso_idx_block = nil, pso_idx_score = nil, pso_idx_topk = nil, pso_idx_dec = nil, pso_idx_score_mma = nil, pso_idx_list = nil, pso_qsa_split = nil, pso_qsa_pf_w = nil,
                                 pso_qsa_attn = nil, pso_qsa_pf = nil;
     int kslots() const { return n_kv_heads + (qsa ? 1 : 0); }
     id<MTLBuffer> b_hd4 = nil;
@@ -1545,6 +1545,8 @@ struct Qwen35Engine {
                 pso_idx_topk  = make_pso(dev, lib, "q4_idx_topk",  false, bf);
                 pso_idx_dec   = make_pso(dev, lib, "q4_idx_dec",   false, bf);
                 pso_idx_list  = make_pso(dev, lib, "q4_idx_list",  false, bf);
+                pso_idx_score_mma = make_pso(dev, lib, "q4_idx_score_mma", false, bf);
+                if (const char* v = getenv("BIHABA_QSA_SCORE_MMA")) if (atoi(v) == 0) pso_idx_score_mma = nil;
                 pso_qsa_split = make_pso(dev, lib, "q4_qsa_split", false, bf);
                 pso_qsa_pf_w  = make_pso(dev, lib, "q4_attn_pf_qsa_w", false, bf);
                 if (pso_qsa_pf_w && [pso_qsa_pf_w maxTotalThreadsPerThreadgroup] < 512) pso_qsa_pf_w = nil;   // → q4_attn_pf_qsa
@@ -2294,7 +2296,7 @@ struct Qwen35Engine {
                     };
                     const double fl = 4.0 * double(n_heads) * 256.0 * double(M) * (double(qpos) + M / 2.0);   // causal padat
                     double us;
-                    if (pso_qsa_pf_w) { us = att(pso_qsa_pf_w, true); printf("   attn QSA (_w + lompat)  %8.1f µs  (×10 layer)\n", us); }
+                    if (pso_qsa_pf_w) { us = att(pso_qsa_pf_w, true); printf("   attn QSA (_w_pf + mask) %8.1f µs  (×10 layer)\n", us); }
                     id<MTLComputePipelineState> dps = pso_pf_w_pre ?: pso_pf_w;
                     if (dps) { us = att(dps, false); printf("   attn padat produksi     %8.1f µs  %5.2f TFLOPS (rujukan, tanpa seleksi)\n", us, fl / (us * 1e6)); }
                     IdxParams ip{M, qpos, qsa_nh, qsa_hd, rope_dim / 2, max_seq, qsa_r, n_kv_heads * max_seq, kend / qsa_r, 0, qsa_words, 1, rms_eps};
@@ -2306,6 +2308,15 @@ struct Qwen35Engine {
                         [e dispatchThreadgroups:MTLSizeMake((ip.nb + 31) / 32, (M + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     });
                     printf("   indexer skor            %8.1f µs\n", us);
+                    if (pso_idx_score_mma) {
+                        us = tm([&](id<MTLComputeCommandEncoder> e) {
+                            set_pso(e, pso_idx_score_mma);
+                            [e setBuffer:k_caches[la] offset:0 atIndex:0]; [e setBuffer:b_iq offset:0 atIndex:1]; [e setBuffer:b_isc offset:0 atIndex:2];
+                            [e setBytes:&ip length:sizeof(ip) atIndex:3];
+                            [e dispatchThreadgroups:MTLSizeMake((ip.nb + 63) / 64, (M + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        });
+                        printf("   indexer skor MMA        %8.1f µs\n", us);
+                    }
                     us = tm([&](id<MTLComputeCommandEncoder> e) {
                         set_pso(e, pso_idx_topk);
                         [e setBuffer:b_isc offset:0 atIndex:0]; [e setBuffer:b_imask offset:0 atIndex:1]; [e setBytes:&ip length:sizeof(ip) atIndex:2];
@@ -2474,10 +2485,12 @@ struct Qwen35Engine {
             }
             if (qsa_act) {
                 bar(e);   // kunci blok & query indexer selesai
-                set_pso(e, pso_idx_score);
+                const bool smma = pso_idx_score_mma && M > MAX_M;   // prefill: MMA; decode: skalar (1 query)
+                set_pso(e, smma ? pso_idx_score_mma : pso_idx_score);
                 [e setBuffer:k_caches[l] offset:0 atIndex:0]; [e setBuffer:b_iq offset:0 atIndex:1]; [e setBuffer:b_isc offset:0 atIndex:2];
                 [e setBytes:&ip length:sizeof(ip) atIndex:3];
-                [e dispatchThreadgroups:MTLSizeMake((ip.nb + 31) / 32, (M + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (smma) [e dispatchThreadgroups:MTLSizeMake((ip.nb + 63) / 64, (M + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                else      [e dispatchThreadgroups:MTLSizeMake((ip.nb + 31) / 32, (M + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 bar(e);
                 set_pso(e, pso_idx_topk);
                 [e setBuffer:b_isc offset:0 atIndex:0]; [e setBuffer:b_imask offset:0 atIndex:1]; [e setBytes:&ip length:sizeof(ip) atIndex:2];
