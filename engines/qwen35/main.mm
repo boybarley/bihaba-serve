@@ -563,6 +563,10 @@ struct Qwen35Engine {
     // 1.7.0.dev10: expert berkelompok untuk prefill (env BIHABA_MOE_GROUP=0 → jalur lama)
     id<MTLComputePipelineState> pso_moe_group = nil, pso_moe_sw_g4 = nil, pso_moe_dn_g4 = nil;
     id<MTLBuffer> b_g_cnt = nil, b_g_off = nil, b_g_pairs = nil, b_g_tiles = nil;
+    // 1.8.5.dev7: moe_group paralel (count/scan/scatter; hasil identik). BIHABA_MOE_GRP_PAR=0 → kernel 1 TG lama.
+    id<MTLBuffer> b_g_cc = nil;
+    id<MTLComputePipelineState> pso_grp_count = nil, pso_grp_scan = nil, pso_grp_scatter = nil;
+    bool moe_grp_par = true;
     id<MTLComputePipelineState> pso_moe_sw_t16 = nil, pso_moe_dn_t16 = nil;   // 1.7.1.dev3: MMA ubin 16 (mode 2)
     // 1.8.2.dev20: ubin 32 token (identik bit dengan t16). 1.8.2.dev21: otomatis bila rata-rata token per expert
     // (M·top_k / E) ≥ 32 — 8k chunk 2048: +5.2%; prompt 512 (±16/expert): t32 −4.1% → t16. BIHABA_MOE_T32=0/1 memaksa.
@@ -1500,6 +1504,11 @@ struct Qwen35Engine {
         pso_moe_sw_t32 = make_pso(dev, lib, "moe_swiglu_t32",    false, bf);
         pso_moe_dn_t32 = make_pso(dev, lib, "moe_down_t32",      false, bf);
         pso_moe_group32 = make_pso(dev, lib, "moe_group32",      false, bf);
+        pso_grp_count   = make_pso(dev, lib, "moe_grp_count",    false, bf);
+        pso_grp_scan    = make_pso(dev, lib, "moe_grp_scan",     false, bf);
+        pso_grp_scatter = make_pso(dev, lib, "moe_grp_scatter",  false, bf);
+        if (const char* v = getenv("BIHABA_MOE_GRP_PAR")) moe_grp_par = atoi(v) != 0;
+        if (!pso_grp_count || !pso_grp_scan || !pso_grp_scatter) moe_grp_par = false;
         moe_t32 = pso_moe_sw_t32 && pso_moe_dn_t32 && pso_moe_group32;
         if (const char* t3 = getenv("BIHABA_MOE_T32")) moe_t32_force = atoi(t3) != 0 ? 1 : 0;
         if (const char* ov = getenv("BIHABA_MOE_OVERLAP")) moe_overlap = atoi(ov) != 0;
@@ -1605,6 +1614,7 @@ struct Qwen35Engine {
         b_g_off     = mkbuf(size_t(std::max(num_experts, 1)) * sizeof(int32_t));
         b_g_pairs   = mkbuf(MAX_P * 16 * sizeof(int32_t));
         b_g_tiles   = mkbuf(size_t(1 + MAX_P + 512 + 16) * sizeof(int32_t));
+        b_g_cc      = mkbuf(size_t((MAX_P * 16 + 1023) / 1024) * 512 * sizeof(int32_t));
         b_sh_h      = mkbuf(MAX_P * std::max(shared_inter, 64) * 2);
         b_sh_out    = mkbuf(MAX_P * dim * 2);
         b_moe_h     = mkbuf(MAX_P * std::max(top_k * moe_inter, 64) * 2);
@@ -2220,6 +2230,7 @@ struct Qwen35Engine {
                 const double fdn = 2.0 * double(M) * top_k * Lm.moe_dp.K * Lm.moe_dp.N;
                 printf("   ── MoE prefill (routing nyata layer terakhir, ubin %d) ──\n", tsz);
                 printf("   moe_group (1 TG)       %8.1f µs\n", tm(grp));
+                printf("   moe_group paralel      %8.1f µs\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_moe_group(e, M, t32); }));
                 double us = tm(sw);
                 printf("   expert gate+up         %8.1f µs  %5.2f TFLOPS\n", us, fsw / (us * 1e6));
                 us = tm(dn);
@@ -2506,6 +2517,34 @@ struct Qwen35Engine {
         }
     }
 
+    // Pengelompokan pasangan token–expert untuk prefill MoE (g_cnt, g_off, g_pairs, g_tiles). Tanpa barrier akhir.
+    void enc_moe_group(id<MTLComputeCommandEncoder> e, int M, bool t32) {
+        TopKParams gp{M, num_experts, top_k};
+        if (moe_grp_par && num_experts <= 512 && top_k <= 16) {
+            const int nch = (M * top_k + 1023) / 1024, tsz = t32 ? 32 : 16;
+            const NSUInteger nt = std::min<NSUInteger>(512, pso_grp_count.maxTotalThreadsPerThreadgroup);
+            set_pso(e, pso_grp_count);
+            [e setBuffer:b_top_ids offset:0 atIndex:0]; [e setBuffer:b_g_cc offset:0 atIndex:1]; [e setBytes:&gp length:sizeof(gp) atIndex:2];
+            [e dispatchThreadgroups:MTLSizeMake(nch, 1, 1) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
+            bar(e);
+            set_pso(e, pso_grp_scan);
+            [e setBuffer:b_g_cc offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1]; [e setBuffer:b_g_off offset:0 atIndex:2];
+            [e setBuffer:b_g_tiles offset:0 atIndex:3]; [e setBytes:&gp length:sizeof(gp) atIndex:4]; [e setBytes:&tsz length:sizeof(tsz) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(512, pso_grp_scan.maxTotalThreadsPerThreadgroup), 1, 1)];
+            bar(e);
+            set_pso(e, pso_grp_scatter);
+            [e setBuffer:b_top_ids offset:0 atIndex:0]; [e setBuffer:b_g_cc offset:0 atIndex:1]; [e setBuffer:b_g_pairs offset:0 atIndex:2];
+            [e setBytes:&gp length:sizeof(gp) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(nch, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(512, pso_grp_scatter.maxTotalThreadsPerThreadgroup), 1, 1)];
+            return;
+        }
+        set_pso(e, t32 ? pso_moe_group32 : pso_moe_group);
+        [e setBuffer:b_top_ids offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
+        [e setBuffer:b_g_off offset:0 atIndex:2];   [e setBuffer:b_g_pairs offset:0 atIndex:3];
+        [e setBytes:&gp length:sizeof(gp) atIndex:4]; [e setBuffer:b_g_tiles offset:0 atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(512, (t32 ? pso_moe_group32 : pso_moe_group).maxTotalThreadsPerThreadgroup), 1, 1)];
+    }
+
     void enc_layer_ffn(id<MTLComputeCommandEncoder> e, int M, int l) {
         const auto& L = layers[l];
         if (q4) enc_q4_pre(e, M, l, true);
@@ -2557,14 +2596,9 @@ struct Qwen35Engine {
 
             // 1.7.0.dev10: prefill → expert berkelompok (bobot expert dibaca sekali per ≤4 token), bit-identik
             if (grp) {
-                TopKParams gp{M, num_experts, top_k};
                 const bool dense_tiles = moe_t32_force == 1 || (moe_t32_force < 0 && M * top_k >= 32 * num_experts);
                 const bool t32 = moe_t32 && dense_tiles && moe_group == 2 && pso_moe_sw_t16 && (L.moe_gp.K % 32) == 0 && (L.moe_dp.K % 32) == 0;
-                set_pso(e, t32 ? pso_moe_group32 : pso_moe_group);
-                [e setBuffer:b_top_ids offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
-                [e setBuffer:b_g_off offset:0 atIndex:2];   [e setBuffer:b_g_pairs offset:0 atIndex:3];
-                [e setBytes:&gp length:sizeof(gp) atIndex:4]; [e setBuffer:b_g_tiles offset:0 atIndex:5];
-                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(512, (t32 ? pso_moe_group32 : pso_moe_group).maxTotalThreadsPerThreadgroup), 1, 1)];
+                enc_moe_group(e, M, t32);
                 if (ov) enc_swiglu(e, M, b_xn, L.sh_gp, L.sh_up, b_sh_h);   // moe_group = 1 threadgroup → GPU diisi shared swiglu
                 bar(e);
                 MoEProjParams swp{M, L.moe_gp.K, L.moe_gp.N, top_k, L.moe_gp.gs_shift, L.moe_gp.stride_w, L.moe_gp.stride_s};
