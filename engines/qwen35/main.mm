@@ -572,9 +572,8 @@ struct Qwen35Engine {
     // (M·top_k / E) ≥ 32 — 8k chunk 2048: +5.2%; prompt 512 (±16/expert): t32 −4.1% → t16. BIHABA_MOE_T32=0/1 memaksa.
     id<MTLComputePipelineState> pso_moe_sw_t32 = nil, pso_moe_dn_t32 = nil, pso_moe_group32 = nil;
     id<MTLComputePipelineState> pso_moe_sw_n64 = nil, pso_moe_dn_n64 = nil;   // 1.8.5.dev7 (uji): ubin 32 × 64
-    id<MTLComputePipelineState> pso_moe_sw_k64 = nil, pso_moe_dn_k64 = nil;   // 1.8.5.dev7 (uji): ubin 32 × 32, langkah K 64
-    // varian ubin-32 per kernel (semua identik bit): 0 t32, 1 n64, 2 k64. BIHABA_MOE_SW / BIHABA_MOE_DN (BIHABA_MOE_N64=1 → 1/1)
-    int moe_sw_var = 0, moe_dn_var = 0;
+    // varian ubin-32 per kernel (identik bit): 0 t32, 1 n64. Default: gate+up t32, down n64 (terukur, lihat kernels.metal).
+    int moe_sw_var = 0, moe_dn_var = 1;
     bool moe_t32 = true;     // izin (otomatis per chunk)
     int moe_t32_force = -1;  // -1 otomatis, 0 mati, 1 selalu
     // 1.7.4: shared expert dijadwalkan bersamaan dengan moe_group / expert swiglu; default sejak 1.7.4.dev4
@@ -1516,15 +1515,10 @@ struct Qwen35Engine {
         moe_t32 = pso_moe_sw_t32 && pso_moe_dn_t32 && pso_moe_group32;
         pso_moe_sw_n64 = make_pso(dev, lib, "moe_swiglu_t32n64", false, bf);
         pso_moe_dn_n64 = make_pso(dev, lib, "moe_down_t32n64",   false, bf);
-        pso_moe_sw_k64 = make_pso(dev, lib, "moe_swiglu_t32k64", false, bf);
-        pso_moe_dn_k64 = make_pso(dev, lib, "moe_down_t32k64",   false, bf);
-        if (const char* v = getenv("BIHABA_MOE_N64")) if (atoi(v) != 0) { moe_sw_var = 1; moe_dn_var = 1; }
-        if (const char* v = getenv("BIHABA_MOE_SW")) moe_sw_var = atoi(v);
-        if (const char* v = getenv("BIHABA_MOE_DN")) moe_dn_var = atoi(v);
+        if (const char* v = getenv("BIHABA_MOE_SW")) moe_sw_var = atoi(v) == 1 ? 1 : 0;
+        if (const char* v = getenv("BIHABA_MOE_DN")) moe_dn_var = atoi(v) == 1 ? 1 : 0;
         if (moe_sw_var == 1 && (!pso_moe_sw_n64 || pso_moe_sw_n64.maxTotalThreadsPerThreadgroup < 256)) moe_sw_var = 0;
         if (moe_dn_var == 1 && (!pso_moe_dn_n64 || pso_moe_dn_n64.maxTotalThreadsPerThreadgroup < 256)) moe_dn_var = 0;
-        if (moe_sw_var == 2 && !pso_moe_sw_k64) moe_sw_var = 0;
-        if (moe_dn_var == 2 && !pso_moe_dn_k64) moe_dn_var = 0;
         if (const char* t3 = getenv("BIHABA_MOE_T32")) moe_t32_force = atoi(t3) != 0 ? 1 : 0;
         if (const char* ov = getenv("BIHABA_MOE_OVERLAP")) moe_overlap = atoi(ov) != 0;
         pso_moe_sw1[2] = make_pso(dev, lib, "moe_swiglu_2b",     false, bf);
@@ -2275,27 +2269,6 @@ struct Qwen35Engine {
                     });
                     printf("   expert down n64        %8.1f µs  %5.2f TFLOPS\n", us, fdn / (us * 1e6));
                 }
-                if (t32 && pso_moe_sw_k64 && pso_moe_dn_k64 && (Lm.moe_gp.K % 64) == 0 && (Lm.moe_dp.K % 64) == 0) {
-                    us = tm([&](id<MTLComputeCommandEncoder> e) {
-                        set_pso(e, pso_moe_sw_k64);
-                        [e setBuffer:b_xn offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
-                        [e setBuffer:b_g_off offset:0 atIndex:2]; [e setBuffer:b_g_pairs offset:0 atIndex:3]; [e setBuffer:b_g_tiles offset:0 atIndex:4];
-                        [e setBuffer:Lm.moe_gp.w_buf offset:Lm.moe_gp.w atIndex:5]; [e setBuffer:Lm.moe_gp.s_buf offset:Lm.moe_gp.s atIndex:6]; [e setBuffer:Lm.moe_gp.b_buf offset:Lm.moe_gp.b atIndex:7];
-                        [e setBuffer:Lm.moe_up.w_buf offset:Lm.moe_up.w atIndex:8]; [e setBuffer:Lm.moe_up.s_buf offset:Lm.moe_up.s atIndex:9]; [e setBuffer:Lm.moe_up.b_buf offset:Lm.moe_up.b atIndex:10];
-                        [e setBuffer:b_moe_h offset:0 atIndex:11]; [e setBytes:&swp length:sizeof(swp) atIndex:12];
-                        [e dispatchThreadgroups:MTLSizeMake((Lm.moe_gp.N + 31) / 32, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    });
-                    printf("   expert gate+up k64     %8.1f µs  %5.2f TFLOPS\n", us, fsw / (us * 1e6));
-                    us = tm([&](id<MTLComputeCommandEncoder> e) {
-                        set_pso(e, pso_moe_dn_k64);
-                        [e setBuffer:b_moe_h offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
-                        [e setBuffer:b_g_off offset:0 atIndex:2]; [e setBuffer:b_g_pairs offset:0 atIndex:3]; [e setBuffer:b_g_tiles offset:0 atIndex:4];
-                        [e setBuffer:Lm.moe_dp.w_buf offset:Lm.moe_dp.w atIndex:5]; [e setBuffer:Lm.moe_dp.s_buf offset:Lm.moe_dp.s atIndex:6]; [e setBuffer:Lm.moe_dp.b_buf offset:Lm.moe_dp.b atIndex:7];
-                        [e setBuffer:b_moe_out offset:0 atIndex:8]; [e setBytes:&dnp length:sizeof(dnp) atIndex:9];
-                        [e dispatchThreadgroups:MTLSizeMake((Lm.moe_dp.N + 31) / 32, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    });
-                    printf("   expert down k64        %8.1f µs  %5.2f TFLOPS\n", us, fdn / (us * 1e6));
-                }
                 us = tm([&](id<MTLComputeCommandEncoder> e) { enc_swiglu(e, M, b_xn, Lm.sh_gp, Lm.sh_up, b_sh_h); });
                 printf("   shared gate+up         %8.1f µs  %5.2f TFLOPS\n", us, 4.0 * M * Lm.sh_gp.K * Lm.sh_gp.N / (us * 1e6));
                 us = tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_sh_h, Lm.sh_dp, b_sh_out, false); });
@@ -2766,10 +2739,8 @@ struct Qwen35Engine {
                 const NSUInteger max_tiles = NSUInteger((M * top_k + tsz - 1) / tsz + num_experts);
                 const NSUInteger tthr = t32 ? 128 : 64;
                 if (moe_group == 2 && pso_moe_sw_t16 && (L.moe_gp.K % 32) == 0 && (L.moe_dp.K % 32) == 0) {
-                    const bool k64ok = (L.moe_gp.K % 64) == 0 && (L.moe_dp.K % 64) == 0 && L.moe_gp.gs_shift >= 4 && L.moe_dp.gs_shift >= 4;
-                    const int swv = t32 ? ((moe_sw_var == 2 && !k64ok) ? 0 : moe_sw_var) : -1;
-                    const int dnv = t32 ? ((moe_dn_var == 2 && !k64ok) ? 0 : moe_dn_var) : -1;
-                    set_pso(e, swv == 1 ? pso_moe_sw_n64 : swv == 2 ? pso_moe_sw_k64 : (t32 ? pso_moe_sw_t32 : pso_moe_sw_t16));
+                    const int swv = t32 ? moe_sw_var : -1, dnv = t32 ? moe_dn_var : -1;
+                    set_pso(e, swv == 1 ? pso_moe_sw_n64 : (t32 ? pso_moe_sw_t32 : pso_moe_sw_t16));
                     [e setBuffer:b_xn offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
                     [e setBuffer:b_g_off offset:0 atIndex:2]; [e setBuffer:b_g_pairs offset:0 atIndex:3]; [e setBuffer:b_g_tiles offset:0 atIndex:4];
                     [e setBuffer:L.moe_gp.w_buf offset:L.moe_gp.w atIndex:5]; [e setBuffer:L.moe_gp.s_buf offset:L.moe_gp.s atIndex:6]; [e setBuffer:L.moe_gp.b_buf offset:L.moe_gp.b atIndex:7];
@@ -2779,7 +2750,7 @@ struct Qwen35Engine {
                       threadsPerThreadgroup:MTLSizeMake(swv == 1 ? 256 : tthr, 1, 1)];
                     if (ov) enc_qmv(e, M, b_sh_h, L.sh_dp, b_sh_out, false);   // shared down mengisi ekor expert swiglu
                     bar(e);
-                    set_pso(e, dnv == 1 ? pso_moe_dn_n64 : dnv == 2 ? pso_moe_dn_k64 : (t32 ? pso_moe_dn_t32 : pso_moe_dn_t16));
+                    set_pso(e, dnv == 1 ? pso_moe_dn_n64 : (t32 ? pso_moe_dn_t32 : pso_moe_dn_t16));
                     [e setBuffer:b_moe_h offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
                     [e setBuffer:b_g_off offset:0 atIndex:2]; [e setBuffer:b_g_pairs offset:0 atIndex:3]; [e setBuffer:b_g_tiles offset:0 atIndex:4];
                     [e setBuffer:L.moe_dp.w_buf offset:L.moe_dp.w atIndex:5]; [e setBuffer:L.moe_dp.s_buf offset:L.moe_dp.s atIndex:6]; [e setBuffer:L.moe_dp.b_buf offset:L.moe_dp.b atIndex:7];
