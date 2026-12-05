@@ -2194,7 +2194,7 @@ struct Qwen35Engine {
         const auto& L = layers[0];
         const int dn = hc_lowrank + hc_count;
         int Mp = 512;   // BIHABA_Q4_MB_M: M prefill (pakai panjang chunk prefill terakhir agar routing b_top_ids nyata)
-        if (const char* v = getenv("BIHABA_Q4_MB_M")) Mp = std::max(MAX_M + 1, std::min(MAX_P, atoi(v)));
+        if (const char* v = getenv("BIHABA_Q4_MB_M")) Mp = std::max(2, std::min(MAX_P, atoi(v)));   // 2..8 = verifikasi spekulatif
         for (int M : {1, Mp}) {
             auto tm = [&](auto&& fn) {
                 double best = 1e30;
@@ -2219,6 +2219,15 @@ struct Qwen35Engine {
             q4_fuse = fz;
             if (M <= MAX_M)
                 printf("   upmix (fusi)     %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { q4_skip |= 2; enc_q4_hc_mix(e, M, L.hca_down, L.hca_up); q4_skip &= ~2; }));
+            if (M > 1 && M <= MAX_M) {   // verifikasi spekulatif: komponen per layer untuk M kecil
+                if (L.hca_dn4[0].N > 0)
+                    printf("   down split 4×K2048 %6.1f  (alternatif, + inj)\n", tm([&](id<MTLComputeCommandEncoder> e) {
+                        for (int s_ = 0; s_ < hc_count; ++s_) enc_qmv(e, M, b_hn, L.hca_dn4[s_], b_hd4, false, s_ * M, s_ * M);
+                    }));
+                printf("   layer attn utuh  %8.1f  (HC + attention/DeltaNet, layer 0 = DeltaNet)\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_layer_attn(e, M, 0, 64, false); }));
+                int la = 3; for (int l2 = 0; l2 < n_layers; ++l2) if (layers[l2].type == 1) { la = l2; break; }
+                printf("   layer attn full  %8.1f  (layer %d)\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_layer_attn(e, M, la, 64, false); }), la);
+            }
             printf("   router BF16      %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_xn, L.router, b_router_f, false); }));
             // 1.8.5.dev7: diagnosis GEMM (N=260 vs 256, split-K, 4-bit vs padat BF16) → inject terpisah (q4_hc_inj); lihat CHANGELOG
             if (M > MAX_M && is_moe && moe_group == 2 && pso_moe_sw_t16) {   // prefill MoE: routing nyata dari prefill terakhir
