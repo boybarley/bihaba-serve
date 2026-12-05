@@ -2133,7 +2133,7 @@ struct Qwen35Engine {
             [e setBuffer:up.w_buf offset:up.w atIndex:1]; [e setBuffer:up.s_buf offset:up.s atIndex:2]; [e setBuffer:up.b_buf offset:up.b atIndex:3];
             [e setBuffer:b_hn offset:0 atIndex:4]; [e setBuffer:b_xn offset:0 atIndex:5]; [e setBuffer:b_x offset:0 atIndex:6];
             [e setBytes:&hp length:sizeof(hp) atIndex:7];
-            [e dispatchThreadgroups:MTLSizeMake((dim + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [e dispatchThreadgroups:MTLSizeMake((dim + 3) / 4, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             bar(e);
             return;
         }

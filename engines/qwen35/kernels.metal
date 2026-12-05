@@ -4363,14 +4363,16 @@ kernel void q4_moe_topk_f32(
 kernel void q4_hc_upmix(device const half* d [[buffer(0)]], device const uint32_t* w [[buffer(1)]],
                         device const ushort* scales [[buffer(2)]], device const ushort* biases [[buffer(3)]],
                         device const half* hn [[buffer(4)]], device half* xn [[buffer(5)]], device half* x_out [[buffer(6)]],
-                        constant HCParams& p [[buffer(7)]], uint tg [[threadgroup_position_in_grid]],
+                        constant HCParams& p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
 {
-    const int i = int(tg) * 4 + int(sg), D = p.dim;
-    if (i >= D) return;
+    // 1.8.5.dev7: baris M di dimensi grid y (dulu loop serial per simdgroup → verifikasi spekulatif M=8 8× lebih panjang)
+    const int i = int(tg.x) * 4 + int(sg), D = p.dim;
+    if (i >= D || int(tg.y) >= p.M) return;
     const int kw = p.lowrank >> 3, kg = p.lowrank >> 6, g = int(lane) >> 3;
     const float inv_hc = 1.0f / float(p.hc);
-    for (int m = 0; m < p.M; ++m) {
+    {
+        const int m = int(tg.y);
         float a[8];
         for (int j = 0; j < 8; ++j) {
             const float v = float(d[ulong(m) * ulong(p.dn) + ulong(int(lane) * 8 + j)]) * inv_hc;
