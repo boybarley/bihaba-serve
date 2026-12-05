@@ -379,7 +379,7 @@ struct Qwen35Engine {
     bool qsa = false; int qsa_nh = 4, qsa_hd = 128, qsa_budget = 2048, qsa_r = 4, qsa_words = 0, qsa_nbmax = 0;
     id<MTLBuffer> b_iqk = nil, b_iq = nil, b_isc = nil, b_imask = nil, b_ilist = nil, b_icnt = nil;
     int qsa_lcap = 0;
-    id<MTLComputePipelineState> pso_idx_prep = nil, pso_idx_block = nil, pso_idx_score = nil, pso_idx_topk = nil, pso_idx_dec = nil, pso_idx_score_mma = nil, pso_idx_list = nil, pso_qsa_split = nil, pso_qsa_pf_w = nil,
+    id<MTLComputePipelineState> pso_idx_prep = nil, pso_idx_block = nil, pso_idx_score = nil, pso_idx_topk = nil, pso_idx_dec = nil, pso_idx_score_mma = nil, pso_qsa_gather = nil, pso_idx_list = nil, pso_qsa_split = nil, pso_qsa_pf_w = nil,
                                 pso_qsa_attn = nil, pso_qsa_pf = nil;
     int kslots() const { return n_kv_heads + (qsa ? 1 : 0); }
     id<MTLBuffer> b_hd4 = nil;
@@ -1546,6 +1546,8 @@ struct Qwen35Engine {
                 pso_idx_dec   = make_pso(dev, lib, "q4_idx_dec",   false, bf);
                 pso_idx_list  = make_pso(dev, lib, "q4_idx_list",  false, bf);
                 pso_idx_score_mma = make_pso(dev, lib, "q4_idx_score_mma", false, bf);
+                pso_qsa_gather = (n_heads == 8 * n_kv_heads && head_dim == 256) ? make_pso(dev, lib, "q4_qsa_gather", false, bf) : nil;
+                if (const char* v = getenv("BIHABA_QSA_GATHER")) if (atoi(v) == 0) pso_qsa_gather = nil;
                 if (const char* v = getenv("BIHABA_QSA_SCORE_MMA")) if (atoi(v) == 0) pso_idx_score_mma = nil;
                 pso_qsa_split = make_pso(dev, lib, "q4_qsa_split", false, bf);
                 pso_qsa_pf_w  = make_pso(dev, lib, "q4_attn_pf_qsa_w", false, bf);
@@ -1561,8 +1563,8 @@ struct Qwen35Engine {
                 b_isc   = mkbuf(size_t(MAX_P) * size_t(std::max(qsa_nbmax, 1)) * 4);
                 b_imask = mkbuf(size_t(MAX_P) * size_t(qsa_words) * 4);
                 qsa_lcap = qsa_budget / qsa_r + 2;
-                b_ilist = mkbuf(size_t(MAX_M) * size_t(qsa_lcap) * 4);
-                b_icnt  = mkbuf(size_t(MAX_M) * 4);
+                b_ilist = mkbuf(size_t(MAX_P) * size_t(qsa_lcap) * 4);   // decode & prefill (gather)
+                b_icnt  = mkbuf(size_t(MAX_P) * 4);
             }
             if (const char* v = getenv("BIHABA_Q4_SPLITK")) q4_splitk = atoi(v) != 0;
             b_hd4 = mkbuf(size_t(MAX_P) * size_t(hc_count) * size_t(hc_lowrank + hc_count) * 2);
@@ -2297,6 +2299,25 @@ struct Qwen35Engine {
                     const double fl = 4.0 * double(n_heads) * 256.0 * double(M) * (double(qpos) + M / 2.0);   // causal padat
                     double us;
                     if (pso_qsa_pf_w) { us = att(pso_qsa_pf_w, true); printf("   attn QSA (_w_pf + mask) %8.1f µs  (×10 layer)\n", us); }
+                    if (pso_qsa_gather) {
+                        IdxParams ipl{M, qpos, qsa_nh, qsa_hd, rope_dim / 2, max_seq, qsa_r, n_kv_heads * max_seq, kend / qsa_r, 0, qsa_words, 1, rms_eps};
+                        {   id<MTLCommandBuffer> cb = [queue commandBuffer];
+                            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                            set_pso(e, pso_idx_list);
+                            [e setBuffer:b_imask offset:0 atIndex:0]; [e setBuffer:b_ilist offset:0 atIndex:1]; [e setBuffer:b_icnt offset:0 atIndex:2];
+                            [e setBytes:&ipl length:sizeof(ipl) atIndex:3]; [e setBytes:&qsa_lcap length:sizeof(qsa_lcap) atIndex:4];
+                            [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
+                        us = tm([&](id<MTLComputeCommandEncoder> e) {
+                            set_pso(e, pso_qsa_gather);
+                            [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:b_gate offset:0 atIndex:1];
+                            [e setBuffer:k_caches[la] offset:0 atIndex:2]; [e setBuffer:v_caches[la] offset:0 atIndex:3];
+                            [e setBuffer:b_att offset:0 atIndex:4]; [e setBytes:&gp length:sizeof(gp) atIndex:5];
+                            [e setBuffer:b_ilist offset:0 atIndex:6]; [e setBuffer:b_icnt offset:0 atIndex:7]; [e setBytes:&qsa_lcap length:sizeof(qsa_lcap) atIndex:8];
+                            [e dispatchThreadgroups:MTLSizeMake(M, n_kv_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        });
+                        printf("   attn QSA gather         %8.1f µs\n", us);
+                    }
                     id<MTLComputePipelineState> dps = pso_pf_w_pre ?: pso_pf_w;
                     if (dps) { us = att(dps, false); printf("   attn padat produksi     %8.1f µs  %5.2f TFLOPS (rujukan, tanpa seleksi)\n", us, fl / (us * 1e6)); }
                     IdxParams ip{M, qpos, qsa_nh, qsa_hd, rope_dim / 2, max_seq, qsa_r, n_kv_heads * max_seq, kend / qsa_r, 0, qsa_words, 1, rms_eps};
@@ -2495,7 +2516,7 @@ struct Qwen35Engine {
                 set_pso(e, pso_idx_topk);
                 [e setBuffer:b_isc offset:0 atIndex:0]; [e setBuffer:b_imask offset:0 atIndex:1]; [e setBytes:&ip length:sizeof(ip) atIndex:2];
                 [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                if (M <= MAX_M && pso_qsa_split) {   // decode: daftar blok untuk attention terpecah
+                if ((M <= MAX_M && pso_qsa_split) || (M > MAX_M && pso_qsa_gather)) {   // daftar blok: decode (split) / prefill (gather)
                     bar(e);
                     set_pso(e, pso_idx_list);
                     [e setBuffer:b_imask offset:0 atIndex:0]; [e setBuffer:b_ilist offset:0 atIndex:1]; [e setBuffer:b_icnt offset:0 atIndex:2];
@@ -2531,6 +2552,15 @@ struct Qwen35Engine {
                 [e setBuffer:b_part_ml offset:0 atIndex:0]; [e setBuffer:b_part_o offset:0 atIndex:1]; [e setBuffer:b_gate offset:0 atIndex:2];
                 [e setBuffer:b_att offset:0 atIndex:3]; [e setBytes:&ap length:sizeof(ap) atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                bar(e);
+            } else if (qsa_act && M > MAX_M && pso_qsa_gather) {   // Qwen4 QSA prefill: gather per query (8 head GQA = ubin MMA)
+                GQA256Params gp{M, n_heads, n_kv_heads, pos, max_seq};
+                set_pso(e, pso_qsa_gather);
+                [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:b_gate offset:0 atIndex:1];
+                [e setBuffer:k_caches[l] offset:0 atIndex:2]; [e setBuffer:v_caches[l] offset:0 atIndex:3];
+                [e setBuffer:b_att offset:0 atIndex:4]; [e setBytes:&gp length:sizeof(gp) atIndex:5];
+                [e setBuffer:b_ilist offset:0 atIndex:6]; [e setBuffer:b_icnt offset:0 atIndex:7]; [e setBytes:&qsa_lcap length:sizeof(qsa_lcap) atIndex:8];
+                [e dispatchThreadgroups:MTLSizeMake(M, n_kv_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 bar(e);
             } else if (qsa_act) {   // Qwen4 QSA: attention hanya ke blok terpilih (bitmask per query)
                 GQA256Params gp{M, n_heads, n_kv_heads, pos, max_seq};
