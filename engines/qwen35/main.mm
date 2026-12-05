@@ -2258,6 +2258,62 @@ struct Qwen35Engine {
                 });
                 printf("   combine                %8.1f µs\n", us);
             }
+            // BIHABA_Q4_MB_POS = posisi chunk prefill terakhir (mis. 6144 untuk prompt 8192, chunk 2048): attention QSA
+            if (M > MAX_M && qsa && getenv("BIHABA_Q4_MB_POS")) {
+                const int qpos = atoi(getenv("BIHABA_Q4_MB_POS"));
+                int la = -1;
+                for (int l2 = n_layers - 1; l2 >= 0; --l2) if (layers[l2].type == 1) { la = l2; break; }
+                if (la >= 0 && qpos + M <= max_seq && qpos + M > qsa_budget) {
+                    const int kend = qpos + M, qw = qsa_words;
+                    // statistik bitmask (chunk terakhir prefill nyata; baris 0 mungkin tertimpa decode)
+                    const uint32_t* mk = (const uint32_t*)[b_imask contents];
+                    double sel = 0; long tiles_on = 0, tiles_all = 0;
+                    for (int m = 1; m < M; ++m) for (int w = 0; w < qw; ++w) sel += __builtin_popcount(mk[size_t(m) * qw + w]);
+                    for (int g = 0; g < M; g += 32) {
+                        const int kg = std::min(kend, qpos + std::min(M, g + 32));
+                        for (int k0 = 0; k0 < kg; k0 += 16) {
+                            uint32_t u = 0;
+                            for (int m = std::max(g, 1); m < std::min(M, g + 32); ++m) u |= mk[size_t(m) * qw + (k0 >> 7)];
+                            tiles_all++;
+                            if ((u >> ((k0 >> 2) & 31)) & 0xFu) tiles_on++;
+                        }
+                    }
+                    printf("   ── QSA prefill: chunk %d query di posisi %d..%d, layer %d ──\n", M, qpos, kend - 1, la);
+                    printf("   blok terpilih/query     %8.1f (dari ±%d blok)\n", sel / double(M - 1), (qpos + M / 2) / qsa_r);
+                    printf("   ubin dihitung           %8.1f %%  (gabungan 32 query, ubin 16 kunci)\n", 100.0 * double(tiles_on) / double(std::max(tiles_all, 1L)));
+                    GQA256Params gp{M, n_heads, n_kv_heads, qpos, max_seq};
+                    auto att = [&](id<MTLComputePipelineState> ps, bool msk) {
+                        return tm([&](id<MTLComputeCommandEncoder> e) {
+                            set_pso(e, ps);
+                            [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:b_gate offset:0 atIndex:1];
+                            [e setBuffer:k_caches[la] offset:0 atIndex:2]; [e setBuffer:v_caches[la] offset:0 atIndex:3];
+                            [e setBuffer:b_att offset:0 atIndex:4]; [e setBytes:&gp length:sizeof(gp) atIndex:5];
+                            if (msk) { [e setBuffer:b_imask offset:0 atIndex:6]; [e setBytes:&qw length:sizeof(qw) atIndex:7]; }
+                            [e dispatchThreadgroups:MTLSizeMake((M + 31) / 32, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                        });
+                    };
+                    const double fl = 4.0 * double(n_heads) * 256.0 * double(M) * (double(qpos) + M / 2.0);   // causal padat
+                    double us;
+                    if (pso_qsa_pf_w) { us = att(pso_qsa_pf_w, true); printf("   attn QSA (_w + lompat)  %8.1f µs  (×10 layer)\n", us); }
+                    id<MTLComputePipelineState> dps = pso_pf_w_pre ?: pso_pf_w;
+                    if (dps) { us = att(dps, false); printf("   attn padat produksi     %8.1f µs  %5.2f TFLOPS (rujukan, tanpa seleksi)\n", us, fl / (us * 1e6)); }
+                    IdxParams ip{M, qpos, qsa_nh, qsa_hd, rope_dim / 2, max_seq, qsa_r, n_kv_heads * max_seq, kend / qsa_r, 0, qsa_words, 1, rms_eps};
+                    ip.k = std::min(qsa_budget / qsa_r, ip.nb);
+                    us = tm([&](id<MTLComputeCommandEncoder> e) {
+                        set_pso(e, pso_idx_score);
+                        [e setBuffer:k_caches[la] offset:0 atIndex:0]; [e setBuffer:b_iq offset:0 atIndex:1]; [e setBuffer:b_isc offset:0 atIndex:2];
+                        [e setBytes:&ip length:sizeof(ip) atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake((ip.nb + 31) / 32, (M + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    });
+                    printf("   indexer skor            %8.1f µs\n", us);
+                    us = tm([&](id<MTLComputeCommandEncoder> e) {
+                        set_pso(e, pso_idx_topk);
+                        [e setBuffer:b_isc offset:0 atIndex:0]; [e setBuffer:b_imask offset:0 atIndex:1]; [e setBytes:&ip length:sizeof(ip) atIndex:2];
+                        [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    });
+                    printf("   indexer top-k           %8.1f µs\n", us);
+                }
+            }
             printf("   layer ffn utuh   %8.1f  (HC + MoE)\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_layer_ffn(e, M, 0); }));
         }
     }
