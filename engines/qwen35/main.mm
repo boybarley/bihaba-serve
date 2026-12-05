@@ -386,6 +386,10 @@ struct Qwen35Engine {
     bool q4_splitk = true;   // BIHABA_Q4_SPLITK=0 → down prefill satu GEMM K = hc·dim
     // BIHABA_Q4_FUSE=0 → jalur act + up + mix terpisah; BIHABA_Q4_SKIP=bit (profil, hasil rusak): 1 hc_in, 2 down, 4 up/mix, 8 PLE GPU, 16 router BF16, 32 PLE CPU
     bool q4_fuse = true; int q4_skip = 0;
+    // Spekulasi Qwen4: langkah verifikasi (M > 1, bukan prefill) tidak memajukan state conv PLE & riwayat n-gram;
+    // di-commit bersama DeltaNet (pending_dn_commit) dengan n_acc token pertama (xc tetap di b_ple_xc sampai commit).
+    bool q4_spec_step = false;
+    std::vector<int32_t> q4_spec_ids;
     id<MTLBuffer> b_router_f = nil;   // logit router f32 (Qwen4)
     int num_experts=0, top_k=4, moe_inter=512, shared_inter=512, dense_inter=0, max_seq=4096;
     float rms_eps = 1e-6f;
@@ -1729,11 +1733,13 @@ struct Qwen35Engine {
             if (dn_states[i])   memset([dn_states[i] contents],   0, [dn_states[i] length]);
         }
         pending_dn_commit = 0;
+        q4_spec_ids.clear();
         cached_ids.clear();
     }
 
     void flush_pending_commit() {
         if (pending_dn_commit <= 0) return;
+        q4_commit_hist(pending_dn_commit);
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         enc_commit_deltanet(e, pending_dn_commit);
@@ -1776,6 +1782,7 @@ struct Qwen35Engine {
 
     void restore_snapshot(const StateSnapshot& snap) {
         pending_dn_commit = 0;
+        q4_spec_ids.clear();
         cached_ids = snap.ids;
         const size_t head_stride_bytes = size_t(max_seq) * size_t(head_dim) * 2;
         const size_t pos_bytes = size_t(snap.pos) * size_t(head_dim) * 2;
@@ -1869,6 +1876,13 @@ struct Qwen35Engine {
 
     void enc_commit_deltanet(id<MTLComputeCommandEncoder> e, int n_acc) {
         if (n_acc <= 0) return;
+        if (q4 && ple_layer >= 0) {   // state conv PLE ← n_acc baris xc pertama langkah verifikasi
+            PLEConvParams cp{n_acc, hc_count * dim, ple_ck, ng_n};
+            set_pso(e, pso_ple_state);
+            [e setBuffer:b_ple_xc offset:0 atIndex:0]; [e setBuffer:conv_states[ple_layer] offset:ple_st_off atIndex:1];
+            [e setBytes:&cp length:sizeof(cp) atIndex:2];
+            [e dispatchThreads:MTLSizeMake(NSUInteger(hc_count * dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         for (int l = 0; l < n_layers; ++l) {
             if (layers[l].type != 0) continue;
             Conv1dParams cp{n_acc, qkv_lin_dim, conv_k};
@@ -2161,10 +2175,12 @@ struct Qwen35Engine {
             [e setBytes:&cp length:sizeof(cp) atIndex:4];
             [e dispatchThreads:MTLSizeMake(NSUInteger(hc_count * dim), M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             bar(e);
-            set_pso(e, pso_ple_state);
-            [e setBuffer:b_ple_xc offset:0 atIndex:0]; [e setBuffer:conv_states[l] offset:ple_st_off atIndex:1];
-            [e setBytes:&cp length:sizeof(cp) atIndex:2];
-            [e dispatchThreads:MTLSizeMake(NSUInteger(hc_count * dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (!q4_spec_step) {   // verifikasi spekulatif: state di-commit nanti dengan n_acc baris (enc_commit_deltanet)
+                set_pso(e, pso_ple_state);
+                [e setBuffer:b_ple_xc offset:0 atIndex:0]; [e setBuffer:conv_states[l] offset:ple_st_off atIndex:1];
+                [e setBytes:&cp length:sizeof(cp) atIndex:2];
+                [e dispatchThreads:MTLSizeMake(NSUInteger(hc_count * dim), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
             mode = 4;   // h += keluaran PLE (injeksi sudah dilakukan di atas)
         }
         const QTensor* dn4 = ffn ? L.hcm_dn4 : L.hca_dn4;
@@ -2382,7 +2398,7 @@ struct Qwen35Engine {
 
     // Embedding n-gram PLE di CPU (16 baris acak dari tabel ±11 GB 4-bit per token; ter-mmap, zero-copy) → b_ple_emb.
     // Hash = _ngram_tokens + splitmix64 (layers.py NGramEmbedding); riwayat 2 token disimpan sebagai token ^ eos (nol = EOS).
-    void q4_ple_embed(const int32_t* ids, int M) {
+    void q4_ple_embed(const int32_t* ids, int M, bool commit = true) {
         int32_t* hist = (int32_t*)((uint8_t*)[conv_states[ple_layer] contents] + ple_hist_off);
         const int n = ng_n, nh = (n - 1) * ng_hp, hd = ng_hd;
         const int64_t eos = ng_eos;
@@ -2419,7 +2435,22 @@ struct Qwen35Engine {
             for (int i = 0; i < n - 2; ++i) prev[i] = prev[i + 1];
             prev[n - 2] = ids[m];
         }
+        if (commit) for (int i = 0; i < n - 1; ++i) hist[i] = int32_t(prev[i]) ^ ng_eos;
+        else q4_spec_ids.assign(ids, ids + M);
+    }
+    // Commit riwayat n-gram dengan n token pertama langkah verifikasi (CPU; sebelum embedding langkah berikutnya).
+    void q4_commit_hist(int n_acc) {
+        if (!q4 || ple_layer < 0 || n_acc <= 0 || q4_spec_ids.empty()) return;
+        int32_t* hist = (int32_t*)((uint8_t*)[conv_states[ple_layer] contents] + ple_hist_off);
+        const int n = ng_n;
+        int64_t prev[8];
+        for (int i = 0; i < n - 1; ++i) prev[i] = int64_t(hist[i] ^ ng_eos);
+        for (int m = 0; m < std::min(n_acc, int(q4_spec_ids.size())); ++m) {
+            for (int i = 0; i < n - 2; ++i) prev[i] = prev[i + 1];
+            prev[n - 2] = q4_spec_ids[size_t(m)];
+        }
         for (int i = 0; i < n - 1; ++i) hist[i] = int32_t(prev[i]) ^ ng_eos;
+        q4_spec_ids.clear();
     }
 
     void enc_layer_attn(id<MTLComputeCommandEncoder> e, int M, int l, int pos, bool prefill = false) {
@@ -2824,7 +2855,9 @@ struct Qwen35Engine {
         }
         const auto t_enc0 = std::chrono::steady_clock::now();
         memcpy([b_tok contents], ids, size_t(M) * sizeof(int32_t));
-        if (q4 && ple_layer >= 0 && !(q4_skip & 32)) q4_ple_embed(ids, M);
+        if (pending_dn_commit > 0) q4_commit_hist(pending_dn_commit);   // riwayat n-gram dulu (GPU commit di awal encoder)
+        q4_spec_step = q4 && M > 1 && !prefill;
+        if (q4 && ple_layer >= 0 && !(q4_skip & 32)) q4_ple_embed(ids, M, !q4_spec_step);
         // vision: posisi MRoPE per baris (teks sebelum gambar: s; token gambar: pos3; sesudah gambar: s + delta)
         cur_mrope = vis.active;
         if (cur_mrope) {
@@ -3634,7 +3667,6 @@ static SpecStats generate_adaptive(
     Qwen35Engine& eng, const std::vector<int32_t>& pids, int prefix_len, int max_tokens,
     int max_spec, const SamplingConfig& sc, const double cost[9], bool stream_stdout, bool ignore_eos = false)
 {
-    if (eng.q4) max_spec = 0;   // Qwen4 tahap 1: state conv & riwayat n-gram PLE belum punya commit spekulatif
     SpecStats st;
     const bool do_sample = (sc.temperature > 1e-4f);
     std::mt19937 rng(sc.seed ? sc.seed : uint32_t(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
