@@ -2941,12 +2941,33 @@ struct Qwen35Engine {
             cb = [queue commandBufferWithUnretainedReferences];
             e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         };
+        // BIHABA_PF_LAYERS=1 (diagnosis, prefill): waktu GPU per sub-layer tanpa melewati kernel apa pun
+        //   (routing MoE tetap nyata) — command buffer dipotong per sub-layer, jadi totalnya sedikit lebih besar
+        static const bool pf_layers = getenv("BIHABA_PF_LAYERS") != nullptr;
+        const bool tick_on = pf_layers && prefill && M > 1;
+        double t_dn = 0, t_fa = 0, t_ffn = 0, t_ffn_max = 0; int l_ffn_max = -1;
+        auto tick = [&]() -> double {
+            if (!tick_on) return 0.0;
+            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            const double g = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+            cb = [queue commandBufferWithUnretainedReferences];
+            e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            return g;
+        };
+        const double t_pre = tick();
         for (int l = 0; l < n_layers; ++l) {
             enc_layer_attn(e, M, l, pos, prefill);
             dump_point();
+            const double ta = tick();
+            (layers[l].type == 0 ? t_dn : t_fa) += ta;
             enc_layer_ffn(e, M, l);
             dump_point();
+            const double tf = tick(); t_ffn += tf;
+            if (tf > t_ffn_max) { t_ffn_max = tf; l_ffn_max = l; }
         }
+        if (tick_on)
+            printf("▸ pf-layers M=%d%s: embed/PLE %.1f ms | attn DeltaNet %.1f | attn penuh %.1f | ffn (HC+MoE) %.1f (maks %.2f di layer %d) | jumlah %.1f ms\n",
+                   M, cur_mrope ? " +gambar" : "", t_pre, t_dn, t_fa, t_ffn, t_ffn_max, l_ffn_max, t_pre + t_dn + t_fa + t_ffn);
         if (dump_now && q4_dump) { fclose(q4_dump); q4_dump = nullptr; q4_dump_done = true; }
 
         const int HM = head_last_only ? 1 : M;
@@ -4043,6 +4064,7 @@ int main(int argc, char** argv) {
                 out.push_back(t);
             }
             const double dms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tb).count();
+            if (getenv("BIHABA_Q4_MB") && eng.q4) eng.q4_microbench();   // routing nyata dari prompt bergambar
             printf("▸ vision-gen: prompt %zu token (gambar %d token mulai %d, delta %d) | ViT %.0f ms | prefill %.0f ms (%.0f tok/s; cold %.0f ms) | decode %.1f tok/s\n",
                    ids.size(), count, start, eng.vis.delta, gms, pms, 1000.0 * double(ids.size()) / std::max(pms, 0.01), pms_cold, out.size() > 1 ? 1000.0 * double(out.size() - 1) / dms : 0.0);
             printf("▸ vision-gen ids:");
