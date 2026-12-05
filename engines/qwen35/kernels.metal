@@ -5175,15 +5175,15 @@ kernel void q4_qsa_split(device const half* q_buf [[buffer(0)]], device const ha
 
 // ═════════════ 1.8.5.dev7: moe_group paralel (hasil IDENTIK dengan moe_group / moe_group32) ═════════════
 // moe_group memindai semua P = M·top_k pasangan per expert secara serial di 1 TG (M=2048: ±3.1 ms/layer). Di sini 3 kernel:
-//   count  (TG per potongan 1024 pasangan): jumlah per expert per potongan → cc[c][e]
+//   count  (TG per potongan 256 pasangan; loop serial per thread pendek, TG banyak): jumlah per expert per potongan → cc[c][e]
 //   scan   (1 TG): total, g_off/g_cnt (prefix urut expert), tabel ubin, cc[c][e] → offset awal (potongan, expert)
 //   scatter(TG per potongan): pasangan ditulis berurutan naik id → g_pairs sama persis (deterministik).
 kernel void moe_grp_count(device const int* top_ids [[buffer(0)]], device int* cc [[buffer(1)]], constant TopKParams& p [[buffer(2)]],
                           uint c [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
                           uint ntg [[threads_per_threadgroup]])
 {
-    threadgroup int ids[1024];
-    const int P = p.M * p.top_k, i0 = int(c) * 1024, n = min(1024, P - i0);
+    threadgroup int ids[256];
+    const int P = p.M * p.top_k, i0 = int(c) * 256, n = min(256, P - i0);
     for (int j = int(tid); j < n; j += int(ntg)) ids[j] = top_ids[i0 + j];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int ex = int(tid); ex < p.E; ex += int(ntg)) {
@@ -5197,7 +5197,7 @@ kernel void moe_grp_scan(device int* cc [[buffer(0)]], device int* g_cnt [[buffe
                          uint tid [[thread_position_in_threadgroup]], uint ntg [[threads_per_threadgroup]])
 {
     threadgroup int tot[512];
-    const int P = p.M * p.top_k, nch = (P + 1023) / 1024, E = p.E;
+    const int P = p.M * p.top_k, nch = (P + 255) / 256, E = p.E;
     for (int ex = int(tid); ex < E; ex += int(ntg)) {
         int t = 0;
         for (int c = 0; c < nch; ++c) t += cc[c * E + ex];
@@ -5222,8 +5222,8 @@ kernel void moe_grp_scatter(device const int* top_ids [[buffer(0)]], device cons
                             constant TopKParams& p [[buffer(3)]], uint c [[threadgroup_position_in_grid]],
                             uint tid [[thread_position_in_threadgroup]], uint ntg [[threads_per_threadgroup]])
 {
-    threadgroup int ids[1024];
-    const int P = p.M * p.top_k, i0 = int(c) * 1024, n = min(1024, P - i0);
+    threadgroup int ids[256];
+    const int P = p.M * p.top_k, i0 = int(c) * 256, n = min(256, P - i0);
     for (int j = int(tid); j < n; j += int(ntg)) ids[j] = top_ids[i0 + j];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int ex = int(tid); ex < p.E; ex += int(ntg)) {

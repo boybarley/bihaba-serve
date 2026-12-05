@@ -1614,7 +1614,7 @@ struct Qwen35Engine {
         b_g_off     = mkbuf(size_t(std::max(num_experts, 1)) * sizeof(int32_t));
         b_g_pairs   = mkbuf(MAX_P * 16 * sizeof(int32_t));
         b_g_tiles   = mkbuf(size_t(1 + MAX_P + 512 + 16) * sizeof(int32_t));
-        b_g_cc      = mkbuf(size_t((MAX_P * 16 + 1023) / 1024) * 512 * sizeof(int32_t));
+        b_g_cc      = mkbuf(size_t((MAX_P * 16 + 255) / 256) * 512 * sizeof(int32_t));
         b_sh_h      = mkbuf(MAX_P * std::max(shared_inter, 64) * 2);
         b_sh_out    = mkbuf(MAX_P * dim * 2);
         b_moe_h     = mkbuf(MAX_P * std::max(top_k * moe_inter, 64) * 2);
@@ -2521,7 +2521,7 @@ struct Qwen35Engine {
     void enc_moe_group(id<MTLComputeCommandEncoder> e, int M, bool t32) {
         TopKParams gp{M, num_experts, top_k};
         if (moe_grp_par && num_experts <= 512 && top_k <= 16) {
-            const int nch = (M * top_k + 1023) / 1024, tsz = t32 ? 32 : 16;
+            const int nch = (M * top_k + 255) / 256, tsz = t32 ? 32 : 16;
             const NSUInteger nt = std::min<NSUInteger>(512, pso_grp_count.maxTotalThreadsPerThreadgroup);
             set_pso(e, pso_grp_count);
             [e setBuffer:b_top_ids offset:0 atIndex:0]; [e setBuffer:b_g_cc offset:0 atIndex:1]; [e setBytes:&gp length:sizeof(gp) atIndex:2];
