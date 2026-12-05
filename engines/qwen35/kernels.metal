@@ -4544,13 +4544,21 @@ kernel void q4_hc_sumact2(device const half* d4 [[buffer(0)]], device const floa
 // kunci blok 128] — kunci blok blok yang berakhir di t (t ≡ r−1 mod r): mean 4 kunci mentah → RMSNorm(k_layernorm) → RoPE di
 // posisi t − (r−1). Query indexer: RMSNorm(q_layernorm) per head → RoPE di posisinya. Skor blok b < (p+1)/r:
 // Σ_h relu(q_h·k_b)/√hd; top-k (k = min(budget/r, ⌊kv/r⌋)) per query + blok parsial sendiri → bitmask → attention bermask.
-struct IdxParams { int M, pos, n_heads, hd, rope_half, max_seq, r, kslot_base_div256, nb, k, words, act; float eps; };
+struct IdxParams { int M, pos, n_heads, hd, rope_half, max_seq, r, kslot_base_div256, nb, k, words, act; float eps; int mrope, mr_hlim, mr_wlim; };
+// mrope (gambar): posisi (t, h, w) per baris dari ip [(pos − 3 + baris) · 3], selector interleaved seperti qk_rope / MRoPE
+// mlx-lm: query indexer di positions.tokens, kunci blok di posisi token pertama blok (positions.blocks).
+inline int q4_idx_pos(device const int* ip, int row, int j, constant IdxParams& p, int fallback) {
+    if (!p.mrope) return fallback;
+    const int a = ((j % 3) == 1 && j < p.mr_hlim) ? 1 : (((j % 3) == 2 && j < p.mr_wlim) ? 2 : 0);
+    return ip[row * 3 + a];
+}
 // act = seleksi QSA aktif di langkah ini (KV > budget): query indexer hanya dihitung bila perlu.
 
 // grid (M), TG 128 (= hd): simpan kunci mentah ke cache; query ternormalisasi + RoPE → iq [M][nh][hd] f32
 kernel void q4_idx_prep(device const half* iqk [[buffer(0)]], device half* kc [[buffer(1)]], device float* iq [[buffer(2)]],
                         device const half* qn_w [[buffer(3)]], device const half* cos_t [[buffer(4)]], device const half* sin_t [[buffer(5)]],
-                        constant IdxParams& p [[buffer(6)]], uint m [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]])
+                        constant IdxParams& p [[buffer(6)]], device const int* ipos [[buffer(7)]],
+                        uint m [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]])
 {
     threadgroup float red[4];
     threadgroup float xs[128];
@@ -4569,8 +4577,8 @@ kernel void q4_idx_prep(device const half* iqk [[buffer(0)]], device half* kc [[
         float o = xs[d];
         const int R = p.rope_half;
         if (int(d) < 2 * R) {
-            const int j = int(d) % R;
-            const float c = float(cos_t[ulong(t) * ulong(R) + ulong(j)]), sn = float(sin_t[ulong(t) * ulong(R) + ulong(j)]);
+            const int j = int(d) % R, tp = q4_idx_pos(ipos, int(m) + 3, j, p, t);
+            const float c = float(cos_t[ulong(tp) * ulong(R) + ulong(j)]), sn = float(sin_t[ulong(tp) * ulong(R) + ulong(j)]);
             o = (int(d) < R) ? xs[d] * c - xs[d + R] * sn : xs[d] * c + xs[d - R] * sn;
         }
         iq[(ulong(m) * ulong(p.n_heads) + ulong(h)) * ulong(HD) + ulong(d)] = o;
@@ -4580,7 +4588,7 @@ kernel void q4_idx_prep(device const half* iqk [[buffer(0)]], device half* kc [[
 
 // grid (M), TG 128: blok yang selesai di baris t = pos+m (t ≡ r−1): kunci blok ke kolom hd..2hd baris t
 kernel void q4_idx_block(device half* kc [[buffer(0)]], device const half* kn_w [[buffer(1)]], device const half* cos_t [[buffer(2)]],
-                         device const half* sin_t [[buffer(3)]], constant IdxParams& p [[buffer(4)]],
+                         device const half* sin_t [[buffer(3)]], constant IdxParams& p [[buffer(4)]], device const int* ipos [[buffer(5)]],
                          uint m [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]])
 {
     threadgroup float red[4];
@@ -4600,8 +4608,8 @@ kernel void q4_idx_block(device half* kc [[buffer(0)]], device const half* kn_w 
     const int R = p.rope_half, ps = t - (r - 1);
     float o = xs[d];
     if (int(d) < 2 * R) {
-        const int j = int(d) % R;
-        const float c = float(cos_t[ulong(ps) * ulong(R) + ulong(j)]), sn = float(sin_t[ulong(ps) * ulong(R) + ulong(j)]);
+        const int j = int(d) % R, pp = q4_idx_pos(ipos, int(m), j, p, ps);   // token pertama blok = baris t − 3
+        const float c = float(cos_t[ulong(pp) * ulong(R) + ulong(j)]), sn = float(sin_t[ulong(pp) * ulong(R) + ulong(j)]);
         o = (int(d) < R) ? xs[d] * c - xs[d + R] * sn : xs[d] * c + xs[d - R] * sn;
     }
     base[ulong(t) * 256UL + ulong(HD) + ulong(d)] = half(o);
@@ -4901,7 +4909,7 @@ kernel void q4_attn_pf_qsa(
 kernel void q4_idx_dec(device const half* iqk [[buffer(0)]], device half* kc [[buffer(1)]], device float* iq [[buffer(2)]],
                        device const half* qn_w [[buffer(3)]], device const half* kn_w [[buffer(4)]],
                        device const half* cos_t [[buffer(5)]], device const half* sin_t [[buffer(6)]],
-                       constant IdxParams& p [[buffer(7)]], uint d [[thread_index_in_threadgroup]])
+                       constant IdxParams& p [[buffer(7)]], device const int* ipos [[buffer(8)]], uint d [[thread_index_in_threadgroup]])
 {
     threadgroup float red[4];
     threadgroup float xs[128];
@@ -4920,8 +4928,8 @@ kernel void q4_idx_dec(device const half* iqk [[buffer(0)]], device half* kc [[b
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float o = xs[d];
             if (int(d) < 2 * R) {
-                const int j = int(d) % R;
-                const float c = float(cos_t[ulong(t) * ulong(R) + ulong(j)]), sn = float(sin_t[ulong(t) * ulong(R) + ulong(j)]);
+                const int j = int(d) % R, tp = q4_idx_pos(ipos, 3, j, p, t);
+                const float c = float(cos_t[ulong(tp) * ulong(R) + ulong(j)]), sn = float(sin_t[ulong(tp) * ulong(R) + ulong(j)]);
                 o = (int(d) < R) ? xs[d] * c - xs[d + R] * sn : xs[d] * c + xs[d - R] * sn;
             }
             iq[ulong(h) * ulong(HD) + ulong(d)] = o;
@@ -4941,8 +4949,8 @@ kernel void q4_idx_dec(device const half* iqk [[buffer(0)]], device half* kc [[b
     const int ps = t - (r - 1);
     float o = xs[d];
     if (int(d) < 2 * R) {
-        const int j = int(d) % R;
-        const float c = float(cos_t[ulong(ps) * ulong(R) + ulong(j)]), sn = float(sin_t[ulong(ps) * ulong(R) + ulong(j)]);
+        const int j = int(d) % R, pp = q4_idx_pos(ipos, 0, j, p, ps);
+        const float c = float(cos_t[ulong(pp) * ulong(R) + ulong(j)]), sn = float(sin_t[ulong(pp) * ulong(R) + ulong(j)]);
         o = (int(d) < R) ? xs[d] * c - xs[d + R] * sn : xs[d] * c + xs[d - R] * sn;
     }
     base[ulong(t) * 256UL + ulong(HD) + ulong(d)] = half(o);

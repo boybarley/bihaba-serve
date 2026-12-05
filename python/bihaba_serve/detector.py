@@ -67,7 +67,7 @@ def detect_model(model_path: str | Path) -> ModelInfo:
         is_moe=int(tc.get("num_experts", 0) or 0) > 0,
         num_layers=int(tc.get("num_hidden_layers", 0) or 0),
         hidden_size=int(tc.get("hidden_size", 0) or 0),
-        vision=engine == "qwen35" and not mtype.startswith("qwen4") and _has_vision_weights(p, cfg),
+        vision=engine == "qwen35" and _has_vision_weights(p, cfg),
     )
 
 

@@ -45,7 +45,7 @@ struct DeltaNetParams   { int32_t M, n_kh, n_vh, k_hd, v_hd; float eps; };
 struct HCParams         { int32_t M, dim, hc, lowrank, dn, mode; float eps; };
 struct PLEConvParams    { int32_t M, C, K, dil; };
 struct Q4DmmParams      { int32_t M, N, K; };
-struct IdxParams        { int32_t M, pos, n_heads, hd, rope_half, max_seq, r, kslot_base_div256, nb, k, words, act; float eps; };
+struct IdxParams        { int32_t M, pos, n_heads, hd, rope_half, max_seq, r, kslot_base_div256, nb, k, words, act; float eps; int32_t mrope = 0, mr_hlim = 0, mr_wlim = 0; };
 struct QKNormRopeParams { int32_t M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int32_t mrope = 0, mr_hlim = 0, mr_wlim = 0; };
 struct GQA256Params     { int32_t M, n_heads, n_kv_heads, pos, max_seq; };
 struct AttnSplitParams  { int32_t M, n_heads, n_kv_heads, pos, max_seq, n_blk; };
@@ -378,6 +378,7 @@ struct Qwen35Engine {
     // QSA (konteks > qsa_budget): indexer per layer attention. Slot cache K ekstra (indeks n_kv_heads) = [kunci mentah | kunci blok].
     bool qsa = false; int qsa_nh = 4, qsa_hd = 128, qsa_budget = 2048, qsa_r = 4, qsa_words = 0, qsa_nbmax = 0;
     id<MTLBuffer> b_iqk = nil, b_iq = nil, b_isc = nil, b_imask = nil, b_ilist = nil, b_icnt = nil;
+    id<MTLBuffer> b_ipos = nil;   // QSA + gambar: posisi (t,h,w) baris pos−3 .. pos+M−1 (MRoPE indexer)
     int qsa_lcap = 0;
     id<MTLComputePipelineState> pso_idx_prep = nil, pso_idx_block = nil, pso_idx_score = nil, pso_idx_topk = nil, pso_idx_dec = nil, pso_idx_score_mma = nil, pso_qsa_gather = nil, pso_idx_list = nil, pso_qsa_split = nil, pso_qsa_pf_w = nil,
                                 pso_qsa_attn = nil, pso_qsa_pf = nil;
@@ -1575,6 +1576,7 @@ struct Qwen35Engine {
                 b_iq    = mkbuf(size_t(MAX_P) * size_t(qsa_nh * qsa_hd) * 4);
                 b_isc   = mkbuf(size_t(MAX_P) * size_t(std::max(qsa_nbmax, 1)) * 4);
                 b_imask = mkbuf(size_t(MAX_P) * size_t(qsa_words) * 4);
+                b_ipos  = mkbuf(size_t(MAX_P + 3) * 3 * 4);
                 qsa_lcap = qsa_budget / qsa_r + 2;
                 b_ilist = mkbuf(size_t(MAX_P) * size_t(qsa_lcap) * 4);   // decode & prefill (gather)
                 b_icnt  = mkbuf(size_t(MAX_P) * 4);
@@ -2555,6 +2557,8 @@ struct Qwen35Engine {
             IdxParams ip{M, pos, qsa_nh, qsa_hd, rope_dim / 2, max_seq, qsa_r, n_kv_heads * max_seq,
                          (pos + M) / qsa_r, 0, qsa_words, qsa_act ? 1 : 0, rms_eps};
             ip.k = std::min(qsa_budget / qsa_r, ip.nb);
+            if (cur_mrope && b_ipos) { ip.mrope = 1; ip.mr_hlim = mr_hlim; ip.mr_wlim = mr_wlim; }
+            id<MTLBuffer> ipb = b_ipos ?: b_iq;
             if (qsa_on) enc_qmv(e, M, b_xn, L.idx_qk, b_iqk, false);   // serentak dengan proyeksi q/k/v
             bar(e);
             if (qsa_on && M == 1) {   // decode: satu kernel, serentak dengan qk_rope di bawah (tanpa barrier sendiri)
@@ -2562,20 +2566,20 @@ struct Qwen35Engine {
                 [e setBuffer:b_iqk offset:0 atIndex:0]; [e setBuffer:k_caches[l] offset:0 atIndex:1]; [e setBuffer:b_iq offset:0 atIndex:2];
                 [e setBuffer:L.idx_qn.buf offset:L.idx_qn.off atIndex:3]; [e setBuffer:L.idx_kn.buf offset:L.idx_kn.off atIndex:4];
                 [e setBuffer:cos_s.buf offset:cos_s.off atIndex:5]; [e setBuffer:sin_s.buf offset:sin_s.off atIndex:6];
-                [e setBytes:&ip length:sizeof(ip) atIndex:7];
+                [e setBytes:&ip length:sizeof(ip) atIndex:7]; [e setBuffer:ipb offset:0 atIndex:8];
                 [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(qsa_hd, 1, 1)];
             } else if (qsa_on) {
                 set_pso(e, pso_idx_prep);
                 [e setBuffer:b_iqk offset:0 atIndex:0]; [e setBuffer:k_caches[l] offset:0 atIndex:1]; [e setBuffer:b_iq offset:0 atIndex:2];
                 [e setBuffer:L.idx_qn.buf offset:L.idx_qn.off atIndex:3];
                 [e setBuffer:cos_s.buf offset:cos_s.off atIndex:4]; [e setBuffer:sin_s.buf offset:sin_s.off atIndex:5];
-                [e setBytes:&ip length:sizeof(ip) atIndex:6];
+                [e setBytes:&ip length:sizeof(ip) atIndex:6]; [e setBuffer:ipb offset:0 atIndex:7];
                 [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(qsa_hd, 1, 1)];
                 bar(e);
                 set_pso(e, pso_idx_block);
                 [e setBuffer:k_caches[l] offset:0 atIndex:0]; [e setBuffer:L.idx_kn.buf offset:L.idx_kn.off atIndex:1];
                 [e setBuffer:cos_s.buf offset:cos_s.off atIndex:2]; [e setBuffer:sin_s.buf offset:sin_s.off atIndex:3];
-                [e setBytes:&ip length:sizeof(ip) atIndex:4];
+                [e setBytes:&ip length:sizeof(ip) atIndex:4]; [e setBuffer:ipb offset:0 atIndex:5];
                 [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(qsa_hd, 1, 1)];
             }
             if (qsa_act) {
@@ -2881,6 +2885,15 @@ struct Qwen35Engine {
                     const size_t k = size_t(s_) * 3;
                     mp[m * 3] = vis.pos3[k]; mp[m * 3 + 1] = vis.pos3[k + 1]; mp[m * 3 + 2] = vis.pos3[k + 2];
                 } else { mp[m * 3] = mp[m * 3 + 1] = mp[m * 3 + 2] = s_ + vis.delta; }
+            }
+            if (q4 && qsa && b_ipos) {   // indexer QSA: 3 baris sebelum chunk (token pertama blok yang selesai di chunk ini)
+                int32_t* ipp = (int32_t*)[b_ipos contents];
+                for (int r = 0; r < M + 3; ++r) {
+                    const int s2 = pos - 3 + r;
+                    if (s2 < 0) { ipp[r * 3] = ipp[r * 3 + 1] = ipp[r * 3 + 2] = 0; continue; }
+                    if (s2 < vis.plen) { const size_t k = size_t(s2) * 3; ipp[r * 3] = vis.pos3[k]; ipp[r * 3 + 1] = vis.pos3[k + 1]; ipp[r * 3 + 2] = vis.pos3[k + 2]; }
+                    else ipp[r * 3] = ipp[r * 3 + 1] = ipp[r * 3 + 2] = s2 + vis.delta;
+                }
             }
         }
         @autoreleasepool {

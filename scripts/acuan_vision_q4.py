@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Acuan VISION Qwen4 dari mlx-lm PR #2141 (qwen4_exp) — format sama dengan scripts/acuan_vision.py (mlx-vlm, Qwen3.5),
+sehingga scripts/cek_vision_gen.py dan scripts/cek_vision.py dipakai tanpa perubahan.
+
+  ~/q4-env/bin/python scripts/acuan_vision_q4.py ~/models/Qwen4-35B-A3B-4bit [--f32] [--n 48]
+    --f32: skala/bias & aktivasi float32 (rujukan presisi tinggi; mlx-lm bf16 menyimpang dari f32 sesudah ±8 token)
+
+Keluaran di ~/bihaba-acuan/vision/<nama-model>/: ref.json (input_ids dengan token pad gambar sudah diperluas, grid_thw,
+greedy_text/ids), vit_out.f32 (keluaran vision tower + merger, float32). Gambar uji: ~/bihaba-acuan/vision/uji.png
+(dibuat oleh acuan_vision.make_image bila belum ada; 448×448 = kelipatan 32 → tanpa resize).
+"""
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    f32 = "--f32" in args
+    n = 48
+    if "--n" in args:
+        i = args.index("--n"); n = int(args[i + 1]); del args[i:i + 2]
+    args = [a for a in args if a != "--f32"]
+    if not args:
+        print(__doc__)
+        return 1
+    mdir = Path(args[0]).expanduser()
+    out = Path.home() / "bihaba-acuan" / "vision" / mdir.name
+    out.mkdir(parents=True, exist_ok=True)
+    img_path = Path.home() / "bihaba-acuan" / "vision" / "uji.png"
+    if not img_path.exists():
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from acuan_vision import make_image
+        make_image(img_path)
+
+    import mlx.core as mx
+    from mlx_lm import load
+    from mlx_lm.models.cache import make_prompt_cache
+    from mlx_lm.models.qwen4_exp.processor import Processor
+    from PIL import Image
+
+    model, tok = load(str(mdir))
+    if f32:
+        model.set_dtype(mx.float32)
+    cfg = json.loads((mdir / "config.json").read_text())
+    proc = Processor.from_config(cfg)
+    question = "Describe this image in one short paragraph."
+    content = "<|vision_start|>" + Processor.image_token + "<|vision_end|>" + question
+    msgs = [{"role": "user", "content": content}]
+    try:
+        text = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, enable_thinking=False)
+    except TypeError:
+        text = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
+    img = np.asarray(Image.open(img_path).convert("RGB"), dtype=np.uint8)
+    text2, inputs = proc(text, images=[img])
+    ids = tok.encode(text2, add_special_tokens=False)
+    pv = inputs["pixel_values"][0]
+    unit = proc.patch_size
+    grid = [[1, int(pv.shape[1]) // unit, int(pv.shape[2]) // unit]]
+
+    tower = model.model.vision_tower
+    vit = tower(pv.astype(mx.float32) if f32 else pv)
+    mx.eval(vit)
+    np.asarray(vit.astype(mx.float32)).tofile(out / "vit_out.f32")
+    print("vit_out", vit.shape, "| grid_thw", grid, "| prompt", len(ids), "token")
+
+    t0 = time.perf_counter()
+    h = model.embed_inputs(mx.array(ids)[None], pixel_values=[pv])
+    cache = make_prompt_cache(model)
+    lg = model(mx.array(ids)[None], cache=cache, input_embeddings=h)[:, -1, :]
+    mx.eval(lg)
+    t_pf = time.perf_counter() - t0
+    eos = set(getattr(tok, "eos_token_ids", None) or [tok.eos_token_id])
+    outs = []
+    for _ in range(n):
+        t = int(mx.argmax(lg.astype(mx.float32), axis=-1).item())
+        outs.append(t)
+        if t in eos:
+            break
+        lg = model(mx.array([[t]]), cache=cache)[:, -1, :]
+    text_out = tok.decode(outs)
+    print(f"prefill {t_pf * 1e3:.0f} ms | greedy: {text_out!r}")
+    import mlx_lm
+    ref = {
+        "model": mdir.name, "engine_ref": "mlx-lm qwen4_exp" + (" float32" if f32 else " bf16"),
+        "mlx_lm": getattr(mlx_lm, "__version__", "?"), "mlx": mx.__version__,
+        "question": question, "prompt": text,
+        "input_ids": [int(x) for x in ids],
+        "grid_thw": grid, "pixel_values_shape": list(pv.shape), "vit_out_shape": list(vit.shape),
+        "greedy_text": text_out, "greedy_ids": outs,
+    }
+    (out / "ref.json").write_text(json.dumps(ref, indent=1, ensure_ascii=False))
+    print("✓ acuan vision Qwen4 disimpan di", out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

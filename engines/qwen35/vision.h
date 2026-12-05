@@ -272,7 +272,7 @@ struct VisionTower {
                 for (NSString* k in shards[0].header) if (![k isEqualToString:@"__metadata__"]) m[k] = @"model.safetensors";
                 wmap = m;
             }
-            for (const char* cand : {"vision_tower.", "model.visual.", "visual.", "model.language_model.visual."})
+            for (const char* cand : {"model.vision_tower.", "vision_tower.", "model.visual.", "visual.", "model.language_model.visual."})
                 if (has(std::string(cand) + "patch_embed.proj.weight")) { pfx = cand; break; }
             if (pfx.empty()) { err = "bobot vision tidak ditemukan di model"; return false; }
 
@@ -345,9 +345,10 @@ struct VisionTower {
             {   // patch embed: susun ke [hid, C·T·P·P] (urutan masukan patch C, T, P, P)
                 std::vector<float> w; std::vector<int64_t> sh;
                 if (!read_f32("patch_embed.proj.weight", w, sh)) return false;
-                if (w.size() != H * Dp || sh.size() != 5) { err = "patch_embed.proj.weight: bentuk tak terduga"; return false; }
+                if (w.size() != H * Dp || (sh.size() != 5 && sh.size() != 2)) { err = "patch_embed.proj.weight: bentuk tak terduga"; return false; }
+                // Qwen4: Linear 2D [hid, C·T·P·P], kolom berurutan (C, T, P, P) seperti PyTorch (mlx-lm qwen4_exp/vision.py)
                 std::vector<float> o(w.size());
-                const bool ndhwc = sh[4] == inch;   // [hid, T, P, P, C] (MLX) vs [hid, C, T, P, P] (PyTorch)
+                const bool ndhwc = sh.size() == 5 && sh[4] == inch;   // [hid, T, P, P, C] (MLX) vs [hid, C, T, P, P] (PyTorch)
                 for (size_t oc = 0; oc < H; ++oc)
                 for (int c = 0; c < inch; ++c) for (int t = 0; t < temporal; ++t)
                 for (int y = 0; y < patch; ++y) for (int x = 0; x < patch; ++x) {
