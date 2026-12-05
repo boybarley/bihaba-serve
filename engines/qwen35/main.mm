@@ -1580,6 +1580,7 @@ struct Qwen35Engine {
                 b_icnt  = mkbuf(size_t(MAX_P) * 4);
             }
             if (const char* v = getenv("BIHABA_Q4_SPLITK")) q4_splitk = atoi(v) != 0;
+            if (const char* v = getenv("BIHABA_Q4_SK_MIN")) q4_sk_min = std::max(2, atoi(v));   // MAX_M+1 = perilaku lama
             b_hd4 = mkbuf(size_t(MAX_P) * size_t(hc_count) * size_t(hc_lowrank + hc_count) * 2);
             if (const char* v = getenv("BIHABA_Q4_FUSE")) q4_fuse = atoi(v) != 0;
             if (const char* v = getenv("BIHABA_Q4_SKIP")) q4_skip = atoi(v);
@@ -2093,7 +2094,10 @@ struct Qwen35Engine {
         }
         return &hcx_inj;
     }
-    bool q4_sk(int M, const QTensor* dn4) const { return q4_splitk && M > MAX_M && dn4 && dn4[0].N > 0; }
+    // 1.8.5.dev7: juga untuk verifikasi spekulatif (M ≥ 2). Terukur M=8: down N=260 MMA-8 162 µs vs split 4×K2048 44 µs;
+    // upmix fusi 104 µs vs act+up+mix terpisah 29 µs → jalur split (non-fusi) untuk M ≥ q4_sk_min; M=1 tetap fusi.
+    int q4_sk_min = 2;
+    bool q4_sk(int M, const QTensor* dn4) const { return q4_splitk && M >= q4_sk_min && dn4 && dn4[0].N > 0; }
     void enc_q4_hc_mix(id<MTLComputeCommandEncoder> e, int M, const QTensor& down, const QTensor& up, const QTensor* dn4 = nullptr) {
         const bool sk = q4_sk(M, dn4);
         HCParams hp{M, dim, hc_count, hc_lowrank, down.N, sk ? 8 : 0, rms_eps};
