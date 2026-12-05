@@ -2518,9 +2518,12 @@ struct Qwen35Engine {
     }
 
     // Pengelompokan pasangan token–expert untuk prefill MoE (g_cnt, g_off, g_pairs, g_tiles). Tanpa barrier akhir.
-    void enc_moe_group(id<MTLComputeCommandEncoder> e, int M, bool t32) {
+    // overlap: kernel 1 TG lama berjalan serentak dengan shared expert swiglu (core GPU lain) — gratis selama pemindaian
+    // serial (∝ M·top_k) lebih pendek dari swiglu (∝ M). Terukur: top-4 (Qwen3.6, 512 tok) 719 lama vs 711 paralel;
+    // top-8 (Qwen4) paralel menang (2048 tok: 3.05 ms → 0.17 ms per layer). Rasio keduanya praktis ditentukan top-k.
+    void enc_moe_group(id<MTLComputeCommandEncoder> e, int M, bool t32, bool overlap = false) {
         TopKParams gp{M, num_experts, top_k};
-        if (moe_grp_par && num_experts <= 512 && top_k <= 16) {
+        if (moe_grp_par && num_experts <= 512 && top_k <= 16 && (!overlap || top_k >= 6)) {
             const int nch = (M * top_k + 255) / 256, tsz = t32 ? 32 : 16;
             const NSUInteger nt = std::min<NSUInteger>(512, pso_grp_count.maxTotalThreadsPerThreadgroup);
             set_pso(e, pso_grp_count);
@@ -2598,7 +2601,7 @@ struct Qwen35Engine {
             if (grp) {
                 const bool dense_tiles = moe_t32_force == 1 || (moe_t32_force < 0 && M * top_k >= 32 * num_experts);
                 const bool t32 = moe_t32 && dense_tiles && moe_group == 2 && pso_moe_sw_t16 && (L.moe_gp.K % 32) == 0 && (L.moe_dp.K % 32) == 0;
-                enc_moe_group(e, M, t32);
+                enc_moe_group(e, M, t32, ov);
                 if (ov) enc_swiglu(e, M, b_xn, L.sh_gp, L.sh_up, b_sh_h);   // moe_group = 1 threadgroup → GPU diisi shared swiglu
                 bar(e);
                 MoEProjParams swp{M, L.moe_gp.K, L.moe_gp.N, top_k, L.moe_gp.gs_shift, L.moe_gp.stride_w, L.moe_gp.stride_s};
