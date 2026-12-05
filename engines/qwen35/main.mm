@@ -2154,7 +2154,9 @@ struct Qwen35Engine {
         (void)rp;
         const auto& L = layers[0];
         const int dn = hc_lowrank + hc_count;
-        for (int M : {1, 512}) {
+        int Mp = 512;   // BIHABA_Q4_MB_M: M prefill (pakai panjang chunk prefill terakhir agar routing b_top_ids nyata)
+        if (const char* v = getenv("BIHABA_Q4_MB_M")) Mp = std::max(MAX_M + 1, std::min(MAX_P, atoi(v)));
+        for (int M : {1, Mp}) {
             auto tm = [&](auto&& fn) {
                 double best = 1e30;
                 for (int t = 0; t < 4; ++t) {
@@ -2180,6 +2182,71 @@ struct Qwen35Engine {
                 printf("   upmix (fusi)     %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { q4_skip |= 2; enc_q4_hc_mix(e, M, L.hca_down, L.hca_up); q4_skip &= ~2; }));
             printf("   router BF16      %8.1f\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_xn, L.router, b_router_f, false); }));
             // 1.8.5.dev7: diagnosis GEMM (N=260 vs 256, split-K, 4-bit vs padat BF16) → inject terpisah (q4_hc_inj); lihat CHANGELOG
+            if (M > MAX_M && is_moe && moe_group == 2 && pso_moe_sw_t16) {   // prefill MoE: routing nyata dari prefill terakhir
+                const auto& Lm = layers[n_layers - 1];
+                const bool dense_tiles = moe_t32_force == 1 || (moe_t32_force < 0 && M * top_k >= 32 * num_experts);
+                const bool t32 = moe_t32 && dense_tiles;
+                TopKParams gp{M, num_experts, top_k};
+                auto grp = [&](id<MTLComputeCommandEncoder> e) {
+                    set_pso(e, t32 ? pso_moe_group32 : pso_moe_group);
+                    [e setBuffer:b_top_ids offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
+                    [e setBuffer:b_g_off offset:0 atIndex:2];   [e setBuffer:b_g_pairs offset:0 atIndex:3];
+                    [e setBytes:&gp length:sizeof(gp) atIndex:4]; [e setBuffer:b_g_tiles offset:0 atIndex:5];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(512, (t32 ? pso_moe_group32 : pso_moe_group).maxTotalThreadsPerThreadgroup), 1, 1)];
+                };
+                MoEProjParams swp{M, Lm.moe_gp.K, Lm.moe_gp.N, top_k, Lm.moe_gp.gs_shift, Lm.moe_gp.stride_w, Lm.moe_gp.stride_s};
+                MoEProjParams dnp{M, Lm.moe_dp.K, Lm.moe_dp.N, top_k, Lm.moe_dp.gs_shift, Lm.moe_dp.stride_w, Lm.moe_dp.stride_s};
+                const int tsz = t32 ? 32 : 16;
+                const NSUInteger max_tiles = NSUInteger((M * top_k + tsz - 1) / tsz + num_experts);
+                const NSUInteger tthr = t32 ? 128 : 64;
+                auto sw = [&](id<MTLComputeCommandEncoder> e) {
+                    set_pso(e, t32 ? pso_moe_sw_t32 : pso_moe_sw_t16);
+                    [e setBuffer:b_xn offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
+                    [e setBuffer:b_g_off offset:0 atIndex:2]; [e setBuffer:b_g_pairs offset:0 atIndex:3]; [e setBuffer:b_g_tiles offset:0 atIndex:4];
+                    [e setBuffer:Lm.moe_gp.w_buf offset:Lm.moe_gp.w atIndex:5]; [e setBuffer:Lm.moe_gp.s_buf offset:Lm.moe_gp.s atIndex:6]; [e setBuffer:Lm.moe_gp.b_buf offset:Lm.moe_gp.b atIndex:7];
+                    [e setBuffer:Lm.moe_up.w_buf offset:Lm.moe_up.w atIndex:8]; [e setBuffer:Lm.moe_up.s_buf offset:Lm.moe_up.s atIndex:9]; [e setBuffer:Lm.moe_up.b_buf offset:Lm.moe_up.b atIndex:10];
+                    [e setBuffer:b_moe_h offset:0 atIndex:11]; [e setBytes:&swp length:sizeof(swp) atIndex:12];
+                    [e dispatchThreadgroups:MTLSizeMake((Lm.moe_gp.N + 31) / 32, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(tthr, 1, 1)];
+                };
+                auto dn = [&](id<MTLComputeCommandEncoder> e) {
+                    set_pso(e, t32 ? pso_moe_dn_t32 : pso_moe_dn_t16);
+                    [e setBuffer:b_moe_h offset:0 atIndex:0]; [e setBuffer:b_g_cnt offset:0 atIndex:1];
+                    [e setBuffer:b_g_off offset:0 atIndex:2]; [e setBuffer:b_g_pairs offset:0 atIndex:3]; [e setBuffer:b_g_tiles offset:0 atIndex:4];
+                    [e setBuffer:Lm.moe_dp.w_buf offset:Lm.moe_dp.w atIndex:5]; [e setBuffer:Lm.moe_dp.s_buf offset:Lm.moe_dp.s atIndex:6]; [e setBuffer:Lm.moe_dp.b_buf offset:Lm.moe_dp.b atIndex:7];
+                    [e setBuffer:b_moe_out offset:0 atIndex:8]; [e setBytes:&dnp length:sizeof(dnp) atIndex:9];
+                    [e dispatchThreadgroups:MTLSizeMake((Lm.moe_dp.N + 31) / 32, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(tthr, 1, 1)];
+                };
+                const double fsw = 2.0 * 2.0 * double(M) * top_k * Lm.moe_gp.K * Lm.moe_gp.N;   // gate + up
+                const double fdn = 2.0 * double(M) * top_k * Lm.moe_dp.K * Lm.moe_dp.N;
+                printf("   ── MoE prefill (routing nyata layer terakhir, ubin %d) ──\n", tsz);
+                printf("   moe_group (1 TG)       %8.1f µs\n", tm(grp));
+                double us = tm(sw);
+                printf("   expert gate+up         %8.1f µs  %5.2f TFLOPS\n", us, fsw / (us * 1e6));
+                us = tm(dn);
+                printf("   expert down            %8.1f µs  %5.2f TFLOPS\n", us, fdn / (us * 1e6));
+                us = tm([&](id<MTLComputeCommandEncoder> e) { enc_swiglu(e, M, b_xn, Lm.sh_gp, Lm.sh_up, b_sh_h); });
+                printf("   shared gate+up         %8.1f µs  %5.2f TFLOPS\n", us, 4.0 * M * Lm.sh_gp.K * Lm.sh_gp.N / (us * 1e6));
+                us = tm([&](id<MTLComputeCommandEncoder> e) { enc_qmv(e, M, b_sh_h, Lm.sh_dp, b_sh_out, false); });
+                printf("   shared down            %8.1f µs  %5.2f TFLOPS\n", us, 2.0 * M * Lm.sh_dp.K * Lm.sh_dp.N / (us * 1e6));
+                us = tm([&](id<MTLComputeCommandEncoder> e) {
+                    TopKParams tp{M, num_experts, top_k};
+                    set_pso(e, pso_topk_f32);
+                    [e setBuffer:b_router_f offset:0 atIndex:0]; [e setBuffer:b_sh_gl offset:0 atIndex:1];
+                    [e setBuffer:b_top_ids offset:0 atIndex:2];  [e setBuffer:b_top_w offset:0 atIndex:3];
+                    [e setBuffer:b_sh_g offset:0 atIndex:4];     [e setBytes:&tp length:sizeof(tp) atIndex:5];
+                    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                });
+                printf("   topk (router f32)      %8.1f µs\n", us);
+                us = tm([&](id<MTLComputeCommandEncoder> e) {
+                    TopKParams cp{M, dim >> 2, top_k};
+                    set_pso(e, pso_combine);
+                    [e setBuffer:b_moe_out offset:0 atIndex:0]; [e setBuffer:b_top_w offset:0 atIndex:1];
+                    [e setBuffer:b_sh_out offset:0 atIndex:2];  [e setBuffer:b_sh_g offset:0 atIndex:3];
+                    [e setBuffer:b_hu offset:0 atIndex:4];      [e setBytes:&cp length:sizeof(cp) atIndex:5];
+                    [e dispatchThreads:MTLSizeMake(dim >> 2, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                });
+                printf("   combine                %8.1f µs\n", us);
+            }
             printf("   layer ffn utuh   %8.1f  (HC + MoE)\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_layer_ffn(e, M, 0); }));
         }
     }
