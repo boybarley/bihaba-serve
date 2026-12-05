@@ -2,7 +2,8 @@
 """Acuan VISION Qwen4 dari mlx-lm PR #2141 (qwen4_exp) — format sama dengan scripts/acuan_vision.py (mlx-vlm, Qwen3.5),
 sehingga scripts/cek_vision_gen.py dan scripts/cek_vision.py dipakai tanpa perubahan.
 
-  ~/q4-env/bin/python scripts/acuan_vision_q4.py ~/models/Qwen4-35B-A3B-4bit [--f32] [--n 48]
+  ~/q4-env/bin/python scripts/acuan_vision_q4.py ~/models/Qwen4-35B-A3B-4bit [--f32] [--n 48] [--bench]
+    --bench: bf16 hangat, 3 percobaan (ViT / prefill / decode terpisah) untuk banding kecepatan; tidak menulis acuan
     --f32: skala/bias & aktivasi float32 (rujukan presisi tinggi; mlx-lm bf16 menyimpang dari f32 sesudah ±8 token)
 
 Keluaran di ~/bihaba-acuan/vision/<nama-model>/: ref.json (input_ids dengan token pad gambar sudah diperluas, grid_thw,
@@ -22,6 +23,8 @@ import numpy as np
 def main() -> int:
     args = sys.argv[1:]
     f32 = "--f32" in args
+    bench = "--bench" in args
+    args = [a for a in args if a != "--bench"]
     n = 48
     if "--n" in args:
         i = args.index("--n"); n = int(args[i + 1]); del args[i:i + 2]
@@ -66,8 +69,32 @@ def main() -> int:
     tower = model.model.vision_tower
     vit = tower(pv.astype(mx.float32) if f32 else pv)
     mx.eval(vit)
-    np.asarray(vit.astype(mx.float32)).tofile(out / "vit_out.f32")
+    if not bench:
+        np.asarray(vit.astype(mx.float32)).tofile(out / "vit_out.f32")
     print("vit_out", vit.shape, "| grid_thw", grid, "| prompt", len(ids), "token")
+
+    if bench:
+        eos = set(getattr(tok, "eos_token_ids", None) or [tok.eos_token_id])
+        for trial in range(4):  # percobaan 0 = pemanasan (page-in bobot, kompilasi kernel)
+            ta = time.perf_counter()
+            v = tower(pv); mx.eval(v)
+            tb = time.perf_counter()
+            h = model.embed_inputs(mx.array(ids)[None], pixel_values=[pv]); mx.eval(h)
+            tc = time.perf_counter()
+            cache = make_prompt_cache(model)
+            lg = model(mx.array(ids)[None], cache=cache, input_embeddings=h)[:, -1, :]; mx.eval(lg)
+            td = time.perf_counter()
+            k = 0
+            for _ in range(n - 1):
+                t = int(mx.argmax(lg.astype(mx.float32), axis=-1).item())
+                if t in eos:
+                    break
+                lg = model(mx.array([[t]]), cache=cache)[:, -1, :]; mx.eval(lg); k += 1
+            te = time.perf_counter()
+            tag = "pemanasan" if trial == 0 else f"percobaan {trial}"
+            print(f"mlx-lm bf16 {tag}: ViT {1e3 * (tb - ta):.0f} ms | embed_inputs (ViT+embed) {1e3 * (tc - tb):.0f} ms | "
+                  f"prefill LLM {1e3 * (td - tc):.0f} ms ({len(ids) / (td - tc):.0f} tok/s) | decode {k / max(te - td, 1e-9):.1f} tok/s")
+        return 0
 
     t0 = time.perf_counter()
     h = model.embed_inputs(mx.array(ids)[None], pixel_values=[pv])

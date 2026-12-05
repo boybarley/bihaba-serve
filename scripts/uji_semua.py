@@ -177,8 +177,8 @@ def main() -> int:
         ok = sama and cos_ok
         gagal += 0 if ok else 1
         info = next((l for l in out.splitlines() if l.startswith("▸ vision-gen:")), "")
-        m_ = re.search(r"ViT (\d+) ms \| prefill (\d+) ms \| decode ([\d.]+) tok/s", info)
-        ket = (f"cos {m_cos.group(1) if m_cos else '?'}, ViT {m_.group(1)} ms, decode {m_.group(3)}, mlx-vlm {'=' if mlx_sama else '≠'}"
+        m_ = re.search(r"ViT (\d+) ms \| prefill (\d+) ms.*?\| decode ([\d.]+) tok/s", info)
+        ket = (f"cos {m_cos.group(1) if m_cos else '?'}, ViT {m_.group(1)} ms, pf {m_.group(2)} ms, decode {m_.group(3)}, mlx-vlm {'=' if mlx_sama else '≠'}"
                if m_ else "(lihat log_vision.txt)")
         baris.append(("vision (9B + gambar)", "-", "-", kol, ket, "LULUS" if ok else "GAGAL"))
 

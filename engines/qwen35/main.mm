@@ -4029,6 +4029,11 @@ int main(int argc, char** argv) {
             int pos = 0; int32_t t = 0;
             auto ta = std::chrono::high_resolution_clock::now();
             eng.prefill_range(ids, 0, ids.size(), pos, true, false, &t, nullptr, nullptr);
+            const double pms_cold = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
+            // prefill kedua (warm): memisahkan biaya pemakaian pertama (page-in bobot) dari kecepatan kernel
+            eng.reset_states(); pos = 0;
+            ta = std::chrono::high_resolution_clock::now();
+            eng.prefill_range(ids, 0, ids.size(), pos, true, false, &t, nullptr, nullptr);
             const double pms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
             std::vector<int32_t> out{t};
             auto tb = std::chrono::high_resolution_clock::now();
@@ -4038,8 +4043,8 @@ int main(int argc, char** argv) {
                 out.push_back(t);
             }
             const double dms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tb).count();
-            printf("▸ vision-gen: prompt %zu token (gambar %d token mulai %d, delta %d) | ViT %.0f ms | prefill %.0f ms | decode %.1f tok/s\n",
-                   ids.size(), count, start, eng.vis.delta, gms, pms, out.size() > 1 ? 1000.0 * double(out.size() - 1) / dms : 0.0);
+            printf("▸ vision-gen: prompt %zu token (gambar %d token mulai %d, delta %d) | ViT %.0f ms | prefill %.0f ms (%.0f tok/s; cold %.0f ms) | decode %.1f tok/s\n",
+                   ids.size(), count, start, eng.vis.delta, gms, pms, 1000.0 * double(ids.size()) / std::max(pms, 0.01), pms_cold, out.size() > 1 ? 1000.0 * double(out.size() - 1) / dms : 0.0);
             printf("▸ vision-gen ids:");
             for (int32_t v : out) printf(" %d", v);
             printf("\n");
