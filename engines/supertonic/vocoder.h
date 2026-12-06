@@ -134,7 +134,9 @@ struct StVocoder {
     id<MTLCommandQueue> queue = nil;
     std::string err;
     double load_ms = 0.0;
-    bool f32 = false;   // jalur presisi: aktivasi & bobot GEMM float32 (st_gemm_f32); set sebelum load()
+    // bawaan f32: identik dengan ONNX (cos 1.000000, SNR 87.5 dB, 212× real-time); half: cos 0.999809, SNR 34.2 dB,
+    // 516× real-time. Vocoder dipanggil sekali per ucapan, jadi presisi dipilih. Set sebelum load().
+    bool f32 = true;
     id<MTLComputePipelineState> pso_gf = nil, pso_g0 = nil, pso_g2 = nil, pso_col = nil, pso_dwln = nil, pso_resg = nil, pso_prelu = nil;
     float scale = 1.0f, prelu_a = 0.25f;
     float lmean[LD] = {}, lstd[LD] = {};
