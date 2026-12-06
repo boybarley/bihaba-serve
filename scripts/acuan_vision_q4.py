@@ -5,6 +5,8 @@ sehingga scripts/cek_vision_gen.py dan scripts/cek_vision.py dipakai tanpa perub
   ~/q4-env/bin/python scripts/acuan_vision_q4.py ~/models/Qwen4-35B-A3B-4bit [--f32] [--n 48] [--bench]
     --bench: bf16 hangat, 3 percobaan (ViT / prefill / decode terpisah) untuk banding kecepatan; tidak menulis acuan
     --f32: skala/bias & aktivasi float32 (rujukan presisi tinggi; mlx-lm bf16 menyimpang dari f32 sesudah ±8 token)
+    --panjang N: gambar di awal, lalu dokumen catatan ±N token, lalu pertanyaan tentang gambar → indexer QSA (> 2048)
+                 harus memilih blok token gambar dengan posisi MRoPE. Acuan ke ~/bihaba-acuan/vision/<model>-panjang<N>/
 
 Keluaran di ~/bihaba-acuan/vision/<nama-model>/: ref.json (input_ids dengan token pad gambar sudah diperluas, grid_thw,
 greedy_text/ids), vit_out.f32 (keluaran vision tower + merger, float32). Gambar uji: ~/bihaba-acuan/vision/uji.png
@@ -26,6 +28,9 @@ def main() -> int:
     bench = "--bench" in args
     args = [a for a in args if a != "--bench"]
     n = 48
+    panjang = 0
+    if "--panjang" in args:
+        i = args.index("--panjang"); panjang = int(args[i + 1]); del args[i:i + 2]
     if "--n" in args:
         i = args.index("--n"); n = int(args[i + 1]); del args[i:i + 2]
     args = [a for a in args if a != "--f32"]
@@ -33,7 +38,7 @@ def main() -> int:
         print(__doc__)
         return 1
     mdir = Path(args[0]).expanduser()
-    out = Path.home() / "bihaba-acuan" / "vision" / mdir.name
+    out = Path.home() / "bihaba-acuan" / "vision" / (mdir.name + (f"-panjang{panjang}" if panjang else ""))
     out.mkdir(parents=True, exist_ok=True)
     img_path = Path.home() / "bihaba-acuan" / "vision" / "uji.png"
     if not img_path.exists():
@@ -54,6 +59,21 @@ def main() -> int:
     proc = Processor.from_config(cfg)
     question = "Describe this image in one short paragraph."
     content = "<|vision_start|>" + Processor.image_token + "<|vision_end|>" + question
+    if panjang:   # dokumen pengisi (generator sama dengan cek_qwen4.py --panjang), pertanyaan gambar di akhir
+        import random
+        rng = random.Random(7)
+        suku = ["ka", "ri", "mo", "ta", "lu", "se", "pa", "no", "di", "ga", "ve", "zu"]
+        kota = ["Ambon", "Medan", "Kupang", "Sorong", "Padang", "Manado", "Jambi", "Palu", "Tegal", "Bima"]
+        bagian, i = [], 0
+        while len(tok.encode(" ".join(bagian))) < panjang:
+            kode = "".join(rng.choice(suku) for _ in range(3)) + str(rng.randint(10, 99))
+            bagian.append(f"Catatan {i + 1}: tim di {rng.choice(kota)} menyimpan arsip nomor {rng.randint(100, 999)} "
+                          f"dengan kode akses {kode}; arsip ini diperiksa setiap {rng.randint(2, 9)} minggu sekali.")
+            i += 1
+        question = ("Ignore the notes above. Describe the image at the very beginning of this message in one short "
+                    "paragraph, including any text written in it.")
+        content = ("<|vision_start|>" + Processor.image_token + "<|vision_end|>\n\n" + " ".join(bagian)
+                   + "\n\n" + question)
     msgs = [{"role": "user", "content": content}]
     try:
         text = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, enable_thinking=False)
