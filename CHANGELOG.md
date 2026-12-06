@@ -4,6 +4,7 @@
 ### Supertonic 3 adapter (ONNX bridge)
 - `--tts-model ~/models/supertonic-3` picks the adapter from the folder (`onnx/vector_estimator.onnx` + `vocoder.onnx`). Supertonic 3 (99M parameters, 31 languages including Indonesian, flow matching + vocoder) runs through its official SDK in a worker process in a separate Python env (`--tts-python`, default `~/tts-env/bin/python`), with NDJSON over stdin/stdout like the engines. The server core keeps no dependency; onnxruntime and `supertonic` live only in the worker env. One failed request does not stop the worker.
 - This is a bridge: it gives Supertonic speech through the same `/v1/audio/speech` now, and it is the correctness reference for the native Metal port. The graph is small and standard (text encoder 9.0M, duration predictor 0.9M, flow-matching vector estimator 64.0M run for several steps, vocoder 25.3M; Conv1d, LayerNorm, GELU, attention), measured at 6.35 s of audio in 1.81 s on the CPU through ONNX.
+- Measured: 5.8 s of Indonesian speech in 1.29 s (4.5× real time, 44.1 kHz) from the CLI; through the server, the speech transcribed back by our own STT gave the same sentence, except the Acehnese place name "Ulee Lheue" heard as "Uli Loe".
 - The model weights are under BigScience Open RAIL-M (use restrictions such as no impersonation); bihaba does not bundle them.
 
 ### Text-to-speech slot: `/v1/audio/speech`, `/v1/audio/voices`, adapter interface

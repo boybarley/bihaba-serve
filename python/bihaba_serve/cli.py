@@ -164,7 +164,7 @@ def main() -> None:
     p_tr.add_argument("--json", action="store_true", help="keluaran JSON (teks, bahasa, durasi, statistik)")
 
     p_sp = sub.add_parser("speak", help="Text-to-speech ke file audio")
-    p_sp.add_argument("text", help="teks (atau @file.txt)")
+    p_sp.add_argument("text", nargs="?", default=None, help="teks (atau @file.txt)")
     p_sp.add_argument("--tts-model", default="system", help="'system' (suara macOS) atau folder model")
     p_sp.add_argument("--voice", default=None)
     p_sp.add_argument("--tts-python", default=None, help="Python pekerja adapter ONNX (default ~/tts-env/bin/python)")
@@ -227,6 +227,9 @@ def main() -> None:
                     print(f"  {v['id']:<32} {v['locale']}")
                 svc.close()
                 return
+            if not args.text:
+                svc.close()
+                sys.exit("✗ teks wajib (atau pakai --voices)")
             text = Path(args.text[1:]).expanduser().read_text() if args.text.startswith("@") else args.text
             fmt = Path(args.out).suffix.lstrip(".").lower() or "wav"
             body, info = svc.speech(text, args.voice, args.language, args.speed, fmt)
