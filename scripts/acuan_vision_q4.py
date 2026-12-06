@@ -7,6 +7,9 @@ sehingga scripts/cek_vision_gen.py dan scripts/cek_vision.py dipakai tanpa perub
     --f32: skala/bias & aktivasi float32 (rujukan presisi tinggi; mlx-lm bf16 menyimpang dari f32 sesudah ±8 token)
     --panjang N: gambar di awal, lalu dokumen catatan ±N token, lalu pertanyaan tentang gambar → indexer QSA (> 2048)
                  harus memilih blok token gambar dengan posisi MRoPE. Acuan ke ~/bihaba-acuan/vision/<model>-panjang<N>/
+    --paksa "ID ID ...": teacher forcing — token keluaran bihaba diumpankan ke mlx-lm; tiap langkah dicek apakah token
+                 bihaba = argmax mlx-lm dan berapa selisih logitnya (beda karena hampir seri vs beda karena salah).
+                 Tidak menulis acuan. Pakai bersama --f32 (dan --panjang N bila acuan panjang).
 
 Keluaran di ~/bihaba-acuan/vision/<nama-model>/: ref.json (input_ids dengan token pad gambar sudah diperluas, grid_thw,
 greedy_text/ids), vit_out.f32 (keluaran vision tower + merger, float32). Gambar uji: ~/bihaba-acuan/vision/uji.png
@@ -29,6 +32,9 @@ def main() -> int:
     args = [a for a in args if a != "--bench"]
     n = 48
     panjang = 0
+    paksa = None
+    if "--paksa" in args:
+        i = args.index("--paksa"); paksa = [int(x) for x in args[i + 1].split()]; del args[i:i + 2]
     if "--panjang" in args:
         i = args.index("--panjang"); panjang = int(args[i + 1]); del args[i:i + 2]
     if "--n" in args:
@@ -114,6 +120,28 @@ def main() -> int:
             tag = "pemanasan" if trial == 0 else f"percobaan {trial}"
             print(f"mlx-lm bf16 {tag}: ViT {1e3 * (tb - ta):.0f} ms | embed_inputs (ViT+embed) {1e3 * (tc - tb):.0f} ms | "
                   f"prefill LLM {1e3 * (td - tc):.0f} ms ({len(ids) / (td - tc):.0f} tok/s) | decode {k / max(te - td, 1e-9):.1f} tok/s")
+        return 0
+
+    if paksa:
+        h = model.embed_inputs(mx.array(ids)[None], pixel_values=[pv])
+        cache = make_prompt_cache(model)
+        lg = model(mx.array(ids)[None], cache=cache, input_embeddings=h)[:, -1, :]
+        setuju, beda = 0, []
+        for k, t in enumerate(paksa):
+            v = lg.astype(mx.float32)[0]
+            o = mx.argsort(-v)[:2]; mx.eval(o, v)
+            a0, a1 = int(o[0]), int(o[1])
+            if t == a0:
+                setuju += 1
+            else:
+                gap = float(v[a0]) - float(v[t])
+                rank = int(mx.sum(v > v[t]).item())
+                beda.append(gap)
+                print(f"  langkah {k:2d}: bihaba {t} {tok.decode([t])!r} (peringkat {rank + 1}) vs mlx {a0} {tok.decode([a0])!r} "
+                      f"| selisih logit {gap:.3f} (top1−top2 mlx {float(v[a0]) - float(v[a1]):.3f})")
+            lg = model(mx.array([[t]]), cache=cache)[:, -1, :]
+        print(f"teacher forcing: {setuju}/{len(paksa)} token bihaba = argmax mlx-lm{' f32' if f32 else ''}"
+              + (f" | selisih logit di langkah beda: maks {max(beda):.3f}, rata-rata {sum(beda) / len(beda):.3f}" if beda else ""))
         return 0
 
     t0 = time.perf_counter()
