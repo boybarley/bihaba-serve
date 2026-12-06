@@ -12,13 +12,16 @@ ronde terbaik dari --ronde.
 from __future__ import annotations
 
 import argparse
+import json
 import statistics
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "python"))
-from bihaba_serve.daemon import EngineDaemon  # noqa: E402
+from bihaba_serve.daemon import EngineDaemon, default_prefill_chunk, engine_env, find_engine_binary  # noqa: E402
 from bihaba_serve.detector import detect_model  # noqa: E402
 
 TEKS = ("Pelabuhan Ulee Lheue di Banda Aceh menjadi titik penyeberangan utama menuju Pulau Weh. Setiap hari, kapal "
@@ -69,8 +72,40 @@ def jalankan(d: EngineDaemon, msgs: list[dict], n: int) -> tuple[str, dict]:
         elif "error" in ev:
             raise RuntimeError(ev["error"])
         elif ev.get("done"):
-            st = ev.get("stats", {})
+            st = dict(ev.get("stats", {}))
+            st["raw_ids"] = list(ev.get("raw_ids") or [])
     return "".join(text), st
+
+
+def diagnosa(info, d_tok, msgs, g_ids, s_ids, top_k: int, nama: str) -> str:
+    """Titik cabang pertama greedy vs spekulatif, lalu top-5 logit greedy (decode M=1) di titik itu lewat --ids-gen."""
+    k = next((i for i, (a, b) in enumerate(zip(g_ids, s_ids)) if a != b), min(len(g_ids), len(s_ids)))
+    prompt, _ = d_tok.format_chat_with_prefix(msgs, enable_thinking=False)
+    binp = find_engine_binary(info.engine, REPO)
+    with tempfile.TemporaryDirectory() as td:
+        pf, t5 = Path(td) / "ids.txt", Path(td) / "top5.txt"
+        pf.write_text(" ".join(map(str, prompt)))
+        cmd = [str(binp), str(info.path), "--ids-gen", str(pf), str(k + 1), str(t5),
+               "--prefill-chunk", str(default_prefill_chunk(info)), "--max-seq", "8192"]
+        if top_k:
+            cmd += ["--top-k", str(top_k)]
+        out = subprocess.run(cmd, capture_output=True, text=True, env=engine_env(binp)).stdout
+        rows = t5.read_text().splitlines() if t5.exists() else []
+    ids_line = next((l for l in out.splitlines() if l.startswith("▸ ids-gen ids:")), "")
+    gen = [int(x) for x in ids_line.split(":", 1)[1].split()] if ids_line else []
+    sama = sum(1 for a, b in zip(gen, g_ids[:k + 1]) if a == b)
+    if len(rows) <= k:
+        return f"cabang di token {k}; top-5 tidak terbaca (ids-gen: {len(rows)} baris)"
+    f = rows[k].split()
+    top = [(int(f[2 * j]), float(f[2 * j + 1])) for j in range(5)]
+    sid = s_ids[k] if k < len(s_ids) else None
+    rank = next((j + 1 for j, (t, _) in enumerate(top) if t == sid), None)
+    gap = top[0][1] - (dict(top).get(sid, float("nan")))
+    Path(f"/tmp/spek_beda_{info.name}_{nama}.json").write_text(json.dumps(
+        {"prompt": prompt, "greedy": g_ids, "spek": s_ids, "cabang": k, "top5": top}))
+    return (f"cabang di token {k}: greedy {g_ids[k]} vs spek {sid} | ids-gen ulang greedy {sama}/{k + 1} sama | "
+            f"top-5 M=1: " + ", ".join(f"{t}:{v:.3f}" for t, v in top)
+            + (f" | spek = peringkat {rank}, selisih logit {gap:.3f}" if rank else " | spek di luar top-5 (BUG?)"))
 
 
 def main() -> int:
@@ -83,10 +118,11 @@ def main() -> int:
     for mp in a.models:
         info = detect_model(mp)
         print(f"\n■ {info.name}  ({a.n} token per jawaban, ronde terbaik dari {a.ronde})")
-        hasil = {}
+        hasil, tok = {}, None
         for spec in (0, 7):
             d = EngineDaemon(info, REPO, session_cache=False, top_k_moe=a.top_k, max_spec=spec, max_seq=8192,
                              default_temp=0.0)
+            tok = d.tok
             try:
                 jalankan(d, PROMPTS[1][1], 32)   # pemanasan
                 for nama, msgs in PROMPTS:
@@ -109,6 +145,10 @@ def main() -> int:
             print(f"   {nama:<12} {g:8.1f} {s:8.1f} {r:5.2f}× {ss.get('tok_per_step') or 0:12.2f} "
                   f"{(100.0 * acc / prop) if prop else 0:8.0f}%  {'identik ✓' if tg == ts else 'BERBEDA ✗'}")
         print(f"   median kali: {statistics.median(rasio):.2f}× | rentang {min(rasio):.2f}–{max(rasio):.2f}×")
+        for nama, msgs in PROMPTS:
+            (tg, sg), (ts, ss) = hasil[(nama, 0)], hasil[(nama, 7)]
+            if tg != ts:
+                print(f"   ▸ diagnosis {nama}: " + diagnosa(info, tok, msgs, sg["raw_ids"], ss["raw_ids"], a.top_k, nama))
     return 0
 
 
