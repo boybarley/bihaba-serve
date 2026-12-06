@@ -4,7 +4,7 @@
 
 **Zero-dependency native Apple Metal LLM inference engine and OpenAI-compatible server for Apple Silicon.**
 
-*Direct `.safetensors` `mmap()` · 256-expert MoE · lossless speculative decoding · baked GPU prefix states*
+*Direct `.safetensors` `mmap()` · 256-expert MoE · n-gram speculative decoding · baked GPU prefix states*
 
 <p>
   <a href="https://github.com/boybarley/bihaba-serve/releases"><img src="https://img.shields.io/github/v/tag/boybarley/bihaba-serve?label=version&color=111111&style=flat-square" alt="Version"></a>
@@ -70,7 +70,7 @@ Qwen4 is a new architecture: 4-stream hyper-connections around every layer, per-
 | 8192 tokens | Decode @8k | **62.1** (61.9–62.1) | 38.0 (37.9–38.0) | **+63.6%** |
 | | Prefill 8k | **587** (586–588) | 520 (520–520) | **+12.9%** |
 
-Correctness is checked against mlx-lm in float32, not bf16: mlx-lm's own bf16 output drifts from float32 after about 8 tokens. Lossless speculative decoding reaches 159–162 tok/s on the synthetic `bench` prompt.
+Correctness is checked against mlx-lm in float32, not bf16: mlx-lm's own bf16 output drifts from float32 after about 8 tokens. Speculative decoding reaches 159–162 tok/s on the synthetic `bench` prompt; on everyday text it is about 1.0× (see the footnote below).
 
 With an image (448×448 test image, 196 image tokens, 229-token prompt, warm runs; mlx-lm bf16 measured with `scripts/acuan_vision_q4.py --bench`, 3 trials):
 
@@ -110,7 +110,7 @@ Every build is gated by this suite: greedy output, prefill correctness and chat 
 | Qwen4 MoE | Qwen4-35B-A3B (4-bit) | 73 | 523 | 158 |
 | Vision | Qwythos-9B + test image | 58 | ViT 177 ms | – |
 
-¹ `bench` uses a synthetic repeating prompt, the best case for n-gram drafting. On real chat and code the speedup is typically 1.2–2× (81–97 tok/s against 46 tok/s greedy was measured on real 9B Web Console replies), and about 1× on free-form prose. Speculation is lossless: the output is identical to greedy.
+¹ `bench` uses a synthetic repeating prompt, the best case for n-gram drafting. On everyday single replies, measured with [`scripts/spek_nyata.py`](scripts/spek_nyata.py) (prose, chat, code, rewriting a given text, JSON extraction, a two-turn code revision; 256 tokens each), the gain is small: median 1.00× on Qwen4 and 1.02× on 9B, at most 1.09×. It helps most when the reply copies from the context (rewriting reaches 1.45 tokens per step on 9B). Every accepted token is the greedy choice of the verification step, but the verification kernels are not bit-identical to the decode kernels, so at near-ties the text can branch from plain greedy: 5 of 12 replies did, always to a token in the top 3, with logit gaps of 0.000–0.41 (two were exact ties).
 
 Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in the [CHANGELOG](CHANGELOG.md#historical-benchmarks-v11v15-era-apple-m1-max-64-gb).
 
@@ -121,9 +121,9 @@ Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in th
 - **Image input (Qwen3.5 vision).** The Qwen3-VL vision encoder runs natively in Metal, with no Python image stack. Images are decoded with ImageIO, and the encoder uses 128×64-token FP16 GEMM tiles and a fused attention kernel that does softmax in registers, so there is no N×N score matrix. Image embeddings and multimodal RoPE (MRoPE) go into the decoder. Follow-up turns in an image conversation reuse the GPU state instead of re-reading the whole history. Images are sent as OpenAI `image_url` data URLs, or attached in the Web Console (button, paste or drag-and-drop).
 - **Long-context prefill.** Prompt attention uses a causal flash kernel with hardware MMA and softmax in registers. It is on by default for dense models once the context reaches 2048 tokens. With 8k tokens of history, prefilling 512 more tokens on 9B goes from 2.9 s to 2.0 s.
 - **Multi-conversation session cache.** The server remembers the exact tokens of the last 8 conversations, and the engine keeps their GPU state as end-of-turn snapshots, within a 2 GB budget by default (`BIHABA_CKPT_MB`). Switching tabs, or two users taking turns, no longer re-prefills the history: a 3.8k-token conversation resumes with a 236 ms prefill instead of a full one (14.8 s from scratch).
-- **Lossless speculative decoding.** N-gram drafting with up to 7 draft tokens. For Qwen3.5, the FP32 DeltaNet state is read once, draft tokens are stepped in GPU registers, and only accepted tokens are committed (`=greedy 128/128`).
+- **Speculative decoding.** N-gram drafting with up to 7 draft tokens, verified by the model, so every emitted token is the model's greedy (or sampled) choice. For Qwen3.5, the FP32 DeltaNet state is read once, draft tokens are stepped in GPU registers, and only accepted tokens are committed. On the synthetic bench the output equals plain greedy (`=greedy 128/128`); on real text it can branch at near-ties (see the benchmark footnote).
 - **Baked prefix state (`.tstate`).** Shared system prompts are snapshotted in GPU RAM, and can be baked to disk (`bihaba-serve bake`, `POST /v1/state/bake`). On the 35B-A3B MoE, multi-user TTFT drops from about 1.3 s to about 62 ms.
-- **Exact sampling.** GPU top-64 with CPU fallback, plus `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed` and `stop`, all compatible with lossless speculation.
+- **Exact sampling.** GPU top-64 with CPU fallback, plus `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed` and `stop`, all compatible with speculation.
 - **OpenAI-compatible server and Web Console.** `/v1/chat/completions` (SSE streaming), `/v1/models`, `/v1/state/bake`, `/health`, multi-model hot-swap, and a built-in Web UI with live telemetry.
 - **Secure by default.** Binds `127.0.0.1`, Bearer `--api-key`, 16 MB request limit, CORS only with `--cors`, and HTTP baking confined to `--state-dir`.
 
@@ -230,7 +230,7 @@ The engines talk to the Python control plane through a single NDJSON stdin/stdou
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
-- **v1.8.5 (in development):** Qwen4-35B-A3B support (text, long context with the QSA indexer, lossless speculation, image input), ahead of mlx-lm PR #2141 by 64–75% in decode and 13–16% in prefill at 512 and 8k tokens. Hybrid MoE prefill: experts with few tokens use a SIMD-dot kernel next to the MMA tiles (Qwen3.6 MoE prefill 719 → 769 tok/s, Qwen4 image prompt 601 → 542 ms). The runtime is now named Bihaba-Metal, and the unused single-file `.taalas2` format is removed.
+- **v1.8.5 (in development):** Qwen4-35B-A3B support (text, long context with the QSA indexer, speculation, image input), ahead of mlx-lm PR #2141 by 64–75% in decode and 13–16% in prefill at 512 and 8k tokens. Hybrid MoE prefill: experts with few tokens use a SIMD-dot kernel next to the MMA tiles (Qwen3.6 MoE prefill 719 → 769 tok/s, Qwen4 image prompt 601 → 542 ms). The runtime is now named Bihaba-Metal, and the unused single-file `.taalas2` format is removed.
 - **v1.8.4:** leads mlx-lm in all 20 cells (5 models × decode/prefill × 512 and 8k tokens, no overlapping ranges) and mlx-vlm on image conversations. Pipelined greedy decode in the transformer engine (0.3B +22%, 1.7B +6.6%). Two-stage argmax and top-64 sampling instead of a one-core vocabulary scan (9B decode 57.4 → 58.5). Flash prefill for every chunk, plus a wider head-dim-64 tile (0.3B prefill +31% at 512 and +9% at 8k). Cheaper speculative verification (2-row step 1.93× → 1.55× a decode step). 2048-token prefill chunks for the 9B. Output is identical to v1.8.3 in the test suite.
 - **v1.8.3:** the vision encoder is now faster than mlx-vlm: 448² 180 vs 191 ms, 1024×768 751 vs 811 ms. Its GEMM uses 64×64 tiles with a K step of 16 and 6 KB of threadgroup memory, and is bit-identical to the old kernel. Benchmarks are steadier: decode is the best of 3 runs.
 - **v1.8.2:** leads or ties mlx-lm on all 8 cells at an 8k-token context:
