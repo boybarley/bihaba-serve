@@ -611,7 +611,7 @@ class ModelPool:
         with self.tts_lock:
             if self.tts is None and self.tts_spec:
                 print(f"▸ Memuat text-to-speech {self.tts_spec} ...", flush=True)
-                self.tts = TtsService(self.tts_spec)
+                self.tts = TtsService(self.tts_spec, getattr(self, "tts_python", None))
             if self.tts is not None:
                 self.tts.last_used = time.time()
             return self.tts

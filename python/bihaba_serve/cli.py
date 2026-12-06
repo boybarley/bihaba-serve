@@ -97,6 +97,8 @@ def main() -> None:
                        help="Model speech-to-text (Qwen3-ASR) untuk /v1/audio/transcriptions; dimuat saat dipakai pertama")
     p_srv.add_argument("--tts-model", default=None,
                        help="Text-to-speech untuk /v1/audio/speech: 'system' (suara macOS) atau folder model")
+    p_srv.add_argument("--tts-python", default=None,
+                       help="Python pekerja untuk adapter TTS ONNX (default ~/tts-env/bin/python)")
     p_srv.add_argument("--idle-unload-min", type=float, default=15.0,
                        help="Lepas model opsional (STT) setelah sekian menit tanpa permintaan (0 = tidak pernah)")
     p_srv.add_argument("--mem-budget-gb", type=float, default=0.0,
@@ -165,6 +167,7 @@ def main() -> None:
     p_sp.add_argument("text", help="teks (atau @file.txt)")
     p_sp.add_argument("--tts-model", default="system", help="'system' (suara macOS) atau folder model")
     p_sp.add_argument("--voice", default=None)
+    p_sp.add_argument("--tts-python", default=None, help="Python pekerja adapter ONNX (default ~/tts-env/bin/python)")
     p_sp.add_argument("--language", default=None, help="mis. id, en")
     p_sp.add_argument("--speed", type=float, default=1.0)
     p_sp.add_argument("-o", "--out", default="speech.wav", help="wav, flac, aac, atau pcm (dari ekstensi)")
@@ -218,16 +221,18 @@ def main() -> None:
     if args.cmd == "speak":
         from .tts import TtsError, TtsService
         try:
-            svc = TtsService(args.tts_model)
+            svc = TtsService(args.tts_model, args.tts_python)
             if args.voices:
                 for v in svc.backend.voices():
                     print(f"  {v['id']:<32} {v['locale']}")
+                svc.close()
                 return
             text = Path(args.text[1:]).expanduser().read_text() if args.text.startswith("@") else args.text
             fmt = Path(args.out).suffix.lstrip(".").lower() or "wav"
             body, info = svc.speech(text, args.voice, args.language, args.speed, fmt)
         except TtsError as exc:
             sys.exit(f"✗ {exc}")
+        svc.close()
         Path(args.out).write_bytes(body)
         print(f"✓ {args.out}: {info['duration']:.1f} s audio dalam {info['synth_ms'] / 1000:.2f} s "
               f"({info['rtf']}× real-time, {info['sample_rate']} Hz)")
@@ -295,6 +300,7 @@ def main() -> None:
             session_cache=(False if args.no_session_cache else (True if args.session_cache else None)),
         )
         pool.asr_max_seq = args.asr_max_seq
+        pool.tts_python = args.tts_python
         pool.idle_unload_s = max(0.0, args.idle_unload_min) * 60
         if args.mem_budget_gb > 0:
             pool.mem_budget = int(args.mem_budget_gb * 2**30)

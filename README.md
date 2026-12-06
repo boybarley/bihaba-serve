@@ -250,7 +250,7 @@ curl -s http://127.0.0.1:8090/v1/audio/speech -H 'Content-Type: application/json
 curl -s http://127.0.0.1:8090/v1/audio/voices                      # voices of the active adapter
 bihaba-serve speak "Selamat pagi." --language id -o pagi.wav      # without a server
 ```
-`--tts-model system` uses the voices built into macOS (Indonesian included). Native model adapters (Supertonic 3 first) plug into the same API, so clients do not change when the model does.
+`--tts-model system` uses the voices built into macOS (Indonesian included). `--tts-model ~/models/supertonic-3` uses Supertonic 3 (31 languages, Indonesian included) through its official ONNX SDK in a separate Python env, created once with `python3 -m venv ~/tts-env && ~/tts-env/bin/pip install supertonic` (weights: BigScience Open RAIL-M, downloaded by the user). A native Metal port of Supertonic is in progress; it will plug into the same API, so clients do not change when the backend does.
 
 **Slots and memory.** The chat model is always loaded; the speech-to-text model is loaded on first use and released after `--idle-unload-min` minutes idle (default 15; never while a live session is open). Before loading, the server checks the model sizes against `--mem-budget-gb` (default 75% of RAM). `GET /v1/services` shows each slot; `POST /v1/services` with `{"slot":"stt","action":"load"}` or `"unload"` controls it.
 

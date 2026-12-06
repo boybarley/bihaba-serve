@@ -10,6 +10,8 @@ termasuk bahasa Indonesia (Damayanti). Ia menguji kontrak ujung ke ujung dan mem
 from __future__ import annotations
 
 import io
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -110,14 +112,81 @@ class SystemSayBackend(TtsBackend):
         return pcm
 
 
-def make_backend(spec: str) -> TtsBackend:
-    """`--tts-model`: "system" atau folder model (adapter dipilih dari config.json; menyusul)."""
+# ── adapter "supertonic-onnx": Supertonic 3 lewat SDK resmi di proses pekerja (env Python terpisah) ──
+# Jembatan sampai port Metal native selesai, sekaligus acuan kebenarannya. Inti server tetap tanpa dependensi:
+# onnxruntime/supertonic hanya ada di env pekerja (--tts-python, default ~/tts-env/bin/python).
+class SupertonicOnnxBackend(TtsBackend):
+    name = "supertonic"
+    family = "flow-matching (ONNX, pekerja)"
+    sample_rate = 44100
+
+    def __init__(self, model_dir: Path, python: str | None = None):
+        py = python or os.environ.get("BIHABA_TTS_PYTHON") or str(Path.home() / "tts-env" / "bin" / "python")
+        if not Path(py).exists():
+            raise TtsError(f"adapter Supertonic butuh Python dengan paket supertonic ({py} tidak ada). Buat sekali:\n"
+                           "  python3 -m venv ~/tts-env && ~/tts-env/bin/pip install supertonic")
+        worker = Path(__file__).with_name("tts_worker_supertonic.py")
+        self.model_dir = model_dir
+        self.proc = subprocess.Popen([py, "-I", str(worker), str(model_dir)], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        first = self.proc.stdout.readline()
+        try:
+            meta = json.loads(first)
+        except ValueError:
+            err = self.proc.stderr.read()[-800:] if self.proc.poll() is not None else first
+            self.close()
+            raise TtsError(f"pekerja Supertonic gagal start: {err.strip()}")
+        self._voices = [{"id": v, "language": "multi", "locale": "multi"} for v in meta.get("voices", [])]
+        self.languages = meta.get("languages", [])
+
+    def voices(self) -> list[dict]:
+        return self._voices
+
+    def synthesize(self, text, voice=None, language=None, speed=1.0):
+        if self.proc.poll() is not None:
+            raise TtsError("pekerja Supertonic berhenti")
+        lang = (language or "en").lower()[:2]
+        with tempfile.TemporaryDirectory(prefix="bihaba-tts-") as td:
+            out = Path(td) / "out.wav"
+            self.proc.stdin.write(json.dumps({"text": text, "voice": voice, "lang": lang, "speed": speed,
+                                              "out": str(out)}) + "\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+            if not line:
+                raise TtsError("pekerja Supertonic berhenti di tengah sintesis")
+            r = json.loads(line)
+            if not r.get("ok"):
+                raise TtsError(r.get("error") or "sintesis gagal")
+            with wave.open(str(out), "rb") as w:
+                self.sample_rate = w.getframerate()
+                return w.readframes(w.getnframes())
+
+    def close(self) -> None:
+        p = getattr(self, "proc", None)
+        if p and p.poll() is None:
+            try:
+                p.stdin.close(); p.terminate(); p.wait(timeout=3)
+            except Exception:
+                p.kill()
+
+
+def detect_tts_family(p: Path) -> str | None:
+    """Keluarga model TTS dari isi folder (adapter dipilih otomatis)."""
+    if (p / "onnx" / "vector_estimator.onnx").exists() and (p / "onnx" / "vocoder.onnx").exists():
+        return "supertonic-onnx"
+    return None
+
+
+def make_backend(spec: str, python: str | None = None) -> TtsBackend:
+    """`--tts-model`: "system" atau folder model (adapter dipilih dari isi folder)."""
     if spec in ("system", "say", "macos"):
         return SystemSayBackend()
     p = Path(spec).expanduser()
     if p.is_dir():
-        raise TtsError(f"{p.name}: adapter untuk model TTS ini belum ada (tersedia: system). "
-                       "Adapter Supertonic 3 sedang disiapkan.")
+        fam = detect_tts_family(p)
+        if fam == "supertonic-onnx":
+            return SupertonicOnnxBackend(p, python)
+        raise TtsError(f"{p.name}: keluarga model TTS ini belum punya adapter (tersedia: system, Supertonic 3)")
     raise TtsError(f"--tts-model tidak dikenal: {spec}")
 
 
@@ -153,9 +222,9 @@ def encode(pcm: bytes, sr: int, fmt: str) -> bytes:
 class TtsService:
     """Slot "tts": satu backend, satu sintesis pada satu waktu."""
 
-    def __init__(self, spec: str):
+    def __init__(self, spec: str, python: str | None = None):
         self.spec = spec
-        self.backend = make_backend(spec)
+        self.backend = make_backend(spec, python)
         self.lock = threading.Lock()
         self.last_used = time.time()
         self.users = 0

@@ -984,3 +984,49 @@ class _ClosableAsr:
 
     def close(self):
         self.closed = True
+
+
+# ─── Pekerja Supertonic dengan SDK palsu (protokol NDJSON, PCM16, deteksi sample rate) ─────────────────────
+FAKE_SUPERTONIC = r'''
+import numpy as np
+class TTS:
+    def __init__(self, model_dir=None, auto_download=False): self.d = model_dir
+    def get_voice_style(self, voice_name): return voice_name
+    def synthesize(self, text, voice_style=None, lang="en", speed=1.0, total_steps=None):
+        n = int(44100 * 0.5 / speed)
+        return np.sin(np.arange(n) / 10.0).astype(np.float32)[None, :] * 0.5, np.array([n / 44100.0])
+'''
+
+
+class TestSupertonicWorker(unittest.TestCase):
+    def test_protocol(self):
+        import subprocess, wave as _w
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy tidak ada")
+        with tempfile.TemporaryDirectory() as td:
+            pkg = Path(td, "pkg", "supertonic"); pkg.mkdir(parents=True)
+            (pkg / "__init__.py").write_text(FAKE_SUPERTONIC)
+            mdir = Path(td, "model", "voice_styles"); mdir.mkdir(parents=True)
+            for v in ("F1", "M1"):
+                (mdir / f"{v}.json").write_text("{}")
+            worker = Path(__file__).resolve().parents[1] / "python" / "bihaba_serve" / "tts_worker_supertonic.py"
+            env = dict(os.environ, PYTHONPATH=str(Path(td, "pkg")))
+            p = subprocess.Popen([sys.executable, str(worker), str(mdir.parent)], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, text=True, env=env)
+            ready = json.loads(p.stdout.readline())
+            self.assertEqual(ready["voices"], ["F1", "M1"])
+            self.assertIn("id", ready["languages"])
+            out = str(Path(td, "o.wav"))
+            p.stdin.write(json.dumps({"text": "halo", "voice": "M1", "lang": "id", "speed": 1.0, "out": out}) + "\n")
+            p.stdin.flush()
+            r = json.loads(p.stdout.readline())
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["sample_rate"], 44100)
+            with _w.open(out) as w:
+                self.assertEqual((w.getsampwidth(), w.getnchannels(), w.getnframes()), (2, 1, 22050))
+            p.stdin.write(json.dumps({"text": "x", "voice": "ZZ", "lang": "id", "out": out}) + "\n")
+            p.stdin.flush()
+            self.assertFalse(json.loads(p.stdout.readline())["ok"])
+            p.stdin.close(); p.wait(timeout=5)
