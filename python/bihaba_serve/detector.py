@@ -30,10 +30,6 @@ class ModelInfo:
 
 def detect_model(model_path: str | Path) -> ModelInfo:
     p = Path(model_path).expanduser().resolve()
-    if p.is_file() and p.suffix in (".taalas2", ".taalas"):
-        eng = "qwen35" if p.suffix == ".taalas2" else "transformer"
-        return ModelInfo(name=p.stem, path=p, model_type=eng, engine=eng, template="qwen35" if eng == "qwen35" else "chatml")
-
     cfg_path = p / "config.json"
     if not cfg_path.exists():
         raise FileNotFoundError(f"No config.json found in {p}")

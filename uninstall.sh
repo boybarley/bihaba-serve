@@ -5,12 +5,11 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLIST="${HOME}/Library/LaunchAgents/com.bihaba.serve.plist"
-LEGACY_PLIST="${HOME}/Library/LaunchAgents/com.taalas.qwen35.plist"
 
 echo "▸ Uninstalling bihaba-serve..."
 
 # 1. Stop & remove launchd services if present
-for P in "${PLIST}" "${LEGACY_PLIST}"; do
+for P in "${PLIST}"; do
   if [[ -f "${P}" ]]; then
     launchctl unload "${P}" 2>/dev/null || true
     rm -f "${P}"

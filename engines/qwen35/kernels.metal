@@ -1,6 +1,6 @@
 // ============================================================================
 // bihaba-serve — Native Apple Metal Compute Kernels (Qwen3.5 Dense & MoE)
-// Powered by Taalas-Metal Engine | Created by Boy Barley from Bihaba (Team Pasai Aceh)
+// Powered by Bihaba-Metal Engine | Created by Boy Barley from Bihaba (Team Pasai Aceh)
 //
 // Highlights:
 //   • Native FP16 & BF16 affine quantized matvec/matmul (2b / 3b / 4b / 8b)
@@ -16,7 +16,7 @@
 using namespace metal;
 
 constant bool ADD_RES_C [[function_constant(0)]];
-constant bool IS_BF16_C [[function_constant(1)]];   // true for Direct Zero-Copy .safetensors (BF16 scales/biases), false for .taalas2 (FP16)
+constant bool IS_BF16_C [[function_constant(1)]];   // true for Direct Zero-Copy .safetensors (BF16 scales/biases), false = FP16 scales/biases (jalur lama, tetap tersedia lewat function constant)
 // 1.8.5.dev7: gerbang keluaran DeltaNet — Qwen3.5 silu(z), Qwen4 σ(z) (output_gate_type sigmoid). Function constant
 // (bukan cabang runtime) agar pipeline Qwen3.5 dikompilasi persis seperti sebelumnya: cabang runtime mengubah susunan
 // aritmetika fast-math dan menggeser bit (regresi jawaban chat MoE di dev7 awal).

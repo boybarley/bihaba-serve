@@ -139,7 +139,7 @@ mlx-lm 0.29.1 menolak `qwen3_5` (Qwythos/MoE). Versi itu tertahan karena Python 
 ### Metal / engine
 1. **Batching multi-user di dimensi M** (dampak terbesar untuk server).
    - Kernel verifikasi sudah memproses 8 baris per baca bobot; baris itu bisa berasal dari *pengguna berbeda*.
-   - 4 pengguna decode bersamaan ≈ biaya 1.5× satu pengguna. Ini prinsip Taalas di level server.
+   - 4 pengguna decode bersamaan ≈ biaya 1.5× satu pengguna. Bobot dibaca sekali untuk banyak baris, prinsip yang sama dengan verifikasi spekulatif, diterapkan di level server.
    - Butuh KV/DeltaNet state per slot dan scheduler.
 2. **Prefill MoE: grouped GEMM per expert.** Urutkan token per expert, lalu jalankan GEMM 32×64 per kelompok. Target: prefill MoE mendekati 2× dari sekarang.
 3. **Profil prefill per kernel** (`--profile` untuk M=128). Ini untuk mengetahui apakah DeltaNet, attention, atau GEMM yang dominan di Qwythos (279 tok/s).

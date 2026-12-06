@@ -18,7 +18,7 @@
 
 ---
 
-**bihaba-serve** is an inference runtime written in Objective-C++ and Apple Metal (the custom **Taalas-Metal** compute runtime), created by **Boy Barley** from **Bihaba — Team Pasai Aceh**.
+**bihaba-serve** is an inference runtime written in Objective-C++ and Apple Metal (the custom **Bihaba-Metal** compute runtime), created by **Boy Barley** from **Bihaba — Team Pasai Aceh**.
 
 It runs quantized **Qwen3.5 dense and 256-expert MoE (with image input), Qwen3, Qwen2.5 and Llama** models straight from standard `.safetensors` folders through zero-copy `mmap()`. There is no format conversion, no extra disk copy, and no PyTorch, MLX runtime, FastAPI or Conda: the server is Python's standard library plus `tokenizers`.
 

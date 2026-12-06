@@ -1,6 +1,6 @@
 // ============================================================================
 // bihaba-serve — Native Apple Silicon Metal Engine (Standard GQA Transformers)
-// Powered by Taalas-Metal Engine | Created by Boy Barley from Bihaba (Team Pasai Aceh)
+// Powered by Bihaba-Metal Engine | Created by Boy Barley from Bihaba (Team Pasai Aceh)
 //
 // Supports: Qwen2.5 (0.5B-7B), Qwen3 (0.6B-8B, Bihaba-1.7B), Llama-3.2 (1B-3B), MNN-Pocket (0.3B)
 //   • Direct Zero-Copy .safetensors Multi-Shard Loader (2b/3b/4b/6b/8b, Native BF16/FP16)
@@ -914,7 +914,7 @@ struct TransformerEngine {
         for (int i = 0; i < n_layers; ++i) { k_caches[i] = mkbuf(kv_bytes); v_caches[i] = mkbuf(kv_bytes); }
 
         double load_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
-        fprintf(stderr, "▸ bihaba-serve [Taalas-Metal Transformer v1.0] (%s, Direct 0-Dup) Ready on %s (cold: %.1f ms | %.2f GB)\n",
+        fprintf(stderr, "▸ bihaba-serve [Bihaba-Metal Transformer v1.0] (%s, Direct 0-Dup) Ready on %s (cold: %.1f ms | %.2f GB)\n",
                 scales_bf16 ? "Native-BF16" : "FP16", [[dev name] UTF8String], load_ms, total_mapped_bytes / 1e9);
         fprintf(stderr, "  arch=%s | %dL dim=%d heads=%d/%d hd=%d inter=%d | vocab=%d | qk_norm=%d qkv_bias=%d\n",
                 arch_name.c_str(), n_layers, dim, n_heads, n_kv_heads, head_dim, dense_inter, vocab,

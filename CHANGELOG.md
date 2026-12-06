@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased (1.8.5.dev7)
+### Name: Bihaba-Metal
+- The runtime is now called **Bihaba-Metal** everywhere (README, source headers, startup banners of both engines, `"engine"` in the server response). Taalas is the name of an existing AI chip company, and one name for the runtime is clearer.
+- The legacy single-file formats are removed: the `.taalas2` loader (`TAALAS02`, about 100 lines) had no writer in the repo, and `.taalas` for the transformer engine had no loader at all. Models load from a folder (`config.json` + `*.safetensors`); a file path now gives a clear error. `uninstall.sh` no longer looks for the old `com.taalas.qwen35` LaunchAgent. The FP16-scale kernel path (`IS_BF16_C = false`) stays as a function constant.
+
 ### Qwen4-35B-A3B (`qwen4_moe`) in the qwen35 engine (text)
 - Written from the mlx-lm PR #2141 reference (`qwen4_exp`). The residual stream is 4 hyper-connection streams in f32. Each sub-layer starts with a GatedResidual: per-group RMSNorm, a low-rank mix and a per-stream inject. A final mixer replaces the final norm.
 - PLE n-gram at layer 2. The hash (splitmix64 over 2- and 3-grams, reset at EOS) and the lookup of 16 rows from the 4-bit tables (about 11 GB, zero-copy mmap) run on the CPU. The gate, the dilated conv and its state run in Metal. The PLE state and n-gram history live in the DeltaNet conv buffer, so reset, snapshot and `.tstate` include them automatically.

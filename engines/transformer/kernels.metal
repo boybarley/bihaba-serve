@@ -1,6 +1,6 @@
 // ============================================================================
 // bihaba-serve — Native Apple Metal Compute Kernels (Standard GQA Transformers)
-// Powered by Taalas-Metal Engine | Created by Boy Barley from Bihaba (Team Pasai Aceh)
+// Powered by Bihaba-Metal Engine | Created by Boy Barley from Bihaba (Team Pasai Aceh)
 //
 // Supports: Qwen2.5 (0.5B-7B), Qwen3 (0.6B-8B, Bihaba-1.7B), Llama-3.2 (1B-3B), MNN-Pocket (0.3B)
 //   • Native FP16 & BF16 affine quantized matvec/matmul (2b / 3b / 4b / 6b / 8b)

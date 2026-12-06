@@ -1,6 +1,6 @@
 // ============================================================================
 // bihaba-serve — Native Apple Silicon Metal Inference Engine (Qwen3.5 & MoE)
-// Powered by Taalas-Metal Engine | Created by Boy Barley from Bihaba (Team Pasai Aceh)
+// Powered by Bihaba-Metal Engine | Created by Boy Barley from Bihaba (Team Pasai Aceh)
 //
 // Compile (~1s, 0 external deps):
 //   clang++ -O3 -std=c++17 -fobjc-arc engines/qwen35/main.mm \
@@ -686,109 +686,6 @@ struct Qwen35Engine {
         return true;
     }
 
-    bool load_taalas2(const std::string& path, int override_topk, bool force_willneed) {
-        direct_st_mode = false;
-        scales_bf16 = false;
-        MappedFile mf;
-        if (!mmap_file_mtl(path, force_willneed, mf)) return false;
-        if (memcmp(mf.mapped, "TAALAS02", 8) != 0) { fprintf(stderr, "Invalid magic (expected TAALAS02)\n"); return false; }
-
-        uint64_t meta_len = 0; memcpy(&meta_len, (uint8_t*)mf.mapped + 8, 8);
-        NSData* metaData = [NSData dataWithBytesNoCopy:(uint8_t*)mf.mapped + 16 length:meta_len freeWhenDone:NO];
-        model_fp = fnv1a(1469598103934665603ULL, [metaData bytes], [metaData length]);
-        NSError* jerr = nil;
-        NSDictionary* meta = [NSJSONSerialization JSONObjectWithData:metaData options:0 error:&jerr];
-        if (!meta) { fprintf(stderr, "JSON error: %s\n", [[jerr localizedDescription] UTF8String]); return false; }
-
-        id<MTLBuffer> W = mf.mtl_buf;
-        mapped_files.push_back(mf);
-
-        arch_name    = [meta[@"arch"] UTF8String];
-        model_dir    = meta[@"model_dir"] ? [meta[@"model_dir"] UTF8String] : "";
-        n_layers     = [meta[@"n_layers"] intValue];
-        dim          = [meta[@"dim"] intValue];
-        vocab        = [meta[@"vocab"] intValue];
-        rms_eps      = [meta[@"rms_eps"] floatValue];
-        n_heads      = [meta[@"n_heads"] intValue];
-        n_kv_heads   = [meta[@"n_kv_heads"] intValue];
-        head_dim     = [meta[@"head_dim"] intValue];
-        rope_dim     = [meta[@"rope_dim"] intValue];
-        lin_kh       = [meta[@"lin_kh"] intValue];
-        lin_vh       = [meta[@"lin_vh"] intValue];
-        lin_khd      = [meta[@"lin_khd"] intValue];
-        lin_vhd      = [meta[@"lin_vhd"] intValue];
-        conv_k       = [meta[@"conv_k"] intValue];
-        is_moe       = [meta[@"is_moe"] boolValue];
-        num_experts  = [meta[@"num_experts"] intValue];
-        top_k        = (override_topk > 0) ? override_topk : [meta[@"top_k"] intValue];
-        moe_inter    = [meta[@"moe_inter"] intValue];
-        shared_inter = [meta[@"shared_inter"] intValue];
-        dense_inter  = [meta[@"dense_inter"] intValue];
-        max_seq      = [meta[@"max_seq"] intValue];
-        for (NSNumber* e in meta[@"eos_ids"]) eos_ids.push_back([e intValue]);
-        if (eos_ids.empty()) eos_ids.push_back([meta[@"eos_id"] intValue]);
-
-        NSDictionary* tensors = meta[@"tensors"];
-        NSDictionary* qmeta   = meta[@"qmeta"];
-        NSArray* ltypes       = meta[@"layer_types"];
-
-        auto sl_of = [&](const std::string& k) -> BufSlice {
-            NSArray* arr = tensors[[NSString stringWithUTF8String:k.c_str()]];
-            if (!arr) { fprintf(stderr, "Missing tensor %s\n", k.c_str()); exit(1); }
-            return {W, [arr[0] unsignedLongLongValue]};
-        };
-        auto qt_of = [&](const std::string& k, bool is_switch = false) -> QTensor {
-            QTensor q{};
-            q.w_buf = W; q.s_buf = W; q.b_buf = W;
-            q.w = sl_of(k + ".w").off; q.s = sl_of(k + ".s").off; q.b = sl_of(k + ".b").off;
-            NSArray* qm = qmeta[[NSString stringWithUTF8String:k.c_str()]];
-            if (!qm) { fprintf(stderr, "Missing qmeta %s\n", k.c_str()); exit(1); }
-            q.bits = [qm[0] intValue]; q.gs = [qm[1] intValue];
-            q.N    = [qm[2] intValue]; q.K  = [qm[3] intValue];
-            q.gs_shift = (q.gs == 32) ? 5 : 6;
-            check_qtensor(k.c_str(), q.bits, q.gs, q.K, q.N);
-            if (q.bits != 2 && q.bits != 3 && q.bits != 4 && q.bits != 8) {
-                fprintf(stderr, "Unsupported bits=%d for %s\n", q.bits, k.c_str()); exit(1);
-            }
-            if (is_switch) {
-                const uint64_t kw = (uint64_t(q.K) * uint64_t(q.bits)) >> 5;   // kata uint32 per baris (2/3/4/6/8-bit)
-                q.stride_w = uint64_t(q.N) * kw;
-                q.stride_s = uint64_t(q.N) * uint64_t(q.K >> q.gs_shift);
-            }
-            return q;
-        };
-
-        cos_s = sl_of("rope.cos"); sin_s = sl_of("rope.sin"); fnorm_s = sl_of("final_norm");
-        embed = qt_of("embed"); lm_head = qt_of("lm_head");
-
-        layers.resize(n_layers);
-        for (int i = 0; i < n_layers; ++i) {
-            std::string lp = "L" + std::to_string(i);
-            auto& L = layers[i];
-            L.type = [ltypes[i] intValue];
-            L.in_norm = sl_of(lp + ".in_norm"); L.post_norm = sl_of(lp + ".post_norm");
-            if (L.type == 0) {
-                L.in_qkv = qt_of(lp + ".in_qkv"); L.in_z = qt_of(lp + ".in_z");
-                L.in_a   = qt_of(lp + ".in_a");   L.in_b = qt_of(lp + ".in_b");
-                L.out_p  = qt_of(lp + ".out_p");
-                L.conv_w = sl_of(lp + ".conv_w"); L.A_log = sl_of(lp + ".A_log");
-                L.dt_bias = sl_of(lp + ".dt_bias"); L.dn_norm = sl_of(lp + ".dn_norm");
-            } else {
-                L.q = qt_of(lp + ".q"); L.k = qt_of(lp + ".k");
-                L.v = qt_of(lp + ".v"); L.o = qt_of(lp + ".o");
-                L.q_norm = sl_of(lp + ".q_norm"); L.k_norm = sl_of(lp + ".k_norm");
-            }
-            if (is_moe) {
-                L.router = qt_of(lp + ".router"); L.sh_gate = qt_of(lp + ".sh_gate");
-                L.sh_gp  = qt_of(lp + ".sh_gp");  L.sh_up   = qt_of(lp + ".sh_up"); L.sh_dp = qt_of(lp + ".sh_dp");
-                L.moe_gp = qt_of(lp + ".moe_gp", true); L.moe_up = qt_of(lp + ".moe_up", true); L.moe_dp = qt_of(lp + ".moe_dp", true);
-            } else {
-                L.gate = qt_of(lp + ".gate"); L.up = qt_of(lp + ".up"); L.down = qt_of(lp + ".down");
-            }
-        }
-        return true;
-    }
-
     // Direct Zero-Copy .safetensors Multi-Shard Loader (0 GB Disk Duplication!)
     bool load_safetensors_dir(const std::string& dir_path, int override_topk, bool force_willneed, int req_max_seq) {
         direct_st_mode = true;
@@ -1326,9 +1223,8 @@ struct Qwen35Engine {
         struct stat st{};
         if (stat(path.c_str(), &st) != 0) { perror(("stat " + path).c_str()); return false; }
 
-        bool ok = S_ISDIR(st.st_mode)
-            ? load_safetensors_dir(path, override_topk, force_willneed, req_max_seq)
-            : load_taalas2(path, override_topk, force_willneed);
+        if (!S_ISDIR(st.st_mode)) { fprintf(stderr, "Model harus berupa folder (config.json + *.safetensors): %s\n", path.c_str()); return false; }
+        bool ok = load_safetensors_dir(path, override_topk, force_willneed, req_max_seq);
         if (!ok) return false;
 
         qkv_lin_dim = 2 * lin_kh * lin_khd + lin_vh * lin_vhd;
@@ -1689,8 +1585,8 @@ struct Qwen35Engine {
         reset_states();
 
         double load_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
-        fprintf(stderr, "▸ bihaba-serve [Taalas-Metal v1.0] (%s, %s, BakedState+Top64) Ready on %s (cold: %.1f ms | %.2f GB / %zu shards)\n",
-                direct_st_mode ? "Direct .safetensors 0-Dup" : "TAALAS02",
+        fprintf(stderr, "▸ bihaba-serve [Bihaba-Metal v1.0] (%s, %s, BakedState+Top64) Ready on %s (cold: %.1f ms | %.2f GB / %zu shards)\n",
+                "Direct .safetensors 0-Dup",
                 scales_bf16 ? "Native-BF16" : "FP16",
                 [[dev name] UTF8String], load_ms, total_mapped_bytes / 1e9, mapped_files.size());
         fprintf(stderr, "  arch=%s | %dL dim=%d hd=%d | %s | vocab=%d\n",
@@ -3942,7 +3838,7 @@ int main(int argc, char** argv) {
     }
     @autoreleasepool {
         if (argc < 2) {
-            printf("Usage (Direct Zero-Copy ~/models/<dir> OR .taalas2 binary):\n");
+            printf("Usage (Direct Zero-Copy ~/models/<dir>):\n");
             printf("  Profile: %s <model_dir> --profile [--bench 128] [--top-k 4] [--spec 7] [--max-seq 4096]\n", argv[0]);
             printf("  Daemon:  %s <model_dir> --daemon [--state <baked.tstate>] [--top-k 4] [--spec 7] [--rep-penalty 1.0]\n", argv[0]);
             printf("  Opsi:    --prefill-chunk 128 (1..512; 8 = perilaku lama) --max-seq 4096 --temp 0\n");

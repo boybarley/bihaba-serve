@@ -100,7 +100,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 act = pool.active
                 self._send_json(200, {
                     "status": "ok",
-                    "engine": "bihaba-serve (Taalas-Metal)",
+                    "engine": "bihaba-serve (Bihaba-Metal)",
                     "version": __version__,
                     "author": "Boy Barley — Bihaba (Team Pasai Aceh)",
                     "active_model": act.model_name if act else None,
