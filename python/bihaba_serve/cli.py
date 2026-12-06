@@ -95,6 +95,10 @@ def main() -> None:
     p_srv.add_argument("--models-dir", default=None, help="Scan directory for multi-model hot-swap (/v1/models)")
     p_srv.add_argument("--asr-model", default=None,
                        help="Model speech-to-text (Qwen3-ASR) untuk /v1/audio/transcriptions; dimuat saat dipakai pertama")
+    p_srv.add_argument("--idle-unload-min", type=float, default=15.0,
+                       help="Lepas model opsional (STT) setelah sekian menit tanpa permintaan (0 = tidak pernah)")
+    p_srv.add_argument("--mem-budget-gb", type=float, default=0.0,
+                       help="Batas total ukuran model yang dimuat (default 0 = 75%% RAM)")
     p_srv.add_argument("--asr-max-seq", type=int, default=16384,
                        help="Konteks engine ASR (±13 token per detik audio; 16384 ≈ 20 menit)")
     p_srv.add_argument("--top-k", type=int, default=0, help="Override MoE active experts (e.g. 4)")
@@ -261,6 +265,10 @@ def main() -> None:
             session_cache=(False if args.no_session_cache else (True if args.session_cache else None)),
         )
         pool.asr_max_seq = args.asr_max_seq
+        pool.idle_unload_s = max(0.0, args.idle_unload_min) * 60
+        if args.mem_budget_gb > 0:
+            pool.mem_budget = int(args.mem_budget_gb * 2**30)
+        pool.start_idle_monitor()
         if sys_text and not args.load_state and pool.active:
             res = pool.active.bake_system_prompt(sys_text, None)
             print(f"✓ Pre-baked --system-file into GPU RAM snapshot: {res}")

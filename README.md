@@ -242,6 +242,8 @@ ctx.createMediaStreamSource(mic).connect(proc); proc.connect(ctx.destination);
 ```
 `scripts/cek_asr_live.py <file.wav>` is a complete Python client that streams a file at microphone speed.
 
+**Slots and memory.** The chat model is always loaded; the speech-to-text model is loaded on first use and released after `--idle-unload-min` minutes idle (default 15; never while a live session is open). Before loading, the server checks the model sizes against `--mem-budget-gb` (default 75% of RAM). `GET /v1/services` shows each slot; `POST /v1/services` with `{"slot":"stt","action":"load"}` or `"unload"` controls it.
+
 Measured on M1 Max with Qwen3-ASR-1.7B (BF16): files run at 16–23× real time with WER 0–0.6% on the test clips (`scripts/cek_asr_api.py`); live, a final arrives 0.6–0.7 s after a pause, and the joined finals have the same WER as the file path (`scripts/cek_asr_live.py`).
 
 ## Testing every build

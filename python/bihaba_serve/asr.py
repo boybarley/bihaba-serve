@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import wave
 from pathlib import Path
 
@@ -131,6 +132,8 @@ class AsrService:
         langs = cfg.get("support_languages") or (cfg.get("thinker_config") or {}).get("support_languages") or []
         self.languages = {str(x).lower(): str(x) for x in langs}
         self.lock = threading.Lock()
+        self.last_used = time.time()   # dibaca pemantau idle ModelPool
+        self.users = 0                 # sesi live yang sedang terbuka (tidak dilepas selama > 0)
         self._pemanasan()
 
     def _pemanasan(self) -> None:
@@ -182,6 +185,7 @@ class AsrService:
                 "duration": round(dur, 3), "stats": agg}
 
     def _satu(self, wav: Path, language: str | None, context: str | None, max_tokens: int | None) -> dict:
+        self.last_used = time.time()
         dur = wav_seconds(wav)
         ids = self.prompt_ids(language, context)
         audio_tok = 13 * math.ceil(dur) + 13   # 13 token encoder per detik audio (blok 100 frame mel)

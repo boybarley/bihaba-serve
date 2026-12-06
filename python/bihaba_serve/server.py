@@ -170,6 +170,11 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 return
             if not self._authorized():
                 return
+            if self.path == "/v1/services":
+                svc = pool.services() if hasattr(pool, "services") else []
+                self._send_json(200, {"object": "list", "data": svc,
+                                      "mem_budget_bytes": getattr(pool, "mem_budget", 0)})
+                return
             if self.path == "/v1/models":
                 data = [
                     {"id": name, "object": "model", "owned_by": "bihaba-serve",
@@ -264,6 +269,25 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 return
             req = self._read_json()
             if req is None:
+                return
+
+            if self.path == "/v1/services":
+                slot, action = req.get("slot"), req.get("action")
+                if slot != "stt" or action not in ("load", "unload") or not hasattr(pool, "get_asr"):
+                    self._send_json(400, {"error": {"message": "slot 'stt' dengan action 'load' atau 'unload' "
+                                                               "(slot 'chat' selalu dimuat; ganti model lewat 'model')"}})
+                    return
+                from .asr import AsrError
+                try:
+                    if action == "load":
+                        ok = pool.get_asr() is not None
+                        msg = None if ok else "tidak ada model speech-to-text (--asr-model / --models-dir)"
+                    else:
+                        ok = pool.unload_asr()
+                        msg = None if ok else "tidak dimuat, atau ada sesi live yang masih terbuka"
+                except AsrError as exc:
+                    ok, msg = False, str(exc)
+                self._send_json(200 if ok else 409, {"ok": ok, "error": msg, "data": pool.services()})
                 return
 
             if self.path == "/v1/state/clear":
@@ -376,7 +400,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
     if len(pool.catalog) > 1:
         print(f"   Catalog: {', '.join(pool.catalog.keys())} (hot-swap enabled)")
     print(f"   UI     : http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/  ← buka di browser")
-    print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WS) | /v1/models | /v1/state/bake | /v1/state/clear | /health")
+    print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WS) | /v1/services | /v1/models | /v1/state/bake | /v1/state/clear | /health")
     if getattr(pool, 'asr_catalog', {}):
         print(f"   STT    : {', '.join(getattr(pool, 'asr_catalog', {}))} (dimuat saat transkripsi pertama)")
     print(f"   Auth   : {'API key aktif' if api_key else 'TANPA API key'} | CORS: {cors_origin or 'mati'} | "

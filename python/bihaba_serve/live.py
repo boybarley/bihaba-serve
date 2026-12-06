@@ -248,6 +248,7 @@ class LiveSession:
 def serve_live(ws: WsConn, asr) -> None:
     """Loop satu koneksi: pesan teks = kontrol, biner = audio."""
     sess = None
+    asr.users = getattr(asr, "users", 0) + 1   # selama sesi terbuka, slot STT tidak dilepas pemantau idle
     try:
         while True:
             op, data = ws.recv()
@@ -279,3 +280,5 @@ def serve_live(ws: WsConn, asr) -> None:
     except WsClosed:
         if sess:
             sess.jobs.put(None)
+    finally:
+        asr.users = max(0, getattr(asr, "users", 1) - 1)

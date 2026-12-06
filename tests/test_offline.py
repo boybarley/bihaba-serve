@@ -902,3 +902,55 @@ class TestLiveWs(unittest.TestCase):
             self.assertLess(f["end"] - f["start"], 2.2)
             self.assertGreater(f["end"] - f["start"], 1.2)
         self.assertTrue(all(lang == "id" for _, lang in self.pool.asr.calls))
+
+
+# ─── Registri layanan: anggaran memori, pelepasan idle, /v1/services ─────────────────────
+class TestServices(unittest.TestCase):
+    def _pool(self, asr):
+        import threading as _t, time as _time
+        from bihaba_serve.daemon import ModelPool
+        p = object.__new__(ModelPool)          # tanpa engine sungguhan
+        p.active, p.asr, p.asr_catalog = None, asr, {"fake-asr": types_ns(name="fake-asr", path="/nonexistent")}
+        p.asr_lock, p.asr_last_used, p.idle_unload_s = _t.Lock(), _time.time() - 100, 1
+        p.mem_budget, p._stop = 0, _t.Event()
+        return p
+
+    def test_model_bytes(self):
+        from bihaba_serve.daemon import model_bytes
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "a.safetensors").write_bytes(b"x" * 1000)
+            Path(td, "b.safetensors").write_bytes(b"x" * 24)
+            Path(td, "config.json").write_text("{}")
+            self.assertEqual(model_bytes(types_ns(path=td)), 1024)
+
+    def test_idle_unload_respects_live_sessions(self):
+        import time as _time
+        asr = _ClosableAsr()
+        p = self._pool(asr)
+        asr.users = 1                            # sesi live terbuka → tidak boleh dilepas
+        p.start_idle_monitor(interval=0.02)
+        _time.sleep(0.1)
+        self.assertIs(p.asr, asr)
+        asr.users = 0
+        _time.sleep(0.1)
+        p._stop.set()
+        self.assertIsNone(p.asr)
+        self.assertTrue(asr.closed)
+        st = p.services()
+        self.assertEqual([s["slot"] for s in st], ["chat", "stt"])
+        self.assertFalse(st[1]["loaded"])
+
+
+def types_ns(**kw):
+    import types
+    return types.SimpleNamespace(**kw)
+
+
+class _ClosableAsr:
+    def __init__(self):
+        import threading as _t, time as _time
+        self.lock, self.users, self.closed, self.last_used = _t.Lock(), 0, False, _time.time() - 100
+        self.info = types_ns(name="fake-asr")
+
+    def close(self):
+        self.closed = True

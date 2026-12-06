@@ -513,8 +513,29 @@ class EngineDaemon:
             yield ev
 
 
+def model_bytes(info: ModelInfo | None) -> int:
+    """Perkiraan memori model = ukuran *.safetensors di folder model (mmap zero-copy: bobot = ukuran file)."""
+    if info is None:
+        return 0
+    try:
+        return sum(f.stat().st_size for f in Path(info.path).glob("*.safetensors"))
+    except OSError:
+        return 0
+
+
+def system_ram_bytes() -> int:
+    try:
+        return int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout.strip())
+    except (OSError, ValueError):
+        return 0
+
+
 class ModelPool:
-    """Manages active EngineDaemon + supports instant hot-swap when --models-dir is enabled."""
+    """Manages active EngineDaemon + supports instant hot-swap when --models-dir is enabled.
+
+    1.8.5 (registri layanan): slot per kemampuan — "chat" (LLM + vision, selalu dimuat) dan "stt" (dimuat saat
+    dipakai, dilepas setelah idle_unload_s tanpa permintaan). Sebelum memuat slot opsional, total ukuran model
+    dicek terhadap mem_budget (default 75% RAM): lebih baik menolak dengan pesan jelas daripada macOS swap."""
 
     def __init__(
         self,
@@ -540,6 +561,10 @@ class ModelPool:
         self.asr = None
         self.asr_lock = threading.Lock()
         self.asr_max_seq = 16384
+        self.asr_last_used = 0.0
+        self.idle_unload_s = 15 * 60          # 0 = tidak pernah dilepas otomatis
+        self.mem_budget = int(system_ram_bytes() * 0.75)   # 0 = tanpa batas (RAM tidak terbaca)
+        self._stop = threading.Event()
         if models_dir:
             for name, info in scan_models_dir(models_dir).items():
                 (self.asr_catalog if getattr(info, "asr", False) else self.catalog)[name] = info
@@ -562,13 +587,58 @@ class ModelPool:
 
     def get_asr(self):
         """AsrService untuk model ASR pertama di katalog; dibuat saat dipakai pertama kali. None bila tidak ada."""
-        from .asr import AsrService
+        from .asr import AsrError, AsrService
         with self.asr_lock:
             if self.asr is None and self.asr_catalog:
                 info = next(iter(self.asr_catalog.values()))
+                need, used = model_bytes(info), model_bytes(self.active.info if self.active else None)
+                if self.mem_budget and used + need > self.mem_budget:
+                    raise AsrError(f"memori tidak cukup untuk {info.name}: chat {used / 2**30:.1f} GB + STT "
+                                   f"{need / 2**30:.1f} GB > anggaran {self.mem_budget / 2**30:.1f} GB "
+                                   "(--mem-budget-gb, atau pakai model chat yang lebih kecil)")
                 print(f"▸ Memuat model speech-to-text {info.name} ...")
                 self.asr = AsrService(info, self.repo_root, max_seq=self.asr_max_seq)
+            self.asr_last_used = time.time()
             return self.asr
+
+    def unload_asr(self) -> bool:
+        """Lepas engine STT (memori kembali). Menunggu transkripsi yang sedang berjalan selesai; tidak melepas
+        selama ada sesi live terbuka."""
+        with self.asr_lock:
+            if self.asr is None or getattr(self.asr, "users", 0):
+                return False
+            svc, self.asr = self.asr, None
+        with svc.lock:
+            svc.close()
+        print(f"▸ Model speech-to-text {svc.info.name} dilepas")
+        return True
+
+    def services(self) -> list[dict]:
+        """Status tiap slot untuk /v1/services."""
+        act = self.active
+        out = [{"slot": "chat", "loaded": act is not None, "model": act.model_name if act else None,
+                "bytes": model_bytes(act.info) if act else 0, "optional": False}]
+        if self.asr_catalog:
+            info = next(iter(self.asr_catalog.values()))
+            loaded = self.asr is not None
+            out.append({"slot": "stt", "loaded": loaded, "model": info.name, "bytes": model_bytes(info),
+                        "optional": True, "live_sessions": getattr(self.asr, "users", 0) if loaded else 0,
+                "idle_s": round(time.time() - max(self.asr_last_used, getattr(self.asr, "last_used", 0.0)), 1)
+                if loaded else None,
+                        "idle_unload_s": self.idle_unload_s or None})
+        return out
+
+    def start_idle_monitor(self, interval: float = 30.0) -> None:
+        """Lepas slot opsional yang menganggur lebih dari idle_unload_s (benang latar)."""
+        def loop():
+            while not self._stop.wait(interval):
+                svc = self.asr
+                if svc is None or not self.idle_unload_s:
+                    continue
+                idle = time.time() - max(self.asr_last_used, getattr(svc, "last_used", 0.0))
+                if idle > self.idle_unload_s and not getattr(svc, "users", 0) and not svc.lock.locked():
+                    self.unload_asr()
+        threading.Thread(target=loop, daemon=True).start()
 
     @contextmanager
     def session(self, requested_model: str | None = None):

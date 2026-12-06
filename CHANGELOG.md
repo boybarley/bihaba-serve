@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (1.8.6.dev1)
+### Service registry, first step: slots, memory budget, idle unloading
+The server now treats each capability as a slot. `chat` (LLM with vision) is always loaded; `stt` (Qwen3-ASR) is optional, loaded on first use and released after `--idle-unload-min` minutes without requests (default 15, 0 = never). It is never released while a live WebSocket session is open, and an unload waits for a transcription in progress. Before an optional slot is loaded, the model sizes (the `.safetensors` files, which mmap maps one to one) are checked against `--mem-budget-gb` (default 75% of RAM); the request is refused with a clear message instead of pushing macOS into swap. `GET /v1/services` reports every slot (loaded, model, size, idle time, open live sessions) and `POST /v1/services {"slot":"stt","action":"load"|"unload"}` loads or releases it. TTS and image generation will plug into the same slots.
+
 ## v1.8.5
 Qwen4 arrives with text, long context, speculation and image input, and bihaba gains speech-to-text, for files and live. All 6 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the baseline.
 
