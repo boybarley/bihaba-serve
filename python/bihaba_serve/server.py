@@ -1,6 +1,6 @@
 """
 Zero-Dependency OpenAI-Compatible HTTP Server (Python Stdlib Only).
-Endpoints: /v1/chat/completions | /v1/audio/transcriptions | /v1/models | /v1/state/bake | /health
+Endpoints: /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WebSocket) | /v1/models | /v1/state/bake | /health
 
 Keamanan (default aman untuk laptop di jaringan publik):
   • bind 127.0.0.1 kecuali --host diubah; --api-key wajib bila dibuka ke jaringan;
@@ -98,7 +98,44 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _live(self):
+            """WebSocket STT live. Browser tidak bisa memasang header Authorization pada WebSocket → API key
+            boleh lewat query ?key=… (atau header seperti endpoint lain)."""
+            from urllib.parse import parse_qs, urlsplit
+            from .asr import AsrError
+            from .live import WsConn, serve_live, ws_accept
+            if api_key:
+                q = parse_qs(urlsplit(self.path).query)
+                token = (q.get("key") or q.get("api_key") or [""])[0]
+                if not (token and hmac.compare_digest(token.encode(), api_key.encode())) and not self._authorized():
+                    return
+            key = self.headers.get("Sec-WebSocket-Key", "")
+            if "websocket" not in self.headers.get("Upgrade", "").lower() or not key:
+                self._send_json(426, {"error": {"message": "endpoint ini WebSocket (Upgrade: websocket)"}})
+                return
+            try:
+                asr = pool.get_asr() if hasattr(pool, "get_asr") else None
+            except AsrError as exc:
+                self._send_json(500, {"error": {"message": str(exc)}})
+                return
+            if asr is None:
+                self._send_json(400, {"error": {"message": "tidak ada model speech-to-text; jalankan server dengan "
+                                                           "--asr-model <folder Qwen3-ASR> atau taruh di --models-dir"}})
+                return
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", ws_accept(key))
+            self.end_headers()
+            self.wfile.flush()
+            self.close_connection = True
+            pool.total_requests += 1
+            serve_live(WsConn(self.rfile, self.wfile), asr)
+
         def do_GET(self):
+            if self.path.split("?", 1)[0] == "/v1/audio/live":
+                self._live()
+                return
             if self.path in ("/", "/index.html", "/ui"):
                 # UI dilayani dari origin yang sama → tidak butuh CORS. Halaman statis, tanpa data rahasia.
                 try:
@@ -339,7 +376,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
     if len(pool.catalog) > 1:
         print(f"   Catalog: {', '.join(pool.catalog.keys())} (hot-swap enabled)")
     print(f"   UI     : http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/  ← buka di browser")
-    print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/models | /v1/state/bake | /v1/state/clear | /health")
+    print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WS) | /v1/models | /v1/state/bake | /v1/state/clear | /health")
     if getattr(pool, 'asr_catalog', {}):
         print(f"   STT    : {', '.join(getattr(pool, 'asr_catalog', {}))} (dimuat saat transkripsi pertama)")
     print(f"   Auth   : {'API key aktif' if api_key else 'TANPA API key'} | CORS: {cors_origin or 'mati'} | "

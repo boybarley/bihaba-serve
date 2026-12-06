@@ -778,3 +778,127 @@ class TestVision(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ─── STT live: WebSocket /v1/audio/live dengan ASR palsu ─────────────────────
+class _FakeAsr:
+    class info:
+        name = "fake-asr"
+
+    def __init__(self):
+        self.calls = []
+
+    def transcribe_wav16k(self, wav, language=None, context=None, max_tokens=None):
+        import wave as _w
+        with _w.open(str(wav), "rb") as w:
+            dur = w.getnframes() / 16000.0
+        self.calls.append((round(dur, 2), language))
+        return {"text": f"seg{len(self.calls)}", "language": language or "Indonesian", "duration": dur, "stats": {}}
+
+
+class _AsrPool(_FakePool):
+    def __init__(self):
+        super().__init__()
+        self.asr = _FakeAsr()
+        self.asr_catalog = {"fake-asr": None}
+
+    def get_asr(self):
+        return self.asr
+
+
+def _ws_frame(op, data):
+    import os as _os, struct as _st
+    mask = _os.urandom(4)
+    n = len(data)
+    head = bytes([0x80 | op]) + (bytes([0x80 | n]) if n < 126 else
+                                 (bytes([0x80 | 126]) + _st.pack(">H", n) if n < 65536 else bytes([0x80 | 127]) + _st.pack(">Q", n)))
+    return head + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+
+
+def _ws_read(sock):
+    import struct as _st
+
+    def rd(n):
+        b = b""
+        while len(b) < n:
+            c = sock.recv(n - len(b))
+            if not c:
+                raise ConnectionError
+            b += c
+        return b
+    h = rd(2)
+    op, ln = h[0] & 0x0F, h[1] & 0x7F
+    if ln == 126:
+        ln = _st.unpack(">H", rd(2))[0]
+    elif ln == 127:
+        ln = _st.unpack(">Q", rd(8))[0]
+    return op, rd(ln)
+
+
+class TestLiveWs(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import socket, time
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); cls.port = s.getsockname()[1]; s.close()
+        cls.pool = _AsrPool()
+        cls._stdout = sys.stdout
+        sys.stdout = io.StringIO()
+        threading.Thread(target=srv.run_server, args=(cls.pool, "127.0.0.1", cls.port),
+                         kwargs=dict(api_key="rahasia"), daemon=True).start()
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{cls.port}/health", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.05)
+        sys.stdout = cls._stdout
+
+    def _connect(self, key="rahasia"):
+        import socket, base64, os as _os
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        k = base64.b64encode(_os.urandom(16)).decode()
+        sock.sendall((f"GET /v1/audio/live?key={key} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {k}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            resp += sock.recv(4096)
+        return sock, k, resp.decode("latin-1")
+
+    def test_handshake_rejects_bad_key(self):
+        sock, _, resp = self._connect(key="salah")
+        sock.close()
+        self.assertIn(" 401 ", resp.splitlines()[0] + " ")
+
+    def test_three_utterances_three_finals(self):
+        import array, math
+        from bihaba_serve.live import ws_accept
+        sock, k, resp = self._connect()
+        self.assertIn("101", resp.splitlines()[0])
+        self.assertIn(ws_accept(k), resp)
+        sock.sendall(_ws_frame(1, json.dumps({"type": "start", "language": "id", "silence_ms": 400}).encode()))
+        self.assertEqual(json.loads(_ws_read(sock)[1])["type"], "ready")
+        sr = 16000
+        pcm = array.array("h")
+        for burst in range(3):           # 0.5 s hening, 1.2 s nada, ×3, lalu 1 s hening
+            pcm.extend([0] * (sr // 2))
+            pcm.extend(int(6000 * math.sin(2 * math.pi * 300 * i / sr)) for i in range(int(1.2 * sr)))
+        pcm.extend([0] * sr)
+        raw = pcm.tobytes()
+        for i in range(0, len(raw), 6400):   # potongan 200 ms
+            sock.sendall(_ws_frame(2, raw[i:i + 6400]))
+        sock.sendall(_ws_frame(1, json.dumps({"type": "stop"}).encode()))
+        ev = []
+        while True:
+            op, data = _ws_read(sock)
+            if op == 8:
+                break
+            ev.append(json.loads(data))
+        sock.close()
+        finals = [e for e in ev if e["type"] == "final"]
+        self.assertEqual(len(finals), 3, ev)
+        self.assertEqual(ev[-1]["type"], "end")
+        self.assertEqual(ev[-1]["text"], "seg1 seg2 seg3")
+        for f in finals:                  # tiap segmen ≈ 1.2 s ucapan + pra-onset 200 ms + hening 400 ms
+            self.assertLess(f["end"] - f["start"], 2.2)
+            self.assertGreater(f["end"] - f["start"], 1.2)
+        self.assertTrue(all(lang == "id" for _, lang in self.pool.asr.calls))

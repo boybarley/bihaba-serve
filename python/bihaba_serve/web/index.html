@@ -106,6 +106,9 @@ details.think .tb{white-space:pre-wrap;font-size:13px;margin-top:6px}
 .attach{background:none;border:1px solid var(--line2);border-radius:9px;padding:6px 10px;color:var(--dim)}
 .attach:hover{border-color:var(--amber);color:var(--ink)}
 .attach[hidden]{display:none}
+.mic.rec{border-color:var(--red);color:var(--red);animation:pulse 1s infinite}
+.miclang{background:none;border:1px solid var(--line2);border-radius:9px;padding:5px 6px;color:var(--dim)}
+.miclang[hidden]{display:none}
 .thumbs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
 .thumbs:empty{display:none}
 .thumb{position:relative;width:64px;height:64px;border-radius:8px;overflow:hidden;border:1px solid var(--line2)}
@@ -181,6 +184,10 @@ canvas{width:100%;height:56px;display:block}
         <div class="row">
           <button class="attach" id="attach" title="Lampirkan gambar (atau tempel / seret ke sini)" aria-label="Lampirkan gambar" hidden>＋ gambar</button>
           <input type="file" id="imgFile" accept="image/*" multiple hidden>
+          <button class="attach mic" id="mic" title="Dikte suara (speech-to-text live)" aria-label="Dikte suara" hidden>🎙 suara</button>
+          <select class="miclang" id="micLang" title="Bahasa dikte" aria-label="Bahasa dikte" hidden>
+            <option value="">otomatis</option><option value="id">Indonesia</option><option value="en">English</option>
+          </select>
           <span class="hint" id="hint">⌘K percakapan baru · Esc hentikan</span>
           <button class="send" id="send" disabled>Kirim</button>
         </div>
@@ -363,6 +370,7 @@ async function refreshHealth() {
     $("kBaked").textContent = (health.baked_prefix_tokens || 0) + " tok";
     $("kReq").textContent = health.total_requests ?? "—";
     $("kUp").textContent = fmtUp(health.uptime_sec);
+    $("mic").hidden = $("micLang").hidden = !health.asr_model;
     const sel = $("model");
     if (health.active_model && sel.value !== health.active_model && !busy && document.activeElement !== sel) {
       if (![...sel.options].some((o) => o.value === health.active_model)) sel.add(new Option(health.active_model, health.active_model));
@@ -378,7 +386,7 @@ async function loadModels() {
     const j = await api("/v1/models");
     sel.innerHTML = "";
     modelVision = {};
-    for (const m of j.data || []) { modelVision[m.id] = !!m.vision; sel.add(new Option(`${m.id}  · ${m.arch || m.engine || ""}${m.vision ? " · 👁" : ""}`, m.id)); }
+    for (const m of j.data || []) { if (m.task === "transcription") continue; modelVision[m.id] = !!m.vision; sel.add(new Option(`${m.id}  · ${m.arch || m.engine || ""}${m.vision ? " · 👁" : ""}`, m.id)); }
     if (!sel.options.length && health?.active_model) sel.add(new Option(health.active_model, health.active_model));
     if (health?.active_model) sel.value = health.active_model;
     if ((j.data || []).length <= 1) sel.title = "Jalankan server dengan --models-dir ~/models untuk memilih banyak model";
@@ -635,6 +643,65 @@ function send() {
   current().messages.push(m);
   $("input").value = ""; autosize(); generate();
 }
+
+// ───────────────────────── dikte suara (WebSocket /v1/audio/live) ─────────────────────────
+// Audio mikrofon → PCM16 16 kHz → server; teks final per jeda + teks sementara (strategy "stream") masuk ke kotak pesan.
+const live = { ws: null, stream: null, ctx: null, proc: null, base: "", fin: "", part: "" };
+function liveRender() {
+  const t = [live.base, live.fin, live.part].filter(Boolean).join(" ");
+  $("input").value = t; autosize();
+}
+function to16k(f, sr) {
+  const n = sr === 16000 ? f.length : Math.floor(f.length * 16000 / sr), out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const x = sr === 16000 ? f[i] : f[Math.min(f.length - 1, Math.floor(i * sr / 16000))];
+    out[i] = Math.max(-32768, Math.min(32767, Math.round(x * 32767)));
+  }
+  return out;
+}
+function liveCleanup() {
+  try { live.proc && live.proc.disconnect(); } catch (_) {}
+  try { live.stream && live.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+  try { live.ctx && live.ctx.close(); } catch (_) {}
+  live.proc = live.stream = live.ctx = null;
+  $("mic").classList.remove("rec"); $("mic").textContent = "🎙 suara";
+}
+async function micStart() {
+  const { base, key } = conn();
+  const u = new URL((base || location.origin) + "/v1/audio/live");
+  u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+  if (key) u.searchParams.set("key", key);
+  try {
+    live.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+  } catch (e) { toast("Mikrofon tidak bisa dipakai: " + e.message); return; }
+  try { live.ctx = new AudioContext({ sampleRate: 16000 }); } catch (_) { live.ctx = new AudioContext(); }
+  live.base = $("input").value.trim(); live.fin = ""; live.part = "";
+  const ws = new WebSocket(u.toString()); ws.binaryType = "arraybuffer"; live.ws = ws;
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: "start", language: $("micLang").value || undefined, strategy: "stream" }));
+    const src = live.ctx.createMediaStreamSource(live.stream);
+    live.proc = live.ctx.createScriptProcessor(4096, 1, 1);
+    live.proc.onaudioprocess = (e) => { if (ws.readyState === 1) ws.send(to16k(e.inputBuffer.getChannelData(0), live.ctx.sampleRate).buffer); };
+    src.connect(live.proc); live.proc.connect(live.ctx.destination);
+    $("mic").classList.add("rec"); $("mic").textContent = "■ berhenti";
+  };
+  ws.onmessage = (ev) => {
+    let m; try { m = JSON.parse(ev.data); } catch (_) { return; }
+    if (m.type === "partial") { live.part = m.text; liveRender(); }
+    else if (m.type === "final") { if (m.text) live.fin = [live.fin, m.text].filter(Boolean).join(" "); live.part = ""; liveRender(); }
+    else if (m.type === "error") toast("STT: " + m.message);
+    else if (m.type === "end") { live.part = ""; liveRender(); }
+  };
+  ws.onerror = () => toast("Koneksi STT gagal (jalankan server dengan --asr-model)");
+  ws.onclose = () => { liveCleanup(); live.ws = null; $("input").focus(); };
+}
+function micStop() {
+  if (live.ws && live.ws.readyState === 1) live.ws.send(JSON.stringify({ type: "stop" }));   // sisa audio diproses, lalu "end"
+  try { live.proc && live.proc.disconnect(); } catch (_) {}
+  try { live.stream && live.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+  $("mic").textContent = "… menyelesaikan";
+}
+$("mic").onclick = () => { if (live.ws) micStop(); else micStart(); };
 
 // ───────────────────────── events ─────────────────────────
 function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(240, t.scrollHeight) + "px"; $("send").disabled = !busy && !t.value.trim() && !pendingImgs.length; }

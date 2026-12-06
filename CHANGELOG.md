@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased (1.8.5.dev7)
+### Live speech-to-text: WebSocket `/v1/audio/live` and dictation in the Web Console
+- One API for other apps (web, mobile, server-to-server): the client sends PCM 16-bit 16 kHz mono in binary frames, the server answers with JSON events `ready`, `partial`, `final` (text, start/end in seconds, language) and `end`. Control messages: `{"type":"start","language","prompt","strategy","silence_ms"}` and `{"type":"stop"}`. The WebSocket handshake and framing (RFC 6455) are written on the standard library, so the server still has no web dependencies. Browsers cannot set an Authorization header on a WebSocket, so the API key may also come as `?key=`.
+- Segmentation runs in the server, so every client behaves the same: 20 ms frame energy against an adaptive noise floor, speech after 60 ms above threshold (keeping 200 ms before the onset), a segment ends after `silence_ms` (default 500) of silence, and segments longer than 20 s are cut at the quietest point. Segments with less than 300 ms of speech are dropped as noise. The language of the first segment is kept for the rest.
+- `strategy: "segment"` sends a final per pause (level 1). `strategy: "stream"` also re-transcribes the open segment every 0.8 s while the transcriber is idle and sends it as `partial` (level 2 at the API level; an incremental engine path with a windowed encoder and reused KV can later serve the same protocol).
+- Web Console: a 🎙 button (shown when the server has an ASR model) streams the microphone and writes partial and final text into the message box, with a language choice (auto, Indonesian, English). ASR models are no longer offered in the chat model list.
+- `scripts/cek_asr_live.py` streams a WAV file at microphone speed (or faster) and reports every event, the final latency (receive time minus segment end) and the WER of the joined finals.
+
 ### Speech-to-text in the server: `/v1/audio/transcriptions`
 - OpenAI-compatible endpoint (multipart `file`, `language`, `prompt`; `response_format` json, text or verbose_json) and `bihaba-serve transcribe FILE --model <Qwen3-ASR>`. Start the server with `--asr-model <folder>`, or put the model in `--models-dir`; the ASR engine is loaded on the first transcription and kept apart from the chat model.
 - Any audio CoreAudio reads (wav, mp3, m4a/aac, flac, caf, aiff) is converted to 16 kHz mono WAV with macOS `afconvert`.

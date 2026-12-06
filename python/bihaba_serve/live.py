@@ -1,0 +1,278 @@
+"""STT live lewat WebSocket `/v1/audio/live` (stdlib saja: handshake & framing RFC 6455 ditulis di sini).
+
+Protokol (satu sesi = satu koneksi):
+  klien → {"type":"start","language":"id","prompt":"…","strategy":"segment"|"stream","silence_ms":500}   (opsional)
+  klien → frame biner: PCM 16-bit little-endian mono 16 kHz, potongan berapa saja (disarankan 100–200 ms)
+  klien → {"type":"stop"}   (sisa audio ditranskripsi, lalu "end")
+  server → {"type":"ready","model":…,"sample_rate":16000}
+  server → {"type":"partial","segment":n,"text":…}          (strategy "stream": teks sementara segmen terbuka)
+  server → {"type":"final","segment":n,"text":…,"start":s,"end":s,"language":…}
+  server → {"type":"end","text":<semua final>} | {"type":"error","message":…}
+
+Segmentasi di server (semua klien berperilaku sama): energi per frame 20 ms terhadap lantai derau adaptif; ucapan
+dimulai setelah 60 ms di atas ambang (dengan 200 ms sebelum onset ikut disimpan) dan berakhir setelah `silence_ms`
+hening. Segmen lebih dari LIVE_MAX detik dipotong di titik paling hening (asr.quietest). Strategi "segment" = tingkat 1
+(final per jeda); "stream" = tingkat 2 di tingkat API: segmen terbuka ditranskripsi ulang tiap PARTIAL_EVERY detik selama
+pekerja sedang menganggur. Versi engine yang inkremental (encoder berjendela + KV dipakai ulang) memakai protokol yang sama.
+"""
+from __future__ import annotations
+
+import array
+import base64
+import hashlib
+import json
+import math
+import queue
+import struct
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from .asr import SAMPLE_RATE, AsrError, quietest, write_pcm16
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+FRAME = 320                 # 20 ms
+LIVE_MAX = 20.0             # detik per segmen live sebelum dipotong paksa
+PARTIAL_EVERY = 0.8         # detik antar teks sementara (strategy "stream")
+MAX_MSG = 4 * 1024 * 1024   # batas satu pesan WebSocket
+
+
+def ws_accept(key: str) -> str:
+    return base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+
+
+class WsClosed(Exception):
+    pass
+
+
+class WsConn:
+    """Satu koneksi WebSocket server-side di atas rfile/wfile BaseHTTPRequestHandler."""
+
+    def __init__(self, rfile, wfile):
+        self.r, self.w = rfile, wfile
+        self.wlock = threading.Lock()
+        self.closed = False
+
+    def _read(self, n: int) -> bytes:
+        b = self.r.read(n)
+        if b is None or len(b) < n:
+            raise WsClosed()
+        return b
+
+    def recv(self) -> tuple[int, bytes]:
+        """→ (opcode, payload) untuk pesan teks (1) / biner (2) lengkap; ping dijawab, close → WsClosed."""
+        parts, op0 = [], None
+        while True:
+            h = self._read(2)
+            fin, op = h[0] & 0x80, h[0] & 0x0F
+            masked, ln = h[1] & 0x80, h[1] & 0x7F
+            if ln == 126:
+                ln = struct.unpack(">H", self._read(2))[0]
+            elif ln == 127:
+                ln = struct.unpack(">Q", self._read(8))[0]
+            if ln > MAX_MSG:
+                self.close(1009)
+                raise WsClosed()
+            mask = self._read(4) if masked else b"\0\0\0\0"
+            data = bytearray(self._read(ln))
+            if masked:
+                for i in range(len(data)):
+                    data[i] ^= mask[i & 3]
+            if op == 8:
+                self.close(1000)
+                raise WsClosed()
+            if op == 9:
+                self._send(10, bytes(data))
+                continue
+            if op == 10:
+                continue
+            if op in (1, 2):
+                op0, parts = op, [bytes(data)]
+            elif op == 0 and op0 is not None:
+                parts.append(bytes(data))
+            if fin and op0 is not None:
+                return op0, b"".join(parts)
+
+    def _send(self, op: int, data: bytes) -> None:
+        n = len(data)
+        head = bytes([0x80 | op]) + (bytes([n]) if n < 126 else
+                                     (bytes([126]) + struct.pack(">H", n) if n < 65536 else bytes([127]) + struct.pack(">Q", n)))
+        with self.wlock:
+            if self.closed:
+                return
+            try:
+                self.w.write(head + data)
+                self.w.flush()
+            except OSError:
+                self.closed = True
+
+    def send_json(self, obj: dict) -> None:
+        self._send(1, json.dumps(obj, ensure_ascii=False).encode())
+
+    def close(self, code: int = 1000) -> None:
+        if not self.closed:
+            self._send(8, struct.pack(">H", code))
+            self.closed = True
+
+
+def _vad_energy(pcm: array.array, f0: int) -> float:
+    s = 0
+    for x in pcm[f0:f0 + FRAME:2]:
+        s += x * x
+    return math.sqrt(s / (FRAME // 2))
+
+
+class LiveSession:
+    def __init__(self, ws: WsConn, asr, opts: dict):
+        self.ws, self.asr = ws, asr
+        self.language = opts.get("language") or None
+        self.context = opts.get("prompt") or None
+        self.strategy = "stream" if opts.get("strategy") == "stream" else "segment"
+        self.silence_frames = max(5, int(int(opts.get("silence_ms", 500)) / 20))
+        self.buf = array.array("h")        # audio sejak `base` (indeks sampel absolut)
+        self.base = 0
+        self.pos = 0                        # frame berikutnya yang belum diperiksa (indeks absolut)
+        self.noise = None
+        self.speech_start = None            # indeks absolut awal segmen terbuka
+        self.above = self.silent = self.voiced = 0
+        self.seg_id = 0
+        self.finals: list[str] = []
+        self.jobs: "queue.Queue[tuple | None]" = queue.Queue()
+        self.busy = threading.Event()
+        self.last_partial = 0.0
+        self.worker = threading.Thread(target=self._work, daemon=True)
+        self.worker.start()
+
+    # ── pekerja transkripsi ──
+    def _transcribe(self, pcm: array.array) -> dict:
+        with tempfile.TemporaryDirectory(prefix="bihaba-live-") as td:
+            wav = Path(td) / "seg.wav"
+            write_pcm16(wav, pcm)
+            return self.asr.transcribe_wav16k(wav, language=self.language, context=self.context)
+
+    def _work(self) -> None:
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                return
+            kind, sid, pcm, t0, t1 = job
+            self.busy.set()
+            try:
+                r = self._transcribe(pcm)
+                if kind == "final":
+                    if not self.language and r.get("language"):
+                        self.language = r["language"]          # bahasa segmen pertama dipakai seterusnya
+                    if r["text"]:
+                        self.finals.append(r["text"])
+                    self.ws.send_json({"type": "final", "segment": sid, "text": r["text"], "start": round(t0, 2),
+                                       "end": round(t1, 2), "language": r.get("language") or self.language})
+                elif sid == self.seg_id and self.speech_start is not None:   # partial basi dibuang
+                    self.ws.send_json({"type": "partial", "segment": sid, "text": r["text"]})
+            except AsrError as exc:
+                self.ws.send_json({"type": "error", "message": str(exc)})
+            finally:
+                self.busy.clear()
+
+    # ── segmentasi ──
+    def _emit(self, end: int) -> None:
+        s0 = self.speech_start
+        if s0 is not None and self.voiced >= 15:          # ≥ 300 ms ucapan; lebih pendek = derau
+            pcm = self.buf[s0 - self.base:end - self.base]
+            self.jobs.put(("final", self.seg_id, pcm, s0 / SAMPLE_RATE, end / SAMPLE_RATE))
+        self.seg_id += 1
+        self.speech_start = None
+        self.voiced = self.silent = self.above = 0
+        keep = max(0, end - self.base - 10 * FRAME)       # sisakan 200 ms sebagai pra-onset segmen berikutnya
+        del self.buf[:keep]
+        self.base += keep
+
+    def feed(self, data: bytes) -> None:
+        a = array.array("h")
+        a.frombytes(data[: len(data) // 2 * 2])
+        self.buf.extend(a)
+        end_abs = self.base + len(self.buf)
+        while self.pos + FRAME <= end_abs:
+            e = _vad_energy(self.buf, self.pos - self.base)
+            if self.noise is None:
+                self.noise = e
+            thr = max(300.0, self.noise * 3.0)
+            if self.speech_start is None:
+                if e > thr:
+                    self.above += 1
+                    if self.above >= 3:
+                        self.speech_start = max(self.base, self.pos - 12 * FRAME)   # 3 frame onset + 200 ms
+                        self.voiced, self.silent = self.above, 0
+                else:
+                    self.above = 0
+                    self.noise = 0.95 * self.noise + 0.05 * e
+                    keep = max(0, self.pos - self.base - 10 * FRAME)
+                    if keep > 5 * SAMPLE_RATE:                 # hening panjang: buang audio lama
+                        del self.buf[:keep]
+                        self.base += keep
+            else:
+                if e > thr:
+                    self.voiced += 1
+                    self.silent = 0
+                else:
+                    self.silent += 1
+                    if self.silent >= self.silence_frames:
+                        self._emit(self.pos + FRAME)
+                        self.pos += FRAME
+                        continue
+                if self.pos - self.speech_start > LIVE_MAX * SAMPLE_RATE:   # terlalu panjang: potong di titik hening
+                    lo = self.pos - self.base - 4 * SAMPLE_RATE
+                    cut = quietest(self.buf, max(0, lo), self.pos - self.base) + self.base
+                    self._emit(cut)
+                    self.speech_start, self.voiced = cut, 15
+            self.pos += FRAME
+        if (self.strategy == "stream" and self.speech_start is not None and not self.busy.is_set()
+                and self.jobs.empty() and time.monotonic() - self.last_partial >= PARTIAL_EVERY
+                and end_abs - self.speech_start >= SAMPLE_RATE):
+            self.last_partial = time.monotonic()
+            pcm = self.buf[self.speech_start - self.base:]
+            self.jobs.put(("partial", self.seg_id, pcm, 0.0, 0.0))
+
+    def finish(self) -> None:
+        if self.speech_start is not None:
+            self.voiced = max(self.voiced, 15)
+            self._emit(self.base + len(self.buf))
+        self.jobs.put(None)
+        self.worker.join()
+        self.ws.send_json({"type": "end", "text": " ".join(self.finals)})
+
+
+def serve_live(ws: WsConn, asr) -> None:
+    """Loop satu koneksi: pesan teks = kontrol, biner = audio."""
+    sess = None
+    try:
+        while True:
+            op, data = ws.recv()
+            if op == 1:
+                try:
+                    msg = json.loads(data.decode("utf-8", "replace"))
+                except ValueError:
+                    ws.send_json({"type": "error", "message": "pesan kontrol harus JSON"})
+                    continue
+                t = msg.get("type")
+                if t == "start" and sess is None:
+                    sess = LiveSession(ws, asr, msg)
+                    ws.send_json({"type": "ready", "model": asr.info.name, "sample_rate": SAMPLE_RATE,
+                                  "strategy": sess.strategy})
+                elif t == "stop":
+                    if sess:
+                        sess.finish()
+                        sess = None
+                    else:
+                        ws.send_json({"type": "end", "text": ""})
+                    ws.close(1000)
+                    return
+            elif op == 2:
+                if sess is None:   # audio tanpa "start": pakai default
+                    sess = LiveSession(ws, asr, {})
+                    ws.send_json({"type": "ready", "model": asr.info.name, "sample_rate": SAMPLE_RATE,
+                                  "strategy": sess.strategy})
+                sess.feed(data)
+    except WsClosed:
+        if sess:
+            sess.jobs.put(None)
