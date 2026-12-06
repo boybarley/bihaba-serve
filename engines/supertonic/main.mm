@@ -1,7 +1,8 @@
 // bihaba-supertonic — port Metal Supertonic 3 (Created by Boy Barley, Bihaba — Team Pasai Aceh)
 //
 // Tahap 2a: vocoder. Uji terhadap acuan ONNX (scripts/supertonic_ekstrak.py):
-//   ./build/bihaba-supertonic --vocoder-test ~/bihaba-acuan/supertonic [--wav /tmp/voc.wav]
+//   ./build/bihaba-supertonic --vocoder-test ~/bihaba-acuan/supertonic [--mode half|f32|both] [--wav /tmp/voc.wav]
+// half = GEMM half (cepat), f32 = GEMM float32 (presisi); both (bawaan) menjalankan keduanya.
 // Membaca <dir>/vocoder.safetensors dan <dir>/ref/vocoder_0.npz (in_latent → out_wav_tts).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -21,7 +22,7 @@ static bool write_wav16(const std::string& path, const std::vector<float>& x, in
     return true;
 }
 
-static int vocoder_test(const std::string& dir, const std::string& wav_out) {
+static int vocoder_test(const std::string& dir, const std::string& wav_out, bool f32) {
     std::vector<uint8_t> z;
     const std::string npz = dir + "/ref/vocoder_0.npz";
     if (!st_read_file(npz, z)) { fprintf(stderr, "tidak bisa membaca %s\n", npz.c_str()); return 1; }
@@ -32,6 +33,7 @@ static int vocoder_test(const std::string& dir, const std::string& wav_out) {
     const bool has_ref = st_npz_get(z, "out_wav_tts", ref, sr);
     const int L = int(sl[2]);
     StVocoder voc;
+    voc.f32 = f32;
     if (!voc.load(dir + "/vocoder.safetensors", MTLCreateSystemDefaultDevice())) { fprintf(stderr, "vocoder: %s\n", voc.err.c_str()); return 1; }
     std::vector<float> wav; double gpu = 0, best = 1e30, wall = 1e30;
     for (int r = 0; r < 4; ++r) {   // 1 pemanasan + 3
@@ -41,8 +43,8 @@ static int vocoder_test(const std::string& dir, const std::string& wav_out) {
         if (r > 0) { best = std::min(best, gpu); wall = std::min(wall, w); }
     }
     const double sec = wav.size() / 44100.0;
-    printf("▸ vocoder: latent [144, %d] → %zu sampel (%.2f s @ 44.1 kHz) | muat %.0f ms | GPU %.1f ms, dinding %.1f ms (%.0f× real-time)\n",
-           L, wav.size(), sec, voc.load_ms, best, wall, sec * 1000.0 / wall);
+    printf("▸ vocoder [%s]: latent [144, %d] → %zu sampel (%.2f s @ 44.1 kHz) | muat %.0f ms | GPU %.1f ms, dinding %.1f ms (%.0f× real-time)\n",
+           f32 ? "f32" : "half", L, wav.size(), sec, voc.load_ms, best, wall, sec * 1000.0 / wall);
     if (has_ref) {
         if (ref.size() != wav.size()) printf("   ⚠ panjang acuan %zu ≠ %zu — dibandingkan sepanjang yang lebih pendek\n", ref.size(), wav.size());
         const size_t n = std::min(ref.size(), wav.size());
@@ -65,19 +67,24 @@ static int vocoder_test(const std::string& dir, const std::string& wav_out) {
 
 int main(int argc, char** argv) {
     @autoreleasepool {
-        std::string vt, wav;
+        std::string vt, wav, mode = "both";
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--vocoder-test" && i + 1 < argc) vt = argv[++i];
             else if (a == "--wav" && i + 1 < argc) wav = argv[++i];
+            else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
             else { fprintf(stderr, "argumen tidak dikenal: %s\n", a.c_str()); vt.clear(); break; }
         }
         if (vt.empty()) {
-            fprintf(stderr, "pakai: bihaba-supertonic --vocoder-test DIR_ACUAN [--wav keluar.wav]\n"
+            fprintf(stderr, "pakai: bihaba-supertonic --vocoder-test DIR_ACUAN [--mode half|f32|both] [--wav keluar.wav]\n"
                             "  DIR_ACUAN = keluaran scripts/supertonic_ekstrak.py (vocoder.safetensors, ref/vocoder_0.npz)\n");
             return 2;
         }
         if (vt[0] == '~') if (const char* h = getenv("HOME")) vt = std::string(h) + vt.substr(1);
-        return vocoder_test(vt, wav);
+        if (mode != "half" && mode != "f32" && mode != "both") { fprintf(stderr, "--mode: half | f32 | both\n"); return 2; }
+        int rc = 0;
+        if (mode != "f32") rc |= vocoder_test(vt, mode == "half" ? wav : "", false);
+        if (mode != "half") rc |= vocoder_test(vt, wav, true);
+        return rc;
     }
 }
