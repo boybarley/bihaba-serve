@@ -141,7 +141,10 @@ def encode(pcm: bytes, sr: int, fmt: str) -> bytes:
     with tempfile.TemporaryDirectory(prefix="bihaba-tts-") as td:
         a, b = Path(td) / "a.wav", Path(td) / f"b.{fmt}"
         a.write_bytes(wav)
-        r = subprocess.run(["afconvert", *args, str(a), str(b)], capture_output=True, text=True)
+        try:
+            r = subprocess.run(["afconvert", *args, str(a), str(b)], capture_output=True, text=True)
+        except FileNotFoundError:
+            raise TtsError(f"response_format {fmt} butuh afconvert (macOS); pakai wav atau pcm")
         if r.returncode != 0 or not b.exists():
             raise TtsError(f"konversi {fmt} gagal: {(r.stderr or r.stdout).strip()[:200]}")
         return b.read_bytes()

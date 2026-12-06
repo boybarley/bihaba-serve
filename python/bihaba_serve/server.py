@@ -259,6 +259,9 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             except AsrError as exc:
                 self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
                 return
+            except Exception as exc:
+                self._send_json(500, {"error": {"message": f"transkripsi gagal: {type(exc).__name__}: {exc}"}})
+                return
             pool.total_requests += 1
             if fmt == "text":
                 body = (r["text"] + "\n").encode()
@@ -298,6 +301,9 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                                             float(req.get("speed") or 1.0), fmt)
                 except (TtsError, ValueError) as exc:
                     self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                    return
+                except Exception as exc:   # adapter/konverter: jawab JSON, jangan putuskan koneksi tanpa respons
+                    self._send_json(500, {"error": {"message": f"text-to-speech gagal: {type(exc).__name__}: {exc}"}})
                     return
                 pool.total_requests += 1
                 self.send_response(200)
