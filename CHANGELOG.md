@@ -3,13 +3,14 @@
 ## Unreleased (1.8.5.dev7)
 ### Cheaper 2-row verification on MoE models
 Verifying a 1-token draft (2 rows) on Qwen4 cost 1.83× a decode step, measured with `--profile`; ideally it is closer to 1.2× outside the experts. Two causes:
-- The split-K hyper-connection path, chosen for M ≥ 2 because it is fastest at M=8, is the slowest at M=2: 93 µs per sub-layer against 58 µs for the plain down-projection plus the fused up/mix. It now starts at M=3 (`BIHABA_Q4_SK_MIN`). Sweep: n2 25.3 → 21.1 ms; n4–n8 keep split-K.
+- The split-K hyper-connection path, chosen for M ≥ 2 because it is fastest at M=8, is the slowest at M=2: 93 µs per sub-layer against 58 µs for the plain down-projection plus the fused up/mix. It now starts at M=4 (`BIHABA_Q4_SK_MIN`). Sweep: n2 25.3 → 21.0 ms, n3 31.1 → 28.9 ms; n4–n8 keep split-K.
 - The wide 2-row kernels (`w16m`) were off for every MoE model. They are now on for M=2 (Qwen4 lm_head at M=2: 2.13 → 1.52 ms). The 3-row variant stays off: it made n3 worse (31.1 → 42.2 ms).
-Qwen4 n2: 1.83× → 1.54× a decode step. This matters most for n-gram speculation on real text, where many steps verify only 1–2 draft tokens.
+Qwen4 n2: 1.83× → 1.5× a decode step, n3: 2.21× → 2.08×. All test classes stay identical, the MoE chat answers included. This matters most for n-gram speculation on real text, where many steps verify only 1–2 draft tokens.
 
 ### Qwen4 MTP (preparation, no engine change yet)
 - `scripts/ambil_mtp_q4.py` extracts the Qwen4 MTP layer (31 `mtp.*` tensors, which MLX conversions drop) from the last three shards of the original `Qwen/Qwen4-35B-A3B` checkpoint into `<model>/mtp/mtp.safetensors` (66 tensors, 0.46 GiB). Nothing is guessed: the conversion rules are calibrated on the backbone tensors that the same shards contain against the MLX model (cos 0.993–0.995 for every quantized type, norms stored as 1 + w, `block_inject_weight` appended to `input_mix_weight_down`, experts gate before up: cos 0.995 against −0.0003).
 - `scripts/ukur_mtp_q4.py` measures draft acceptance offline with mlx-lm (prose, chat, code; draft depth 1–3, teacher-forced like a speculative verify step), before any kernel is written.
+- Result (128 greedy tokens per prompt): first-draft acceptance 47% on prose, 65% on chat, 94% on code; the second and third drafts drop to 13–60% conditional. With the measured verify costs (n2 1.5×, draft ≈ 0.09×), one gated draft gives about 1.0× on prose, 1.09× on chat and 1.19× on code. The engine implementation is deferred: the gain is moderate, and n-gram speculation already covers much of chat and code. The structure is confirmed: adding the next-token embedding to every stream is required (68.5% against 14.8% without).
 
 ### Name: Bihaba-Metal
 - The runtime is now called **Bihaba-Metal** everywhere (README, source headers, startup banners of both engines, `"engine"` in the server response). Taalas is the name of an existing AI chip company, and one name for the runtime is clearer.

@@ -2004,7 +2004,8 @@ struct Qwen35Engine {
     // upmix fusi 104 µs vs act+up+mix terpisah 29 µs → jalur split (non-fusi) untuk M ≥ q4_sk_min; M=1 tetap fusi.
     // 1.8.5.dev7: di M=2 split-K justru paling lambat (93 µs per sub-layer vs down + upmix fusi 58 µs). Sapuan langkah
     // verifikasi (w16m): SK_MIN 2 → n2 25.3 ms (1.83×); 3 → 21.1 ms (1.54×); n4..n8 tetap paling cepat dengan split-K.
-    int q4_sk_min = 3;
+    // Tanpa w16m3: SK_MIN 3 → n3 31.4 ms (2.20×), 4 → 28.9 ms (2.08×) → split-K mulai M=4.
+    int q4_sk_min = 4;
     bool q4_sk(int M, const QTensor* dn4) const { return q4_splitk && M >= q4_sk_min && dn4 && dn4[0].N > 0; }
     void enc_q4_hc_mix(id<MTLComputeCommandEncoder> e, int M, const QTensor& down, const QTensor& up, const QTensor* dn4 = nullptr) {
         const bool sk = q4_sk(M, dn4);
