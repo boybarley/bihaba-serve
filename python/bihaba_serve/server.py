@@ -126,7 +126,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     "top_k": act.active_top_k if act else 0,
                     "max_seq": act.max_seq if act else 0,
                     "baked_prefix_tokens": act.baked_toks if act else 0,
-                    "asr_model": next(iter(getattr(pool, "asr_catalog", {})), None),
+                    "asr_model": next(iter(getattr(pool, 'asr_catalog', {})), None),
                     "total_requests": pool.total_requests,
                     "uptime_sec": round(time.time() - pool.started_at, 1),
                 })
@@ -141,7 +141,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 ] + [
                     {"id": name, "object": "model", "owned_by": "bihaba-serve", "engine": info.engine,
                      "arch": info.model_type, "task": "transcription"}
-                    for name, info in getattr(pool, "asr_catalog", {}).items()
+                    for name, info in getattr(pool, 'asr_catalog', {}).items()
                 ]
                 self._send_json(200, {"object": "list", "data": data})
             else:
@@ -340,8 +340,8 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
         print(f"   Catalog: {', '.join(pool.catalog.keys())} (hot-swap enabled)")
     print(f"   UI     : http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/  ← buka di browser")
     print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/models | /v1/state/bake | /v1/state/clear | /health")
-    if getattr(pool, "asr_catalog", {}):
-        print(f"   STT    : {', '.join(getattr(pool, "asr_catalog", {}))} (dimuat saat transkripsi pertama)")
+    if getattr(pool, 'asr_catalog', {}):
+        print(f"   STT    : {', '.join(getattr(pool, 'asr_catalog', {}))} (dimuat saat transkripsi pertama)")
     print(f"   Auth   : {'API key aktif' if api_key else 'TANPA API key'} | CORS: {cors_origin or 'mati'} | "
           f"state-dir: {state_dir or '(bake ke file via HTTP mati)'}")
     if exposed and not api_key:

@@ -340,6 +340,20 @@ class TestAsrHelpers(unittest.TestCase):
                             "<|audio_end|><|im_end|>\n<|im_start|>assistant\nlanguage Indonesian<asr_text>")
         self.assertTrue(prompt_text(None, " istilah: Metal ").startswith("<|im_start|>system\nistilah: Metal\n<|im_end|>"))
 
+    def test_split_points_in_silence(self):
+        import array, math
+        from bihaba_serve import asr
+        sr = asr.SAMPLE_RATE
+        pcm = array.array("h", [0]) * (100 * sr)
+        for i in range(100 * sr):
+            if (i / sr) % 7.0 > 0.4:
+                pcm[i] = int(8000 * math.sin(2 * math.pi * 220 * i / sr))
+        cuts = asr.split_points(pcm)
+        self.assertEqual(cuts[0], 0)
+        self.assertEqual(cuts[-1], len(pcm))
+        self.assertTrue(all(b - a <= asr.SEG_MAX * sr for a, b in zip(cuts, cuts[1:])))
+        self.assertTrue(all((c / sr) % 7.0 <= 0.4 for c in cuts[1:-1]))
+
     def test_detect_asr(self):
         from bihaba_serve.detector import detect_model
         with tempfile.TemporaryDirectory() as td:

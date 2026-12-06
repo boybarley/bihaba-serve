@@ -5,6 +5,7 @@
 - OpenAI-compatible endpoint (multipart `file`, `language`, `prompt`; `response_format` json, text or verbose_json) and `bihaba-serve transcribe FILE --model <Qwen3-ASR>`. Start the server with `--asr-model <folder>`, or put the model in `--models-dir`; the ASR engine is loaded on the first transcription and kept apart from the chat model.
 - Any audio CoreAudio reads (wav, mp3, m4a/aac, flac, caf, aiff) is converted to 16 kHz mono WAV with macOS `afconvert`.
 - The prompt follows mlx-audio's `_build_prompt` with one `<|audio_pad|>`; the transformer engine runs the audio encoder, expands the pad to the N encoder tokens and injects the embeddings in prefill (the same path as `--asr-test`). The KV before the audio is reused; from the audio on it is recomputed. The language is auto-detected (`language X<asr_text>`) unless given (ISO codes such as `id` map to Qwen3-ASR names).
+- Audio longer than 40 s is cut at the quietest 20 ms frame in the 8 s before each 30 s mark, and the language detected in the first segment is used for the rest. One 392 s pass could lose its way: the Indonesian 5-minute clip as M4A was detected as Malay and repeated itself (WER 40.8%, against 1.8% as WAV).
 - Qwen3-ASR models are detected (`qwen3_asr`) and kept out of the chat catalog. `scripts/cek_asr_api.py` checks that the prompt ids equal mlx-audio's and measures WER and speed through the server path, also with M4A input.
 
 ### Cheaper 2-row verification on MoE models

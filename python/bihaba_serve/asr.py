@@ -10,6 +10,7 @@ Format prompt mengikuti mlx-audio `_build_prompt`:
 """
 from __future__ import annotations
 
+import array
 import json
 import math
 import shutil
@@ -65,6 +66,51 @@ def wav_seconds(path: Path) -> float:
         return w.getnframes() / float(w.getframerate() or SAMPLE_RATE)
 
 
+# Audio panjang dipotong di titik paling hening dekat tiap SEG_TARGET detik (jendela pencarian SEG_SEARCH detik
+# sebelum target), seperti chunking mlx-audio. Satu tarikan 392 s bisa kehilangan arah (deteksi bahasa jatuh ke
+# Melayu, teks berulang: WER 40.8% pada M4A); segmen ≈ 30 s membatasi kerusakan dan dipakai ulang mode live.
+SEG_TARGET, SEG_MAX, SEG_SEARCH = 30.0, 40.0, 8.0
+
+
+def read_pcm16(path: Path) -> array.array:
+    with wave.open(str(path), "rb") as w:
+        if w.getsampwidth() != 2 or w.getnchannels() != 1:
+            raise AsrError("internal: WAV harus PCM16 mono")
+        a = array.array("h")
+        a.frombytes(w.readframes(w.getnframes()))
+    return a
+
+
+def write_pcm16(path: Path, pcm: array.array) -> None:
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(SAMPLE_RATE)
+        w.writeframes(pcm.tobytes())
+
+
+def quietest(pcm: array.array, lo: int, hi: int, frame: int = 320, stride: int = 4) -> int:
+    """Indeks sampel di tengah frame 20 ms paling hening di [lo, hi) (energi dari tiap `stride` sampel)."""
+    best, best_e = (lo + hi) // 2, None
+    for f0 in range(max(0, lo), max(lo, hi - frame), frame // 2):
+        seg = pcm[f0:f0 + frame:stride]
+        e = sum(x * x for x in seg)
+        if best_e is None or e < best_e:
+            best, best_e = f0 + frame // 2, e
+    return best
+
+
+def split_points(pcm: array.array) -> list[int]:
+    """Batas segmen (indeks sampel), termasuk 0 dan len(pcm)."""
+    n, sr = len(pcm), SAMPLE_RATE
+    cuts, start = [0], 0
+    while n - start > int(SEG_MAX * sr):
+        target = start + int(SEG_TARGET * sr)
+        cut = quietest(pcm, target - int(SEG_SEARCH * sr), target + int(2 * sr))
+        cuts.append(cut)
+        start = cut
+    cuts.append(n)
+    return cuts
+
+
 class AsrService:
     """Satu engine ASR, dibuat saat permintaan pertama; satu transkripsi pada satu waktu."""
 
@@ -101,6 +147,29 @@ class AsrService:
 
     def transcribe_wav16k(self, wav: Path, language: str | None = None, context: str | None = None,
                           max_tokens: int | None = None) -> dict:
+        """Audio > SEG_MAX detik dipotong di titik hening; bahasa segmen pertama dipakai untuk segmen berikutnya."""
+        dur = wav_seconds(wav)
+        if dur <= SEG_MAX:
+            return self._satu(wav, language, context, max_tokens)
+        pcm = read_pcm16(wav)
+        cuts = split_points(pcm)
+        texts, lang, agg = [], language, {"audio_tok": 0, "audio_ms": 0.0, "prefill_ms": 0.0, "ms": 0.0, "tokens": 0}
+        with tempfile.TemporaryDirectory(prefix="bihaba-asr-seg-") as td:
+            for i in range(len(cuts) - 1):
+                seg = Path(td) / f"seg{i}.wav"
+                write_pcm16(seg, pcm[cuts[i]:cuts[i + 1]])
+                r = self._satu(seg, lang, context, max_tokens)
+                if r["text"]:
+                    texts.append(r["text"])
+                lang = lang or r["language"]
+                for k in agg:
+                    agg[k] += r["stats"].get(k, 0) or 0
+        agg["tps"] = round(agg["tokens"] * 1000.0 / agg["ms"], 1) if agg["ms"] else 0.0
+        agg["segments"] = len(cuts) - 1
+        return {"text": " ".join(texts), "language": self.nama_bahasa(lang) if lang else None,
+                "duration": round(dur, 3), "stats": agg}
+
+    def _satu(self, wav: Path, language: str | None, context: str | None, max_tokens: int | None) -> dict:
         dur = wav_seconds(wav)
         ids = self.prompt_ids(language, context)
         audio_tok = 13 * math.ceil(dur) + 13   # 13 token encoder per detik audio (blok 100 frame mel)
