@@ -60,6 +60,7 @@ struct StSafetensors {
         out.resize(n);
         if (dt == "F32") memcpy(out.data(), p, n * 4);
         else if (dt == "F16") { const uint16_t* q = (const uint16_t*)p; for (size_t i = 0; i < n; ++i) { __fp16 h; memcpy(&h, &q[i], 2); out[i] = float(h); } }
+        else if (dt == "I64") { const int64_t* q = (const int64_t*)p; for (size_t i = 0; i < n; ++i) out[i] = float(q[i]); }
         else { err = "dtype " + dt + " belum didukung untuk " + key; return false; }
         return true;
     }
@@ -312,9 +313,9 @@ struct StVocoder {
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         im2col(e, b_x0, b_cols, T, LD, KIN, 1, nil, nil);
         gemm(e, 0, b_cols, in_w, in_b, b_h, T, C, LD * KIN);
-        const struct { int x, y; } tc{T, C};   // = int2 Metal
+        const struct { int R, C, use_mask; } tc{T, C, 0};   // = StResP (tanpa mask)
         for (const Blk& k : blk) {
-            struct { int T, C, dil; float eps; } dp{T, C, k.dil, 1e-6f};
+            struct { int T, C, dil, K, padL; float eps; } dp{T, C, k.dil, KIN, (KIN - 1) * k.dil, 1e-6f};
             [e setComputePipelineState:pso_dwln];
             [e setBuffer:b_h offset:0 atIndex:0]; [e setBuffer:k.dw_w offset:0 atIndex:1]; [e setBuffer:k.dw_b offset:0 atIndex:2];
             [e setBuffer:k.ln_w offset:0 atIndex:3]; [e setBuffer:k.ln_b offset:0 atIndex:4]; [e setBuffer:b_ln offset:0 atIndex:5];
@@ -324,7 +325,7 @@ struct StVocoder {
             gemm(e, 0, b_f, k.pw2_w, k.pw2_b, b_y, T, C, F);
             [e setComputePipelineState:pso_resg];
             [e setBuffer:b_h offset:0 atIndex:0]; [e setBuffer:b_y offset:0 atIndex:1]; [e setBuffer:k.gamma offset:0 atIndex:2];
-            [e setBytes:&tc length:sizeof(tc) atIndex:3];
+            [e setBuffer:b_y offset:0 atIndex:3]; [e setBytes:&tc length:sizeof(tc) atIndex:4];
             [e dispatchThreads:MTLSizeMake(NSUInteger(T) * C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
         im2col(e, b_h, b_cols, T, C, KHEAD, 1, bn_s, bn_t);

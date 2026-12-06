@@ -28,7 +28,7 @@ transformer: $(BUILD_DIR)
 	@echo "✓ Built $(BUILD_DIR)/bihaba-transformer"
 
 supertonic: $(BUILD_DIR)
-	@echo "▸ Compiling bihaba-supertonic (Supertonic 3 TTS, port Metal — tahap vocoder)..."
+	@echo "▸ Compiling bihaba-supertonic (Supertonic 3 TTS, port Metal — vocoder + vector estimator)..."
 	$(CXX) $(CXXFLAGS) engines/supertonic/main.mm $(FRAMEWORKS) -o $(BUILD_DIR)/bihaba-supertonic
 	@cp engines/supertonic/kernels.metal $(BUILD_DIR)/supertonic_kernels.metal
 	@cp engines/qwen35/vision.metal $(BUILD_DIR)/qwen35_vision.metal

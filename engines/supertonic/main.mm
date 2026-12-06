@@ -1,6 +1,7 @@
 // bihaba-supertonic — port Metal Supertonic 3 (Created by Boy Barley, Bihaba — Team Pasai Aceh)
 //
-// Tahap 2a: vocoder. Uji terhadap acuan ONNX (scripts/supertonic_ekstrak.py):
+// Tahap 2a: vocoder; 2b: vector estimator (flow matching). Uji terhadap acuan ONNX (scripts/supertonic_ekstrak.py):
+//   ./build/bihaba-supertonic --ve-test ~/bihaba-acuan/supertonic [--wav /tmp/ve.wav]
 //   ./build/bihaba-supertonic --vocoder-test ~/bihaba-acuan/supertonic [--mode half|f32|both] [--wav /tmp/voc.wav]
 // half = GEMM half (cepat), f32 = GEMM float32 (presisi); both (bawaan) menjalankan keduanya.
 // Membaca <dir>/vocoder.safetensors dan <dir>/ref/vocoder_0.npz (in_latent → out_wav_tts).
@@ -8,6 +9,7 @@
 #import <Metal/Metal.h>
 #include <cstdio>
 #include "vocoder.h"
+#include "vector_estimator.h"
 
 static bool write_wav16(const std::string& path, const std::vector<float>& x, int sr) {
     FILE* f = fopen(path.c_str(), "wb");
@@ -65,18 +67,102 @@ static int vocoder_test(const std::string& dir, const std::string& wav_out, bool
     return 0;
 }
 
+
+struct StCmp { double cs, snr, mx; };
+static StCmp st_compare(const std::vector<float>& a, const std::vector<float>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    double ab = 0, aa = 0, bb = 0, ee = 0, mx = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double x = a[i], y = b[i];
+        ab += x * y; aa += x * x; bb += y * y; ee += (x - y) * (x - y); mx = std::max(mx, std::fabs(x - y));
+    }
+    return {ab / (std::sqrt(aa * bb) + 1e-30), 10.0 * std::log10(bb / (ee + 1e-30)), mx};
+}
+
+// vector estimator: tiap langkah dari masukan acuan, lalu berantai 8 langkah dari derau awal (+ vocoder bila ada)
+static int ve_test(const std::string& dir, const std::string& wav_out) {
+    struct Ref { std::vector<float> x, temb, sty, lm, tm, cur, tot, out; std::vector<long> sx, st; };
+    std::vector<Ref> refs;
+    for (int k = 0;; ++k) {
+        std::vector<uint8_t> z;
+        if (!st_read_file(dir + "/ref/vector_estimator_" + std::to_string(k) + ".npz", z)) break;
+        Ref r; std::vector<long> s;
+        if (!st_npz_get(z, "in_noisy_latent", r.x, r.sx) || !st_npz_get(z, "in_text_emb", r.temb, r.st) ||
+            !st_npz_get(z, "in_style_ttl", r.sty, s) || !st_npz_get(z, "in_latent_mask", r.lm, s) ||
+            !st_npz_get(z, "in_text_mask", r.tm, s) || !st_npz_get(z, "in_current_step", r.cur, s) ||
+            !st_npz_get(z, "in_total_step", r.tot, s) || !st_npz_get(z, "out_denoised_latent", r.out, s)) {
+            fprintf(stderr, "vector_estimator_%d.npz: kunci hilang / bukan float32\n", k); return 1;
+        }
+        refs.push_back(std::move(r));
+    }
+    if (refs.empty()) { fprintf(stderr, "tidak ada %s/ref/vector_estimator_0.npz\n", dir.c_str()); return 1; }
+    const Ref& r0 = refs[0];
+    if (r0.sx.size() != 3 || r0.sx[1] != 144 || r0.st.size() != 3 || r0.st[1] != 256) { fprintf(stderr, "bentuk masukan tak terduga\n"); return 1; }
+    const int L = int(r0.sx[2]), Lt = int(r0.st[2]);
+    for (float v : r0.tm) if (v != 1.0f) { fprintf(stderr, "text_mask tidak penuh (batch > 1?) — belum didukung\n"); return 1; }
+    StVectorEstimator ve;
+    if (!ve.load(dir + "/vector_estimator.safetensors", MTLCreateSystemDefaultDevice())) { fprintf(stderr, "vector estimator: %s\n", ve.err.c_str()); return 1; }
+    auto t0 = std::chrono::high_resolution_clock::now();
+    if (!ve.prepare(r0.temb, Lt, r0.sty, r0.lm)) { fprintf(stderr, "vector estimator: %s\n", ve.err.c_str()); return 1; }
+    const double prep_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+    printf("▸ vector estimator: L %d, teks %d | muat %.0f ms | siapkan K/V teks+gaya %.1f ms | kepala teks %d×%d, gaya %d×%d | CFG %.3f / %.3f\n",
+           L, Lt, ve.load_ms, prep_ms, ve.H, ve.D, ve.sH, ve.sD, ve.cfg_c3, ve.cfg_c4);
+    std::vector<float> y; double gpu = 0, worst = 1.0, gsum = 0;
+    for (size_t k = 0; k < refs.size(); ++k) {
+        const Ref& r = refs[k];
+        if (!ve.step(r.x, r.cur[0], r.tot[0], y, &gpu)) { fprintf(stderr, "vector estimator: %s\n", ve.err.c_str()); return 1; }
+        // bandingkan perubahan (out − x), bukan hanya out: x mendominasi out sehingga cos out terlalu longgar
+        std::vector<float> dy(y.size()), dr(y.size());
+        for (size_t i = 0; i < y.size(); ++i) { dy[i] = y[i] - r.x[i]; dr[i] = r.out[i] - r.x[i]; }
+        const StCmp c = st_compare(y, r.out), cd = st_compare(dy, dr);
+        worst = std::min(worst, cd.cs); gsum += gpu;
+        printf("   langkah %zu (t=%.0f/%.0f): keluaran cos %.6f, maks |Δ| %.5f | perubahan cos %.6f, SNR %.1f dB | GPU %.1f ms\n",
+               k, r.cur[0], r.tot[0], c.cs, c.mx, cd.cs, cd.snr, gpu);
+    }
+    printf("   %s (perubahan per langkah, cos minimum %.6f) | rata-rata GPU %.1f ms/langkah\n",
+           worst >= 0.9999 ? "✓ LULUS" : worst >= 0.999 ? "~ hampir" : "✗ GAGAL", worst, gsum / refs.size());
+    // berantai: derau awal → semua langkah dengan keluaran kita sendiri
+    std::vector<float> x = r0.x;
+    auto tc = std::chrono::high_resolution_clock::now();
+    for (size_t k = 0; k < refs.size(); ++k) {
+        if (!ve.step(x, refs[k].cur[0], refs[k].tot[0], y, nullptr)) { fprintf(stderr, "vector estimator: %s\n", ve.err.c_str()); return 1; }
+        x.swap(y);
+    }
+    const double chain_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tc).count();
+    const StCmp cc = st_compare(x, refs.back().out);
+    printf("   berantai %zu langkah: latent akhir cos %.6f, SNR %.1f dB, maks |Δ| %.5f | dinding %.0f ms\n", refs.size(), cc.cs, cc.snr, cc.mx, chain_ms);
+    std::vector<uint8_t> z;
+    std::vector<float> wref; std::vector<long> sw;
+    if (st_read_file(dir + "/ref/vocoder_0.npz", z) && st_npz_get(z, "out_wav_tts", wref, sw)) {
+        StVocoder voc;
+        if (!voc.load(dir + "/vocoder.safetensors", ve.dev)) { fprintf(stderr, "vocoder: %s\n", voc.err.c_str()); return 1; }
+        std::vector<float> wav;
+        if (!voc.run(x, L, wav)) { fprintf(stderr, "vocoder: %s\n", voc.err.c_str()); return 1; }
+        const StCmp cw = st_compare(wav, wref);
+        printf("   + vocoder: gelombang akhir vs ONNX cos %.6f, SNR %.1f dB\n", cw.cs, cw.snr);
+        if (!wav_out.empty() && write_wav16(wav_out, wav, 44100)) printf("   → %s\n", wav_out.c_str());
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
-        std::string vt, wav, mode = "both";
+        std::string vt, ve, wav, mode = "both";
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--vocoder-test" && i + 1 < argc) vt = argv[++i];
+            else if (a == "--ve-test" && i + 1 < argc) ve = argv[++i];
             else if (a == "--wav" && i + 1 < argc) wav = argv[++i];
             else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
-            else { fprintf(stderr, "argumen tidak dikenal: %s\n", a.c_str()); vt.clear(); break; }
+            else { fprintf(stderr, "argumen tidak dikenal: %s\n", a.c_str()); vt.clear(); ve.clear(); break; }
+        }
+        if (!ve.empty()) {
+            if (ve[0] == '~') if (const char* h = getenv("HOME")) ve = std::string(h) + ve.substr(1);
+            return ve_test(ve, wav);
         }
         if (vt.empty()) {
             fprintf(stderr, "pakai: bihaba-supertonic --vocoder-test DIR_ACUAN [--mode half|f32|both] [--wav keluar.wav]\n"
+                            "       bihaba-supertonic --ve-test DIR_ACUAN [--wav keluar.wav]\n"
                             "  DIR_ACUAN = keluaran scripts/supertonic_ekstrak.py (vocoder.safetensors, ref/vocoder_0.npz)\n");
             return 2;
         }
