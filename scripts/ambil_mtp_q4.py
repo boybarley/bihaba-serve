@@ -52,6 +52,9 @@ class Toko:
 
 
 def cos(a: mx.array, b: mx.array) -> float:
+    if a.shape != b.shape:
+        print(f"   ! bentuk beda {a.shape} vs {b.shape}")
+        return float("nan")
     a, b = a.astype(mx.float32).reshape(-1), b.astype(mx.float32).reshape(-1)
     return float((a * b).sum() / (mx.sqrt((a * a).sum() * (b * b).sum()) + 1e-12))
 
@@ -102,6 +105,14 @@ def main() -> int:
         if w.shape[1] == I and w.shape[2] == H:
             return mx.swapaxes(w, 1, 2)
         raise ValueError(f"bentuk down_proj tak dikenal {w.shape}")
+
+    def gabung_inject(w: mx.array, inj: mx.array) -> mx.array:
+        """input_mix_weight_down [lr, hc·H] + block_inject_weight → [lr + hc, hc·H] (urutan engine: low-rank lalu inject)."""
+        if inj.ndim == 2 and inj.shape[1] == w.shape[1]:
+            return mx.concatenate([w, inj.astype(w.dtype)], axis=0)
+        if inj.ndim == 2 and inj.shape[0] == w.shape[1]:
+            return mx.concatenate([w, mx.swapaxes(inj, 0, 1).astype(w.dtype)], axis=0)
+        raise ValueError(f"bentuk block_inject_weight tak dikenal {inj.shape} untuk down {w.shape}")
 
     def dequant(k_mlx_w: str) -> tuple[mx.array, int, int] | None:
         base = k_mlx_w[: -len(".weight")]
@@ -176,9 +187,25 @@ def main() -> int:
             aturan[suf] = {"geser": geser, "dtype": str(m.dtype)}
             print(f"   kalibrasi {suf}: {'+1' if geser else 'identik'} (maks |Δ| {min(d0, d1):.2e}), dtype {m.dtype}")
         else:
+            gab = False
+            if dq[0].shape != w.shape and suf.endswith("input_mix_weight_down.weight"):
+                ki = k.replace("input_mix_weight_down.weight", "block_inject_weight.weight")
+                if S.ada(ki) and S.idx[ki] in ada_file:
+                    w = gabung_inject(w, S.get(ki))
+                    gab = True
+                    aturan[suf.replace("input_mix_weight_down.weight", "block_inject_weight.weight")] = {"digabung_ke": suf}
+            if dq[0].shape != w.shape:
+                print(f"   ! {suf}: bentuk beda {w.shape} vs MLX {dq[0].shape} — dilewati")
+                continue
             c = cos(w, dq[0])
             aturan[suf] = {"bits": dq[1], "gs": dq[2], "sdt": str(M.get(kw[:-7] + ".scales").dtype), "cos": c}
-            print(f"   kalibrasi {suf}: kuantisasi {dq[1]}-bit gs {dq[2]}, cos {c:.5f}")
+            if gab:
+                aturan[suf]["gabung_inject"] = True
+                ni = w.shape[0] - S.get(k).shape[0]
+                c_inj = cos(w[-ni:], dq[0][-ni:])
+                aturan[suf]["cos_inject"] = c_inj
+            print(f"   kalibrasi {suf}: kuantisasi {dq[1]}-bit gs {dq[2]}, cos {c:.5f}"
+                  + (f" (block_inject digabung di akhir, cos baris inject {aturan[suf]['cos_inject']:.5f})" if gab else ""))
         dicek += 1
     # mixer akhir backbone ↔ mixer MTP
     for k in sorted(S.idx):
@@ -239,7 +266,11 @@ def main() -> int:
             tulis_q(out, base + "mlp.switch_mlp.down_proj", tegakkan_down(w), aturan[suf])
         elif suf.startswith(("fc_", "pre_fc_norm")):
             out[k] = w.astype(mx.bfloat16)   # tanpa pasangan backbone: apa adanya (lihat info.json)
+        elif "digabung_ke" in aturan.get(suf, {}):
+            continue   # sudah ikut di input_mix_weight_down
         else:
+            if aturan[suf].get("gabung_inject"):
+                w = gabung_inject(w, S.get(k.replace("input_mix_weight_down.weight", "block_inject_weight.weight")))
             a = aturan[suf]
             nama = base + suf[: -len(".weight")] if suf.endswith(".weight") else base + suf
             if "bits" in a:
