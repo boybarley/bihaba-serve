@@ -20,7 +20,7 @@
 
 **bihaba-serve** is an inference runtime written in Objective-C++ and Apple Metal (the custom **Bihaba-Metal** compute runtime), created by **Boy Barley** from **Bihaba — Team Pasai Aceh**.
 
-It runs quantized **Qwen3.5 dense and 256-expert MoE (with image input), Qwen3, Qwen2.5 and Llama** models straight from standard `.safetensors` folders through zero-copy `mmap()`. There is no format conversion, no extra disk copy, and no PyTorch, MLX runtime, FastAPI or Conda: the server is Python's standard library plus `tokenizers`.
+It runs quantized **Qwen4 MoE, Qwen3.5 dense and 256-expert MoE (with image input), Qwen3, Qwen2.5 and Llama** models straight from standard `.safetensors` folders through zero-copy `mmap()`. There is no format conversion, no extra disk copy, and no PyTorch, MLX runtime, FastAPI or Conda: the server is Python's standard library plus `tokenizers`.
 
 ## Benchmarks (Apple M1 Max, 64 GB)
 
@@ -60,6 +60,29 @@ Measured with `scripts/banding_mlx.py --prompt 8192`. Each run prefills an 8192-
 
 bihaba leads all 10 cells here too, with no overlapping ranges. At the start of v1.8.2 development this comparison was mostly a loss: prefill was behind on all four models then measured (1.7B by 67%, MoE by 23%) and decode was behind or tied.
 
+### Qwen4-35B-A3B vs mlx-lm (PR #2141)
+Qwen4 is a new architecture: 4-stream hyper-connections around every layer, per-layer n-gram embeddings (PLE), sigmoid-gated DeltaNet, and a QSA sparse-attention indexer that picks 512 key blocks per query once the context passes 2048 tokens. mlx-lm supports it through the experimental PR #2141, which is the reference here. Measured with `scripts/banding_mlx.py --mlx-python <env with the PR>` on the 1.8.5 development build, with the same protocol as above (3 rounds, alternating order, 20 s cooldown). Values are medians in tok/s, with the min–max range.
+
+| Context | Metric | bihaba 1.8.5-dev | mlx-lm PR #2141 | Difference |
+|---|---|---|---|---|
+| 512 tokens | Decode | **73.7** (73.5–73.7) | 42.1 (42.1–42.2) | **+74.9%** |
+| | Prefill | **529** (527–534) | 458 (455–460) | **+15.5%** |
+| 8192 tokens | Decode @8k | **62.1** (61.9–62.1) | 38.0 (37.9–38.0) | **+63.6%** |
+| | Prefill 8k | **587** (586–588) | 520 (520–520) | **+12.9%** |
+
+Correctness is checked against mlx-lm in float32, not bf16: mlx-lm's own bf16 output drifts from float32 after about 8 tokens. Lossless speculative decoding reaches 159–162 tok/s on the synthetic `bench` prompt.
+
+With an image (448×448 test image, 196 image tokens, 229-token prompt, warm runs; mlx-lm bf16 measured with `scripts/acuan_vision_q4.py --bench`, 3 trials):
+
+| Metric | bihaba 1.8.5-dev | mlx-lm PR #2141 | Difference |
+|---|---|---|---|
+| Time to first token (encoder + prefill) | **≈724 ms** | ≈861 ms | **−16%** |
+| Prompt prefill | **542 ms** | 684 ms | **−21%** |
+| Vision encoder | 180–184 ms | **175–177 ms** | +3–5% (behind) |
+| Decode | **67–71 tok/s** | 35.7 tok/s | **+88–99%** |
+
+The vision encoder is the one figure where mlx-lm is still ahead, by a few milliseconds. The image path is checked end to end: encoder cosine similarity 0.99997 against mlx-lm float32, greedy output identical for 48/48 tokens, and with the image followed by about 3000 tokens of text (3259 tokens, so the QSA indexer has to select the image blocks through multimodal RoPE positions) 46/48 tokens equal mlx-lm float32's argmax. The two that differ are mlx-lm's own second choice, within 0.25 logit.
+
 ### Vision: head-to-head with mlx-vlm
 Qwythos-9B with an image, measured with [`scripts/banding_vision.py`](scripts/banding_vision.py): the same image and question in both engines, on the v1.8.4 release build (one round; earlier rounds during development agree within 1 tok/s and a few ms).
 
@@ -82,8 +105,9 @@ Every build is gated by this suite: greedy output, prefill correctness and chat 
 | Transformer, small | MNN-Pocket-0.3B (4-bit) | 516 | 7173 | 1283 |
 | Transformer, medium | Bihaba-AI-1.7B (6-bit) | 163 | 1491 | 471 |
 | Qwen3.5 dense | Qwythos-9B (4-bit) | 58 | 316 | 139 |
-| Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`) | 110 | 719 | 246 |
+| Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`) | 110 | 769 | 246 |
 | Qwen3.5 dense, large | Qwen3.8-27B (4-bit) | 19 | 91 | 44 |
+| Qwen4 MoE | Qwen4-35B-A3B (4-bit) | 73 | 523 | 158 |
 | Vision | Qwythos-9B + test image | 58 | ViT 177 ms | – |
 
 ¹ `bench` uses a synthetic repeating prompt, the best case for n-gram drafting. On real chat and code the speedup is typically 1.2–2× (81–97 tok/s against 46 tok/s greedy was measured on real 9B Web Console replies), and about 1× on free-form prose. Speculation is lossless: the output is identical to greedy.
@@ -107,10 +131,10 @@ Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in th
 
 | Engine | Architectures | Example models | Quantization |
 |---|---|---|---|
-| `engines/qwen35/` | `qwen3_5`, `qwen3_5_moe` (DeltaNet + full attention `hd=256`, partial RoPE / YaRN) | Qwen3.5 0.8B, 9B, 27B, 35B-A3B MoE; Qwen3.6 / 3.8 MLX fine-tunes | MLX affine `.safetensors`: 2/3/4/8-bit, `gs=32/64`, BF16/FP16 |
+| `engines/qwen35/` | `qwen3_5`, `qwen3_5_moe` (DeltaNet + full attention `hd=256`, partial RoPE / YaRN); `qwen4_moe` (4-stream hyper-connections, n-gram PLE, QSA sparse-attention indexer) | Qwen3.5 0.8B, 9B, 27B, 35B-A3B MoE; Qwen3.6 / 3.8 MLX fine-tunes; Qwen4-35B-A3B | MLX affine `.safetensors`: 2/3/4/8-bit, `gs=32/64`, BF16/FP16 |
 | `engines/transformer/` | `qwen2`, `qwen3`, `llama`, `mistral` | Qwen2.5 0.5B/1.5B, Qwen3 1.7B, Llama-3.2 1B, MNN-Pocket 0.3B | MLX affine `.safetensors`: 2/3/4/6/8-bit, `gs=32/64`, BF16/FP16 |
 
-Vision: Qwen3.5 models that ship a `vision_config` and `vision_tower.*` weights (tested on Qwythos-9B, Qwen3.8-27B and the 35B-A3B MoE). Single images are supported; video input and remote `http(s)` image URLs are not.
+Vision: Qwen3.5 and Qwen4 models that ship a `vision_config` and vision tower weights (tested on Qwythos-9B, Qwen3.8-27B, the 35B-A3B MoE and Qwen4-35B-A3B). Single images are supported; video input and remote `http(s)` image URLs are not.
 
 Not supported yet: GGUF containers.
 
@@ -206,6 +230,7 @@ The engines talk to the Python control plane through a single NDJSON stdin/stdou
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.8.5 (in development):** Qwen4-35B-A3B support (text, long context with the QSA indexer, lossless speculation, image input), ahead of mlx-lm PR #2141 by 64–75% in decode and 13–16% in prefill at 512 and 8k tokens. Hybrid MoE prefill: experts with few tokens use a SIMD-dot kernel next to the MMA tiles (Qwen3.6 MoE prefill 719 → 769 tok/s, Qwen4 image prompt 601 → 542 ms). The runtime is now named Bihaba-Metal, and the unused single-file `.taalas2` format is removed.
 - **v1.8.4:** leads mlx-lm in all 20 cells (5 models × decode/prefill × 512 and 8k tokens, no overlapping ranges) and mlx-vlm on image conversations. Pipelined greedy decode in the transformer engine (0.3B +22%, 1.7B +6.6%). Two-stage argmax and top-64 sampling instead of a one-core vocabulary scan (9B decode 57.4 → 58.5). Flash prefill for every chunk, plus a wider head-dim-64 tile (0.3B prefill +31% at 512 and +9% at 8k). Cheaper speculative verification (2-row step 1.93× → 1.55× a decode step). 2048-token prefill chunks for the 9B. Output is identical to v1.8.3 in the test suite.
 - **v1.8.3:** the vision encoder is now faster than mlx-vlm: 448² 180 vs 191 ms, 1024×768 751 vs 811 ms. Its GEMM uses 64×64 tiles with a K step of 16 and 6 KB of threadgroup memory, and is bit-identical to the old kernel. Benchmarks are steadier: decode is the best of 3 runs.
 - **v1.8.2:** leads or ties mlx-lm on all 8 cells at an 8k-token context:
