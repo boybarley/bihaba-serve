@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased (1.8.5.dev7)
+### Qwen4 MTP (preparation, no engine change yet)
+- `scripts/ambil_mtp_q4.py` extracts the Qwen4 MTP layer (31 `mtp.*` tensors, which MLX conversions drop) from the last three shards of the original `Qwen/Qwen4-35B-A3B` checkpoint into `<model>/mtp/mtp.safetensors` (66 tensors, 0.46 GiB). Nothing is guessed: the conversion rules are calibrated on the backbone tensors that the same shards contain against the MLX model (cos 0.993–0.995 for every quantized type, norms stored as 1 + w, `block_inject_weight` appended to `input_mix_weight_down`, experts gate before up: cos 0.995 against −0.0003).
+- `scripts/ukur_mtp_q4.py` measures draft acceptance offline with mlx-lm (prose, chat, code; draft depth 1–3, teacher-forced like a speculative verify step), before any kernel is written.
+
 ### Name: Bihaba-Metal
 - The runtime is now called **Bihaba-Metal** everywhere (README, source headers, startup banners of both engines, `"engine"` in the server response). Taalas is the name of an existing AI chip company, and one name for the runtime is clearer.
 - The legacy single-file formats are removed: the `.taalas2` loader (`TAALAS02`, about 100 lines) had no writer in the repo, and `.taalas` for the transformer engine had no loader at all. Models load from a folder (`config.json` + `*.safetensors`); a file path now gives a clear error. `uninstall.sh` no longer looks for the old `com.taalas.qwen35` LaunchAgent. The FP16-scale kernel path (`IS_BF16_C = false`) stays as a function constant.
