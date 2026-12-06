@@ -1396,7 +1396,9 @@ struct Qwen35Engine {
                               pso_qmv_w16m4[mm] = make_pso(dev, lib, q4.c_str(), false, bf); pso_qmv_w16m4_add[mm] = make_pso(dev, lib, q4.c_str(), true, bf);
                               pso_sw_w16m[mm] = make_pso(dev, lib, w.c_str(), false, bf);
                           }
-                          w16m = !is_moe;   // dev9: default untuk kelas dense (MoE tetap jalur lama, seperti w16_fused)
+                          // dev9: default dense. 1.8.5.dev7: juga MoE (M=2 saja; w16m3 tetap mati). Qwen4 X-Ray M=2:
+                          // Head 2.13 → 1.52 ms; dengan w16m3, n3 31.1 → 42.2 ms (lebih buruk) → w16m3 tetap opsional.
+                          w16m = true;
                           if (const char* wm = getenv("BIHABA_W16M")) w16m = atoi(wm) != 0;
                           if (const char* wd = getenv("BIHABA_W16M_DIAG")) w16m_diag = atoi(wd) != 0;
                           if (const char* w3 = getenv("BIHABA_W16M3")) w16m3 = atoi(w3) != 0; }
@@ -2000,7 +2002,9 @@ struct Qwen35Engine {
     }
     // 1.8.5.dev7: juga untuk verifikasi spekulatif (M ≥ 2). Terukur M=8: down N=260 MMA-8 162 µs vs split 4×K2048 44 µs;
     // upmix fusi 104 µs vs act+up+mix terpisah 29 µs → jalur split (non-fusi) untuk M ≥ q4_sk_min; M=1 tetap fusi.
-    int q4_sk_min = 2;
+    // 1.8.5.dev7: di M=2 split-K justru paling lambat (93 µs per sub-layer vs down + upmix fusi 58 µs). Sapuan langkah
+    // verifikasi (w16m): SK_MIN 2 → n2 25.3 ms (1.83×); 3 → 21.1 ms (1.54×); n4..n8 tetap paling cepat dengan split-K.
+    int q4_sk_min = 3;
     bool q4_sk(int M, const QTensor* dn4) const { return q4_splitk && M >= q4_sk_min && dn4 && dn4[0].N > 0; }
     void enc_q4_hc_mix(id<MTLComputeCommandEncoder> e, int M, const QTensor& down, const QTensor& up, const QTensor* dn4 = nullptr) {
         const bool sk = q4_sk(M, dn4);
