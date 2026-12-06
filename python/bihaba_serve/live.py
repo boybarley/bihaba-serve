@@ -1,7 +1,8 @@
 """STT live lewat WebSocket `/v1/audio/live` (stdlib saja: handshake & framing RFC 6455 ditulis di sini).
 
 Protokol (satu sesi = satu koneksi):
-  klien → {"type":"start","language":"id","prompt":"…","strategy":"segment"|"stream","silence_ms":500}   (opsional)
+  klien → {"type":"start","language":"id","prompt":"…","strategy":"segment"|"stream","silence_ms":500,
+            "max_segment_s":12}   (opsional)
   klien → frame biner: PCM 16-bit little-endian mono 16 kHz, potongan berapa saja (disarankan 100–200 ms)
   klien → {"type":"stop"}   (sisa audio ditranskripsi, lalu "end")
   server → {"type":"ready","model":…,"sample_rate":16000}
@@ -33,7 +34,8 @@ from .asr import SAMPLE_RATE, AsrError, quietest, write_pcm16
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 FRAME = 320                 # 20 ms
-LIVE_MAX = 20.0             # detik per segmen live sebelum dipotong paksa
+LIVE_MAX = 12.0             # detik per segmen live sebelum dipotong paksa (start: "max_segment_s"); 20 s terlalu
+                            # lama untuk teks live bila pembicara tidak berhenti (uji: final pertama +2.1–3.2 s)
 PARTIAL_EVERY = 0.8         # detik antar teks sementara (strategy "stream")
 MAX_MSG = 4 * 1024 * 1024   # batas satu pesan WebSocket
 
@@ -130,6 +132,7 @@ class LiveSession:
         self.context = opts.get("prompt") or None
         self.strategy = "stream" if opts.get("strategy") == "stream" else "segment"
         self.silence_frames = max(5, int(int(opts.get("silence_ms", 500)) / 20))
+        self.max_seg = min(30.0, max(4.0, float(opts.get("max_segment_s", LIVE_MAX))))
         self.buf = array.array("h")        # audio sejak `base` (indeks sampel absolut)
         self.base = 0
         self.pos = 0                        # frame berikutnya yang belum diperiksa (indeks absolut)
@@ -220,8 +223,8 @@ class LiveSession:
                         self._emit(self.pos + FRAME)
                         self.pos += FRAME
                         continue
-                if self.pos - self.speech_start > LIVE_MAX * SAMPLE_RATE:   # terlalu panjang: potong di titik hening
-                    lo = self.pos - self.base - 4 * SAMPLE_RATE
+                if self.pos - self.speech_start > self.max_seg * SAMPLE_RATE:   # terlalu panjang: potong di titik hening
+                    lo = self.pos - self.base - int(min(4.0, self.max_seg / 3) * SAMPLE_RATE)
                     cut = quietest(self.buf, max(0, lo), self.pos - self.base) + self.base
                     self._emit(cut)
                     self.speech_start, self.voiced = cut, 15

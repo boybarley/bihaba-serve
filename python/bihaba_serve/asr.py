@@ -131,6 +131,18 @@ class AsrService:
         langs = cfg.get("support_languages") or (cfg.get("thinker_config") or {}).get("support_languages") or []
         self.languages = {str(x).lower(): str(x) for x in langs}
         self.lock = threading.Lock()
+        self._pemanasan()
+
+    def _pemanasan(self) -> None:
+        """0.5 s hening sekali saat dimuat: encoder audio & kernelnya siap sebelum pengguna pertama bicara
+        (tanpa ini transkripsi pertama ±1 s lebih lambat; uji live: final pertama +3.15 s vs +2.10 s)."""
+        with tempfile.TemporaryDirectory(prefix="bihaba-asr-warm-") as td:
+            wav = Path(td) / "warm.wav"
+            write_pcm16(wav, array.array("h", [0]) * (SAMPLE_RATE // 2))
+            try:
+                self._satu(wav, "English", None, 4)
+            except AsrError:
+                pass
 
     def close(self) -> None:
         self.d.close()
