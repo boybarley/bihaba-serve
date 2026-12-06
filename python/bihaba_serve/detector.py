@@ -13,6 +13,7 @@ QWEN35_ARCHS = {"qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text",
                 "qwen3_8", "qwen3_8_moe", "qwen3_8_text", "qwen3_8_moe_text",
                 "qwen4_moe", "qwen4_moe_text"}   # Qwen4: + hyper-connection, PLE & QSA (engine qwen35, teks)
 TRANSFORMER_ARCHS = {"qwen2", "qwen3", "llama", "mistral"}
+ASR_ARCHS = {"qwen3_asr"}   # 1.8.5.dev7: Qwen3-ASR (thinker Qwen3 + encoder audio) di engine transformer
 
 
 @dataclass
@@ -26,6 +27,7 @@ class ModelInfo:
     num_layers: int = 0
     hidden_size: int = 0
     vision: bool = False  # engine qwen35 + vision_config + bobot vision ada di model (1.7.6)
+    asr: bool = False     # speech-to-text (Qwen3-ASR): dipakai /v1/audio/transcriptions, bukan chat (1.8.5.dev7)
 
 
 def detect_model(model_path: str | Path) -> ModelInfo:
@@ -35,6 +37,13 @@ def detect_model(model_path: str | Path) -> ModelInfo:
         raise FileNotFoundError(f"No config.json found in {p}")
 
     cfg = json.loads(cfg_path.read_text())
+    top_type = str(cfg.get("model_type") or "").lower()
+    thinker = cfg.get("thinker_config") if isinstance(cfg.get("thinker_config"), dict) else None
+    if top_type in ASR_ARCHS or (thinker and isinstance(thinker.get("audio_config"), dict)):
+        tc = thinker.get("text_config", {}) if thinker else cfg.get("text_config", cfg)
+        return ModelInfo(name=p.name, path=p, model_type=top_type or "qwen3_asr", engine="transformer",
+                         template="chatml", num_layers=int(tc.get("num_hidden_layers", 0) or 0),
+                         hidden_size=int(tc.get("hidden_size", 0) or 0), asr=True)
     tc = cfg.get("text_config", cfg)
     mtype = str(tc.get("model_type") or cfg.get("model_type") or "").lower()
     archs = [a.lower() for a in cfg.get("architectures", [])]

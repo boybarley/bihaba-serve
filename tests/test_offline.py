@@ -309,6 +309,49 @@ class TestHTTP(unittest.TestCase):
         self.assertEqual(Path(written).parent, Path(self.tmp.name).resolve())
         self.assertEqual(Path(written).name, "pwn.tstate")
 
+    def test_transcriptions_without_asr_model(self):
+        boundary = "bnd123"
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n"
+                f"Content-Type: audio/wav\r\n\r\nRIFFxxxx\r\n--{boundary}--\r\n").encode()
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/audio/transcriptions", data=body)
+        r.add_header("Authorization", "Bearer rahasia")
+        r.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(r, timeout=5)
+        self.assertEqual(cm.exception.code, 400)
+        self.assertIn("speech-to-text", json.loads(cm.exception.read())["error"]["message"])
+
+
+class TestAsrHelpers(unittest.TestCase):
+    def test_multipart(self):
+        boundary = "xyz"
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nid\r\n"
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"r.m4a\"\r\n"
+                f"Content-Type: audio/mp4\r\n\r\n").encode() + bytes(range(256)) + f"\r\n--{boundary}--\r\n".encode()
+        form = srv._parse_multipart(f"multipart/form-data; boundary={boundary}", body)
+        self.assertEqual(form["language"][1], b"id")
+        self.assertEqual(form["file"][0], "r.m4a")
+        self.assertEqual(form["file"][1], bytes(range(256)))
+
+    def test_prompt_text(self):
+        from bihaba_serve.asr import prompt_text
+        p = prompt_text("Indonesian", None, n_pad=2)
+        self.assertEqual(p, "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_pad|>"
+                            "<|audio_end|><|im_end|>\n<|im_start|>assistant\nlanguage Indonesian<asr_text>")
+        self.assertTrue(prompt_text(None, " istilah: Metal ").startswith("<|im_start|>system\nistilah: Metal\n<|im_end|>"))
+
+    def test_detect_asr(self):
+        from bihaba_serve.detector import detect_model
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "config.json").write_text(json.dumps({
+                "model_type": "qwen3_asr",
+                "thinker_config": {"audio_config": {"output_dim": 2048},
+                                   "text_config": {"model_type": "qwen3", "hidden_size": 2048, "num_hidden_layers": 28}}}))
+            info = detect_model(td)
+        self.assertTrue(info.asr)
+        self.assertEqual(info.engine, "transformer")
+        self.assertEqual(info.hidden_size, 2048)
+
 
 # ─── Daemon: sisa output engine dibuang saat generator ditutup lebih awal ─────────────────────
 FAKE_ENGINE = r'''

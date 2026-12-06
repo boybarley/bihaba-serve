@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-bihaba-serve CLI — Unified Entrypoint for serve | chat | bench | align | bake | list
+bihaba-serve CLI — Unified Entrypoint for serve | chat | transcribe | bench | align | bake | list
 Created by Boy Barley from Bihaba (Team Pasai Aceh)
 """
 from __future__ import annotations
@@ -93,6 +93,10 @@ def main() -> None:
     p_srv = sub.add_parser("serve", help="Start OpenAI-compatible HTTP server (0 web dependencies)")
     p_srv.add_argument("--model", default=None, help="Path to local model folder (~/models/<dir>)")
     p_srv.add_argument("--models-dir", default=None, help="Scan directory for multi-model hot-swap (/v1/models)")
+    p_srv.add_argument("--asr-model", default=None,
+                       help="Model speech-to-text (Qwen3-ASR) untuk /v1/audio/transcriptions; dimuat saat dipakai pertama")
+    p_srv.add_argument("--asr-max-seq", type=int, default=16384,
+                       help="Konteks engine ASR (±13 token per detik audio; 16384 ≈ 20 menit)")
     p_srv.add_argument("--top-k", type=int, default=0, help="Override MoE active experts (e.g. 4)")
     p_srv.add_argument("--spec", type=int, default=7, help="Max speculative draft tokens (0..7)")
     p_srv.add_argument("--max-seq", type=int, default=16384)
@@ -143,6 +147,14 @@ def main() -> None:
     p_bk.add_argument("--out", required=True)
     p_bk.add_argument("--top-k", type=int, default=0)
 
+    p_tr = sub.add_parser("transcribe", help="Speech-to-text satu file audio (Qwen3-ASR)")
+    p_tr.add_argument("file", help="audio: wav, mp3, m4a/aac, flac, caf, aiff")
+    p_tr.add_argument("--model", required=True, help="folder Qwen3-ASR")
+    p_tr.add_argument("--language", default=None, help="mis. id, en, Indonesian (kosong = deteksi otomatis)")
+    p_tr.add_argument("--prompt", default=None, help="konteks/istilah untuk membantu transkripsi")
+    p_tr.add_argument("--max-seq", type=int, default=16384)
+    p_tr.add_argument("--json", action="store_true", help="keluaran JSON (teks, bahasa, durasi, statistik)")
+
     p_al = sub.add_parser("align", help="64-byte align .safetensors headers in-place for ~250ms zero-copy boot")
     p_al.add_argument("dirs", nargs="+")
 
@@ -157,6 +169,37 @@ def main() -> None:
             align_model_dir(d)
         return
 
+    if args.cmd == "transcribe":
+        import json as _json
+        import time as _time
+        from .asr import AsrError, AsrService
+        info = detect_model(args.model)
+        if not getattr(info, "asr", False):
+            sys.exit(f"✗ {info.name} bukan model speech-to-text (Qwen3-ASR)")
+        try:
+            svc = AsrService(info, repo, max_seq=args.max_seq)
+        except AsrError as exc:
+            sys.exit(f"✗ {exc}")
+        try:
+            t0 = _time.perf_counter()
+            r = svc.transcribe_file(Path(args.file).expanduser(), language=args.language, context=args.prompt)
+            wall = _time.perf_counter() - t0
+        except AsrError as exc:
+            sys.exit(f"✗ {exc}")
+        finally:
+            svc.close()
+        if args.json:
+            r["wall_s"] = round(wall, 3)
+            print(_json.dumps(r, ensure_ascii=False))
+        else:
+            print(r["text"])
+            st = r["stats"]
+            print(f"\n▸ {r['duration']:.1f} s audio, bahasa {r['language'] or '?'} | {wall:.2f} s "
+                  f"({r['duration'] / max(wall, 1e-6):.1f}× real-time) | encoder {st.get('audio_ms', 0):.0f} ms, "
+                  f"{st.get('audio_tok', 0)} token audio, prefill {st.get('prefill_ms', 0):.0f} ms, "
+                  f"decode {st.get('tps', 0):.0f} tok/s", file=sys.stderr)
+        return
+
     if args.cmd == "list":
         models = scan_models_dir(args.dir)
         if not models:
@@ -164,7 +207,7 @@ def main() -> None:
             return
         print(f"Compatible models in {Path(args.dir).expanduser().resolve()}:")
         for m in models.values():
-            moe_tag = "MoE" if m.is_moe else "Dense"
+            moe_tag = "STT" if getattr(m, "asr", False) else ("MoE" if m.is_moe else "Dense")
             print(f"  • {m.name:<42} [{m.engine:<11} | {m.model_type} | {m.num_layers}L dim={m.hidden_size} {moe_tag}]")
         return
 
@@ -211,12 +254,13 @@ def main() -> None:
     if args.cmd == "serve":
         sys_text = Path(args.system_file).expanduser().read_text() if args.system_file else None
         pool = ModelPool(
-            repo, default_model=args.model, models_dir=args.models_dir,
+            repo, default_model=args.model, models_dir=args.models_dir, asr_model=args.asr_model,
             rep_penalty=args.rep_penalty, enable_thinking=args.thinking,
             top_k_moe=args.top_k, max_spec=args.spec, max_seq=args.max_seq,
             load_state=args.load_state, default_temp=args.temp, prefill_chunk=args.prefill_chunk,
             session_cache=(False if args.no_session_cache else (True if args.session_cache else None)),
         )
+        pool.asr_max_seq = args.asr_max_seq
         if sys_text and not args.load_state and pool.active:
             res = pool.active.bake_system_prompt(sys_text, None)
             print(f"✓ Pre-baked --system-file into GPU RAM snapshot: {res}")

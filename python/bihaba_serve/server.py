@@ -1,6 +1,6 @@
 """
 Zero-Dependency OpenAI-Compatible HTTP Server (Python Stdlib Only).
-Endpoints: /v1/chat/completions | /v1/models | /v1/state/bake | /health
+Endpoints: /v1/chat/completions | /v1/audio/transcriptions | /v1/models | /v1/state/bake | /health
 
 Keamanan (default aman untuk laptop di jaringan publik):
   • bind 127.0.0.1 kecuali --host diubah; --api-key wajib bila dibuka ke jaringan;
@@ -20,6 +20,24 @@ from . import __version__
 from .daemon import ModelPool
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
+MAX_AUDIO_BYTES = 200 * 1024 * 1024   # /v1/audio/transcriptions (multipart)
+
+
+def _parse_multipart(ctype: str, body: bytes) -> dict[str, tuple[str | None, bytes]]:
+    """multipart/form-data → {nama: (filename, isi)} dengan email.parser (stdlib; modul cgi sudah dihapus)."""
+    from email.parser import BytesParser
+    from email.policy import HTTP
+    msg = BytesParser(policy=HTTP).parsebytes(b"Content-Type: " + ctype.encode("latin-1") + b"\r\n\r\n" + body)
+    out: dict[str, tuple[str | None, bytes]] = {}
+    if not msg.is_multipart():
+        return out
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        data = part.get_payload(decode=True) or b""
+        out[str(name)] = (part.get_filename(), data)
+    return out
 WEB_UI = Path(__file__).resolve().parent / "web" / "index.html"
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
@@ -108,6 +126,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     "top_k": act.active_top_k if act else 0,
                     "max_seq": act.max_seq if act else 0,
                     "baked_prefix_tokens": act.baked_toks if act else 0,
+                    "asr_model": next(iter(getattr(pool, "asr_catalog", {})), None),
                     "total_requests": pool.total_requests,
                     "uptime_sec": round(time.time() - pool.started_at, 1),
                 })
@@ -119,6 +138,10 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     {"id": name, "object": "model", "owned_by": "bihaba-serve",
                      "engine": info.engine, "arch": info.model_type, "vision": bool(getattr(info, "vision", False))}
                     for name, info in pool.catalog.items()
+                ] + [
+                    {"id": name, "object": "model", "owned_by": "bihaba-serve", "engine": info.engine,
+                     "arch": info.model_type, "task": "transcription"}
+                    for name, info in getattr(pool, "asr_catalog", {}).items()
                 ]
                 self._send_json(200, {"object": "list", "data": data})
             else:
@@ -142,8 +165,65 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 return None
             return req
 
+        def _transcribe(self):
+            from .asr import AsrError, iso_language
+            ctype = self.headers.get("Content-Type", "")
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            if length <= 0 or length > MAX_AUDIO_BYTES:
+                self._send_json(413 if length > 0 else 400, {"error": {"message": "ukuran body tidak valid (maks 200 MB)"}})
+                return
+            if not ctype.lower().startswith("multipart/form-data"):
+                self._send_json(400, {"error": {"message": "kirim multipart/form-data dengan field 'file'"}})
+                return
+            form = _parse_multipart(ctype, self.rfile.read(length))
+            if "file" not in form or not form["file"][1]:
+                self._send_json(400, {"error": {"message": "field 'file' (audio) wajib"}})
+                return
+            txt = lambda k: form[k][1].decode("utf-8", "replace").strip() if k in form else None   # noqa: E731
+            fmt = (txt("response_format") or "json").lower()
+            if fmt not in ("json", "text", "verbose_json"):
+                self._send_json(400, {"error": {"message": "response_format: json, text, atau verbose_json"}})
+                return
+            try:
+                asr = pool.get_asr() if hasattr(pool, "get_asr") else None
+            except AsrError as exc:
+                self._send_json(500, {"error": {"message": str(exc)}})
+                return
+            if asr is None:
+                self._send_json(400, {"error": {"message": "tidak ada model speech-to-text; jalankan server dengan "
+                                                           "--asr-model <folder Qwen3-ASR> atau taruh di --models-dir"}})
+                return
+            try:
+                r = asr.transcribe_bytes(form["file"][1], filename=form["file"][0] or "audio",
+                                         language=txt("language") or None, context=txt("prompt") or None)
+            except AsrError as exc:
+                self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                return
+            pool.total_requests += 1
+            if fmt == "text":
+                body = (r["text"] + "\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self._send_cors()
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if fmt == "verbose_json":
+                self._send_json(200, {"task": "transcribe", "language": (r["language"] or "").lower() or None,
+                                      "language_code": iso_language(r["language"]), "duration": r["duration"],
+                                      "text": r["text"], "model": asr.info.name, "bihaba_stats": r["stats"]})
+                return
+            self._send_json(200, {"text": r["text"]})
+
         def do_POST(self):
             if not self._authorized():
+                return
+            if self.path == "/v1/audio/transcriptions":
+                self._transcribe()
                 return
             req = self._read_json()
             if req is None:
@@ -259,7 +339,9 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
     if len(pool.catalog) > 1:
         print(f"   Catalog: {', '.join(pool.catalog.keys())} (hot-swap enabled)")
     print(f"   UI     : http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/  ← buka di browser")
-    print(f"   Routes : /v1/chat/completions | /v1/models | /v1/state/bake | /v1/state/clear | /health")
+    print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/models | /v1/state/bake | /v1/state/clear | /health")
+    if getattr(pool, "asr_catalog", {}):
+        print(f"   STT    : {', '.join(getattr(pool, "asr_catalog", {}))} (dimuat saat transkripsi pertama)")
     print(f"   Auth   : {'API key aktif' if api_key else 'TANPA API key'} | CORS: {cors_origin or 'mati'} | "
           f"state-dir: {state_dir or '(bake ke file via HTTP mati)'}")
     if exposed and not api_key:

@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -1983,6 +1984,7 @@ int main(int argc, char** argv) {
                    eng.arch_name.c_str(), eng.model_dir.c_str(), max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk);
             fflush(stdout);
             std::string line;
+            std::unique_ptr<AudioTower> audio_tower;   // 1.8.5.dev7: encoder audio dimuat saat permintaan audio pertama
             while (std::getline(std::cin, line)) {
                 if (line.empty()) continue;
                 NSData* reqData = [NSData dataWithBytes:line.data() length:line.size()];
@@ -2023,6 +2025,44 @@ int main(int argc, char** argv) {
                 for (NSNumber* num in req[@"prompt_ids"]) pids.push_back([num intValue]);
                 int mt         = req[@"max_tokens"] ? [req[@"max_tokens"] intValue] : 512;
                 int prefix_len = req[@"prefix_len"] ? [req[@"prefix_len"] intValue] : 0;
+                // 1.8.5.dev7: STT (Qwen3-ASR). "audio" = path WAV 16 kHz; satu <|audio_pad|> di prompt_ids diperluas
+                // menjadi N token encoder, embedding audio disuntikkan saat prefill (seperti --asr-test).
+                double audio_ms = 0.0; int audio_tok = 0;
+                if (NSString* ap = req[@"audio"]) {
+                    const int pad = req[@"audio_pad_id"] ? [req[@"audio_pad_id"] intValue] : 151676;
+                    std::string err; int sr = 0; std::vector<float> wav;
+                    const auto ta0 = std::chrono::high_resolution_clock::now();
+                    size_t p0 = pids.size(); int npad = 0;
+                    for (size_t i = 0; i < pids.size(); ++i) if (pids[i] == pad) { if (p0 == pids.size()) p0 = i; ++npad; }
+                    if (npad != 1) err = "prompt harus memuat tepat satu <|audio_pad|>";
+                    else if (!audio_read_wav([ap UTF8String], wav, sr, err)) {}
+                    else if (sr != 16000) err = "audio harus 16 kHz (server mengonversi otomatis)";
+                    else if (wav.size() < 1600) err = "audio terlalu pendek";
+                    if (err.empty() && !audio_tower) {
+                        audio_tower = std::make_unique<AudioTower>();
+                        if (!audio_tower->load(model_path, eng.dev)) { err = "encoder audio: " + audio_tower->err; audio_tower.reset(); }
+                    }
+                    std::vector<float> af; int N = 0;
+                    if (err.empty()) {
+                        AudioMel melx; std::vector<float> mel; int T = 0; melx.compute(wav, mel, T);
+                        if (!audio_tower->run(mel, T, af, N, nullptr)) err = "encoder audio: " + audio_tower->err;
+                        else if (audio_tower->out_dim != eng.dim) err = "encoder audio: out_dim tidak cocok dengan decoder";
+                    }
+                    if (!err.empty()) {
+                        NSString* m = [NSString stringWithUTF8String:err.c_str()] ?: @"audio tidak valid";
+                        NSData* j = [NSJSONSerialization dataWithJSONObject:@{@"done": @YES, @"error": m, @"tokens": @0} options:0 error:nil];
+                        printf("%.*s\n", int(j.length), (const char*)j.bytes);
+                        fflush(stdout); continue;
+                    }
+                    pids.insert(pids.begin() + p0 + 1, size_t(N - 1), pad);   // 1 pad → N pad
+                    eng.b_audio = [eng.dev newBufferWithLength:size_t(N) * eng.dim * 2 options:MTLResourceStorageModeShared];
+                    { uint16_t* h = (uint16_t*)[eng.b_audio contents]; for (size_t i = 0; i < af.size(); ++i) h[i] = f32_to_f16_bits(af[i]); }
+                    eng.audio_p0 = int(p0); eng.audio_n = N; audio_tok = N;
+                    // KV sebelum audio boleh dipakai ulang; mulai dari token audio harus dihitung ulang (pad sama, audio beda)
+                    if (eng.cached_ids.size() > p0) eng.cached_ids.resize(p0);
+                    prefix_len = 0;
+                    audio_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta0).count();
+                }
                 int sp_k       = req[@"max_spec"]   ? std::min(7, std::max(0, [req[@"max_spec"] intValue])) : max_spec;
                 if (mt < 1) mt = 1;
                 if (prefix_len < 0 || size_t(prefix_len) >= pids.size()) prefix_len = 0;
@@ -2031,6 +2071,7 @@ int main(int argc, char** argv) {
                 if (pids.empty() || bad_tok || int(pids.size()) + mt + 9 > eng.max_seq) {
                     printf("{\"done\":true,\"error\":\"prompt (%zu token) kosong/di luar vocab, atau + max_tokens (%d) melebihi max_seq (%d)\",\"tokens\":0}\n",
                            pids.size(), mt, eng.max_seq);
+                    eng.b_audio = nil; eng.audio_n = 0; eng.cached_ids.clear();
                     fflush(stdout); continue;
                 }
                 SamplingConfig sc = def_sc;
@@ -2043,11 +2084,12 @@ int main(int argc, char** argv) {
 
                 g_cancel.store(false, std::memory_order_relaxed);
                 SpecStats st = generate_adaptive(eng, pids, prefix_len, mt, sp_k, sc, cost, true);
+                if (audio_tok) { eng.b_audio = nil; eng.audio_n = 0; }
                 int n_dec = std::max(0, int(st.tokens.size()) - 1);
                 double tps = (st.decode_ms > 0.0) ? (n_dec * 1000.0 / st.decode_ms) : 0.0;
-                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"proposed\":%d,\"accepted\":%d}\n",
+                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"proposed\":%d,\"accepted\":%d,\"audio_tok\":%d,\"audio_ms\":%.1f,\"prompt_toks\":%zu}\n",
                        n_dec, st.decode_ms, st.prefill_ms, st.reused, eng.ram_snap.pos, tps, double(n_dec) / std::max(st.steps, 1),
-                       st.proposed, st.accepted);
+                       st.proposed, st.accepted, audio_tok, audio_ms, pids.size());
                 fflush(stdout);
             }
         }

@@ -324,6 +324,8 @@ class EngineDaemon:
         ckpt_at: int | None = None,
         images: list[str] | None = None,
         snap_end: bool = False,
+        audio: str | None = None,
+        audio_pad_id: int | None = None,
     ):
         # Sesuaikan max_tokens dengan sisa konteks (seperti API OpenAI): percakapan panjang tidak gagal hanya
         # karena max_tokens default terlalu besar. Gagal hanya bila prompt sendiri tidak muat.
@@ -351,6 +353,10 @@ class EngineDaemon:
             payload["ckpt_at"] = int(ckpt_at)
         if images:
             payload["images"] = list(images)
+        if audio:   # 1.8.5.dev7: STT — engine transformer memperluas satu <|audio_pad|> menjadi N token encoder
+            payload["audio"] = str(audio)
+            if audio_pad_id is not None:
+                payload["audio_pad_id"] = int(audio_pad_id)
         if snap_end:
             payload["snap_end"] = True   # engine qwen35: simpan state akhir giliran ke LRU checkpoint (engine lain mengabaikan)
 
@@ -515,6 +521,7 @@ class ModelPool:
         repo_root: Path,
         default_model: str | None = None,
         models_dir: str | None = None,
+        asr_model: str | None = None,
         **daemon_kwargs,
     ):
         self.repo_root = repo_root
@@ -528,10 +535,23 @@ class ModelPool:
         self.total_requests = 0
         self.started_at = time.time()
 
+        # 1.8.5.dev7: model speech-to-text tidak ikut katalog chat; dilayani AsrService terpisah (/v1/audio/transcriptions)
+        self.asr_catalog: dict[str, ModelInfo] = {}
+        self.asr = None
+        self.asr_lock = threading.Lock()
+        self.asr_max_seq = 16384
         if models_dir:
-            self.catalog.update(scan_models_dir(models_dir))
+            for name, info in scan_models_dir(models_dir).items():
+                (self.asr_catalog if getattr(info, "asr", False) else self.catalog)[name] = info
+        if asr_model:
+            ai = detect_model(asr_model)
+            if not getattr(ai, "asr", False):
+                raise ValueError(f"--asr-model {ai.name} bukan model speech-to-text (Qwen3-ASR)")
+            self.asr_catalog = {ai.name: ai, **{k: v for k, v in self.asr_catalog.items() if k != ai.name}}
         if default_model:
             info = detect_model(default_model)
+            if getattr(info, "asr", False):
+                raise ValueError(f"{info.name} adalah model speech-to-text; pakai --asr-model, bukan --model")
             self.catalog[info.name] = info
             self.active = EngineDaemon(info, repo_root, **daemon_kwargs)
         elif self.catalog:
@@ -539,6 +559,16 @@ class ModelPool:
             self.active = EngineDaemon(first_info, repo_root, **daemon_kwargs)
         else:
             raise ValueError("Provide either --model <path> or --models-dir <dir> with compatible models.")
+
+    def get_asr(self):
+        """AsrService untuk model ASR pertama di katalog; dibuat saat dipakai pertama kali. None bila tidak ada."""
+        from .asr import AsrService
+        with self.asr_lock:
+            if self.asr is None and self.asr_catalog:
+                info = next(iter(self.asr_catalog.values()))
+                print(f"▸ Memuat model speech-to-text {info.name} ...")
+                self.asr = AsrService(info, self.repo_root, max_seq=self.asr_max_seq)
+            return self.asr
 
     @contextmanager
     def session(self, requested_model: str | None = None):
