@@ -2,6 +2,7 @@
 //
 // Tahap 2a: vocoder; 2b: vector estimator (flow matching). Uji terhadap acuan ONNX (scripts/supertonic_ekstrak.py):
 //   ./build/bihaba-supertonic --ve-test ~/bihaba-acuan/supertonic [--wav /tmp/ve.wav]
+//   ./build/bihaba-supertonic --text-test ~/bihaba-acuan/supertonic        (2c: text encoder + duration predictor, CPU)
 //   ./build/bihaba-supertonic --vocoder-test ~/bihaba-acuan/supertonic [--mode half|f32|both] [--wav /tmp/voc.wav]
 // half = GEMM half (cepat), f32 = GEMM float32 (presisi); both (bawaan) menjalankan keduanya.
 // Membaca <dir>/vocoder.safetensors dan <dir>/ref/vocoder_0.npz (in_latent → out_wav_tts).
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include "vocoder.h"
 #include "vector_estimator.h"
+#include "text_modules.h"
 
 static bool write_wav16(const std::string& path, const std::vector<float>& x, int sr) {
     FILE* f = fopen(path.c_str(), "wb");
@@ -145,16 +147,69 @@ static int ve_test(const std::string& dir, const std::string& wav_out) {
     return 0;
 }
 
+
+// text encoder + duration predictor (CPU) terhadap acuan ONNX
+static int text_test(const std::string& dir) {
+    std::vector<uint8_t> z;
+    std::vector<float> ids_f, sty, tm, ref_emb, sdp, dm, ref_dur; std::vector<long> s, se;
+    if (!st_read_file(dir + "/ref/text_encoder_0.npz", z) || !st_npz_get(z, "in_text_ids", ids_f, s) ||
+        !st_npz_get(z, "in_style_ttl", sty, s) || !st_npz_get(z, "in_text_mask", tm, s) || !st_npz_get(z, "out_text_emb", ref_emb, se)) {
+        fprintf(stderr, "text_encoder_0.npz tidak ada / kunci hilang\n"); return 1;
+    }
+    for (float v : tm) if (v != 1.0f) { fprintf(stderr, "text_mask tidak penuh — belum didukung\n"); return 1; }
+    std::vector<int> ids(ids_f.size());
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = int(ids_f[i]);
+    StTextEncoder te;
+    auto t0 = std::chrono::high_resolution_clock::now();
+    if (!te.load(dir + "/text_encoder.safetensors")) { fprintf(stderr, "text encoder: %s\n", te.err.c_str()); return 1; }
+    const double lte = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+    std::vector<float> emb; double best = 1e30;
+    for (int r = 0; r < 4; ++r) {
+        auto t1 = std::chrono::high_resolution_clock::now();
+        if (!te.run(ids, sty, emb)) { fprintf(stderr, "text encoder: %s\n", te.err.c_str()); return 1; }
+        if (r) best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t1).count());
+    }
+    const StCmp c = st_compare(emb, ref_emb);
+    printf("▸ text encoder (CPU): %zu token | muat %.0f ms | %.1f ms | vs ONNX cos %.6f, SNR %.1f dB, maks |Δ| %.5f %s\n",
+           ids.size(), lte, best, c.cs, c.snr, c.mx, c.cs >= 0.9999 ? "✓ LULUS" : "✗ GAGAL");
+    if (!st_read_file(dir + "/ref/duration_predictor_0.npz", z) || !st_npz_get(z, "in_text_ids", ids_f, s) ||
+        !st_npz_get(z, "in_style_dp", sdp, s) || !st_npz_get(z, "in_text_mask", dm, s) || !st_npz_get(z, "out_duration", ref_dur, s)) {
+        fprintf(stderr, "duration_predictor_0.npz tidak ada / kunci hilang\n"); return 1;
+    }
+    for (float v : dm) if (v != 1.0f) { fprintf(stderr, "text_mask tidak penuh — belum didukung\n"); return 1; }
+    ids.assign(ids_f.size(), 0);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = int(ids_f[i]);
+    StDurationPredictor dp;
+    t0 = std::chrono::high_resolution_clock::now();
+    if (!dp.load(dir + "/duration_predictor.safetensors")) { fprintf(stderr, "duration predictor: %s\n", dp.err.c_str()); return 1; }
+    const double ldp = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+    float dur = 0; best = 1e30;
+    for (int r = 0; r < 4; ++r) {
+        auto t1 = std::chrono::high_resolution_clock::now();
+        if (!dp.run(ids, sdp, dur)) { fprintf(stderr, "duration predictor: %s\n", dp.err.c_str()); return 1; }
+        if (r) best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t1).count());
+    }
+    const double rel = std::fabs(dur - ref_dur[0]) / std::max(1e-9, double(std::fabs(ref_dur[0])));
+    printf("▸ duration predictor (CPU): muat %.0f ms | %.2f ms | durasi %.6f s vs ONNX %.6f s (selisih relatif %.2e) %s\n",
+           ldp, best, dur, ref_dur[0], rel, rel <= 1e-4 ? "✓ LULUS" : "✗ GAGAL");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
-        std::string vt, ve, wav, mode = "both";
+        std::string vt, ve, tt, wav, mode = "both";
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--vocoder-test" && i + 1 < argc) vt = argv[++i];
             else if (a == "--ve-test" && i + 1 < argc) ve = argv[++i];
+            else if (a == "--text-test" && i + 1 < argc) tt = argv[++i];
             else if (a == "--wav" && i + 1 < argc) wav = argv[++i];
             else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
-            else { fprintf(stderr, "argumen tidak dikenal: %s\n", a.c_str()); vt.clear(); ve.clear(); break; }
+            else { fprintf(stderr, "argumen tidak dikenal: %s\n", a.c_str()); vt.clear(); ve.clear(); tt.clear(); break; }
+        }
+        if (!tt.empty()) {
+            if (tt[0] == '~') if (const char* h = getenv("HOME")) tt = std::string(h) + tt.substr(1);
+            return text_test(tt);
         }
         if (!ve.empty()) {
             if (ve[0] == '~') if (const char* h = getenv("HOME")) ve = std::string(h) + ve.substr(1);
@@ -163,6 +218,7 @@ int main(int argc, char** argv) {
         if (vt.empty()) {
             fprintf(stderr, "pakai: bihaba-supertonic --vocoder-test DIR_ACUAN [--mode half|f32|both] [--wav keluar.wav]\n"
                             "       bihaba-supertonic --ve-test DIR_ACUAN [--wav keluar.wav]\n"
+                            "       bihaba-supertonic --text-test DIR_ACUAN\n"
                             "  DIR_ACUAN = keluaran scripts/supertonic_ekstrak.py (vocoder.safetensors, ref/vocoder_0.npz)\n");
             return 2;
         }

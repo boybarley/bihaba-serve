@@ -66,7 +66,7 @@ struct StSafetensors {
     }
 };
 
-// ─── .npy / .npz (np.savez tanpa kompresi) — hanya float32 C-order ──────────────────────────────────────────
+// ─── .npy / .npz (np.savez tanpa kompresi) — float32 / int64 / float64 C-order, dibaca sebagai float ──────────────────────────────────────────
 inline bool st_parse_npy(const uint8_t* d, size_t n, std::vector<float>& v, std::vector<long>& shape) {
     if (n < 10 || memcmp(d, "\x93NUMPY", 6)) return false;
     size_t hl, p;
@@ -74,7 +74,9 @@ inline bool st_parse_npy(const uint8_t* d, size_t n, std::vector<float>& v, std:
     else { uint32_t h; memcpy(&h, d + 8, 4); hl = h; p = 12; }
     if (p + hl > n) return false;
     const std::string hdr((const char*)d + p, hl);
-    if (hdr.find("'<f4'") == std::string::npos || hdr.find("'fortran_order': False") == std::string::npos) return false;
+    const int kind = hdr.find("'<f4'") != std::string::npos ? 0 : hdr.find("'<i8'") != std::string::npos ? 1 :
+                     hdr.find("'<f8'") != std::string::npos ? 2 : -1;   // float32 / int64 / float64 → float
+    if (kind < 0 || hdr.find("'fortran_order': False") == std::string::npos) return false;
     const size_t a = hdr.find('(', hdr.find("shape")), b = hdr.find(')', a);
     if (a == std::string::npos || b == std::string::npos) return false;
     shape.clear(); size_t cnt = 1;
@@ -86,9 +88,12 @@ inline bool st_parse_npy(const uint8_t* d, size_t n, std::vector<float>& v, std:
         shape.push_back(x); cnt *= size_t(x);
     }
     p += hl;
-    if (p + cnt * 4 > n) return false;
+    const size_t es = kind == 0 ? 4 : 8;
+    if (p + cnt * es > n) return false;
     v.resize(cnt);
-    memcpy(v.data(), d + p, cnt * 4);
+    if (kind == 0) memcpy(v.data(), d + p, cnt * 4);
+    else if (kind == 1) for (size_t i = 0; i < cnt; ++i) { int64_t x; memcpy(&x, d + p + i * 8, 8); v[i] = float(x); }
+    else for (size_t i = 0; i < cnt; ++i) { double x; memcpy(&x, d + p + i * 8, 8); v[i] = float(x); }
     return true;
 }
 

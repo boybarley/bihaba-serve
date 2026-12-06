@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Supertonic 3 native port, stage 2c: text encoder and duration predictor (CPU, test only)
+- Both modules are small (9.0M and 0.86M parameters) and run once per utterance over about 100 characters, so they run on the CPU through Accelerate (`cblas_sgemm`), which takes milliseconds, while the GPU stays busy with the vector estimator and the vocoder.
+- Text encoder: character embedding, 6 ConvNeXt blocks (dilations 1 1 2 2 4 4, symmetric edge padding), 4 VITS encoder layers (relative-position attention with a window of 4, 4 heads × 64), plus the ConvNeXt output. Then two attentions to the voice style (keys from a fixed learned table through tanh, values from the voice), where the second attention's residual goes back to the input of the first, as in the graph, and a final LayerNorm.
+- Duration predictor: a sentence token in front of the character embedding, 6 ConvNeXt blocks, 2 VITS encoder layers (2 heads × 32), the sentence token's output projected and joined with the 128-value duration style, then 192 → 128 → PReLU → 1 → exp, giving the duration in seconds.
+- `./build/bihaba-supertonic --text-test ~/bihaba-acuan/supertonic` compares both with the ONNX references. The `.npz` reader now also reads int64 and float64 arrays (the text ids).
+
 ### Supertonic 3 native port, stage 2b: vector estimator on Metal (test only)
 - The flow-matching vector estimator (64M parameters, called once per step, 8 steps by default) is written from its ONNX graph. Classifier-free guidance is inside the graph, so each step runs two branches: conditional (text, voice style) and unconditional (learned special tokens). Each branch runs proj_in, then four groups of: four ConvNeXt blocks (kernel 5, dilations 1 2 4 8), a time embedding added, a ConvNeXt block, cross-attention to the text with rotary positions scaled by length, a ConvNeXt block, and attention to the 50 voice-style tokens. After four more ConvNeXt blocks comes proj_out, then the Euler update with the guidance weights read from the weights file.
 - The text keys and values (with rotary positions) and the voice-style keys and values are computed once per utterance on the CPU with Accelerate and reused for every step; the GPU runs the rest of each step. The scalar constants of the graph (padding, head shape, attention scale, guidance weights, time-embedding frequencies) are read from the weights file, not copied into the code. Float32 throughout.
