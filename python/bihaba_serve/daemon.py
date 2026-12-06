@@ -543,6 +543,7 @@ class ModelPool:
         default_model: str | None = None,
         models_dir: str | None = None,
         asr_model: str | None = None,
+        tts_model: str | None = None,
         **daemon_kwargs,
     ):
         self.repo_root = repo_root
@@ -562,6 +563,9 @@ class ModelPool:
         self.asr_lock = threading.Lock()
         self.asr_max_seq = 16384
         self.asr_last_used = 0.0
+        self.tts_spec = tts_model           # "system" atau folder model TTS (adapter dari tts.make_backend)
+        self.tts = None
+        self.tts_lock = threading.Lock()
         self.idle_unload_s = 15 * 60          # 0 = tidak pernah dilepas otomatis
         self.mem_budget = int(system_ram_bytes() * 0.75)   # 0 = tanpa batas (RAM tidak terbaca)
         self._stop = threading.Event()
@@ -596,10 +600,31 @@ class ModelPool:
                     raise AsrError(f"memori tidak cukup untuk {info.name}: chat {used / 2**30:.1f} GB + STT "
                                    f"{need / 2**30:.1f} GB > anggaran {self.mem_budget / 2**30:.1f} GB "
                                    "(--mem-budget-gb, atau pakai model chat yang lebih kecil)")
-                print(f"▸ Memuat model speech-to-text {info.name} ...")
+                print(f"▸ Memuat model speech-to-text {info.name} ...", flush=True)
                 self.asr = AsrService(info, self.repo_root, max_seq=self.asr_max_seq)
             self.asr_last_used = time.time()
             return self.asr
+
+    def get_tts(self):
+        """TtsService untuk --tts-model; dibuat saat dipakai pertama kali. None bila tidak dikonfigurasi."""
+        from .tts import TtsService
+        with self.tts_lock:
+            if self.tts is None and self.tts_spec:
+                print(f"▸ Memuat text-to-speech {self.tts_spec} ...", flush=True)
+                self.tts = TtsService(self.tts_spec)
+            if self.tts is not None:
+                self.tts.last_used = time.time()
+            return self.tts
+
+    def unload_tts(self) -> bool:
+        with self.tts_lock:
+            if self.tts is None:
+                return False
+            svc, self.tts = self.tts, None
+        with svc.lock:
+            svc.close()
+        print(f"▸ Text-to-speech {svc.name} dilepas", flush=True)
+        return True
 
     def unload_asr(self) -> bool:
         """Lepas engine STT (memori kembali). Menunggu transkripsi yang sedang berjalan selesai; tidak melepas
@@ -610,7 +635,7 @@ class ModelPool:
             svc, self.asr = self.asr, None
         with svc.lock:
             svc.close()
-        print(f"▸ Model speech-to-text {svc.info.name} dilepas")
+        print(f"▸ Model speech-to-text {svc.info.name} dilepas", flush=True)
         return True
 
     def services(self) -> list[dict]:
@@ -626,12 +651,22 @@ class ModelPool:
                 "idle_s": round(time.time() - max(self.asr_last_used, getattr(self.asr, "last_used", 0.0)), 1)
                 if loaded else None,
                         "idle_unload_s": self.idle_unload_s or None})
+        if getattr(self, "tts_spec", None):
+            t = self.tts
+            out.append({"slot": "tts", "loaded": t is not None, "model": t.name if t else str(self.tts_spec),
+                        "family": t.backend.family if t else None, "optional": True,
+                        "idle_s": round(time.time() - t.last_used, 1) if t else None,
+                        "idle_unload_s": self.idle_unload_s or None})
         return out
 
     def start_idle_monitor(self, interval: float = 30.0) -> None:
         """Lepas slot opsional yang menganggur lebih dari idle_unload_s (benang latar)."""
         def loop():
             while not self._stop.wait(interval):
+                t = getattr(self, "tts", None)
+                if (t is not None and self.idle_unload_s and time.time() - t.last_used > self.idle_unload_s
+                        and not t.lock.locked()):
+                    self.unload_tts()
                 svc = self.asr
                 if svc is None or not self.idle_unload_s:
                     continue

@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Text-to-speech slot: `/v1/audio/speech`, `/v1/audio/voices`, adapter interface
+- `POST /v1/audio/speech` (OpenAI-style: `input`, `voice`, `response_format` wav/pcm/flac/aac, `speed`, plus `language`) and `GET /v1/audio/voices` talk only to a `TtsBackend` interface: `voices()` and `synthesize(text, voice, language, speed) → PCM16`. A new model is a new adapter chosen by `--tts-model`; the planned families are non-autoregressive flow/diffusion models with a vocoder (Supertonic 3 first) and LLM + audio codec models (the LLM part reusing the existing engines).
+- First adapter, `system`: the voices built into macOS (`say`), present on every Mac with no download, Indonesian included (Damayanti). It tests the contract end to end and gives working speech now; switching to a better adapter later changes no client.
+- `tts` is a slot in the service registry: loaded on first use, released when idle, listed and controlled in `/v1/services`. `bihaba-serve speak "teks" --language id -o out.wav` (and `--voices`) works without a server.
+
 ### Service registry, first step: slots, memory budget, idle unloading
 The server now treats each capability as a slot. `chat` (LLM with vision) is always loaded; `stt` (Qwen3-ASR) is optional, loaded on first use and released after `--idle-unload-min` minutes without requests (default 15, 0 = never). It is never released while a live WebSocket session is open, and an unload waits for a transcription in progress. Before an optional slot is loaded, the model sizes (the `.safetensors` files, which mmap maps one to one) are checked against `--mem-budget-gb` (default 75% of RAM); the request is refused with a clear message instead of pushing macOS into swap. `GET /v1/services` reports every slot (loaded, model, size, idle time, open live sessions) and `POST /v1/services {"slot":"stt","action":"load"|"unload"}` loads or releases it. TTS and image generation will plug into the same slots.
 

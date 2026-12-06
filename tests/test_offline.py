@@ -913,7 +913,37 @@ class TestServices(unittest.TestCase):
         p.active, p.asr, p.asr_catalog = None, asr, {"fake-asr": types_ns(name="fake-asr", path="/nonexistent")}
         p.asr_lock, p.asr_last_used, p.idle_unload_s = _t.Lock(), _time.time() - 100, 1
         p.mem_budget, p._stop = 0, _t.Event()
+        p.tts, p.tts_spec = None, None
         return p
+
+    def test_parse_say_voices(self):
+        from bihaba_serve.tts import parse_say_voices
+        out = ("Alex                en_US    # Most people recognize me by my voice.\n"
+               "Damayanti           id_ID    # Halo, nama saya Damayanti.\n"
+               "Eddy (English (US)) en_US    # Hello! My name is Eddy.\n"
+               "garbage line\n")
+        v = parse_say_voices(out)
+        self.assertEqual([x["id"] for x in v], ["Alex", "Damayanti", "Eddy (English (US))"])
+        self.assertEqual(v[1]["language"], "id")
+
+    def test_tts_service_validation_and_wav(self):
+        import wave as _w, io as _io
+        from bihaba_serve import tts as T
+        class _B(T.TtsBackend):
+            name, family, sample_rate = "fake", "fake", 16000
+            def voices(self): return [{"id": "x", "language": "id", "locale": "id_ID"}]
+            def synthesize(self, text, voice=None, language=None, speed=1.0): return b"\x01\x00" * 16000
+        svc = object.__new__(T.TtsService)
+        svc.spec, svc.backend = "fake", _B()
+        import threading as _t, time as _time
+        svc.lock, svc.last_used, svc.users = _t.Lock(), _time.time(), 0
+        body, info = svc.speech("halo", None, "id", 1.0, "wav")
+        with _w.open(_io.BytesIO(body)) as w:
+            self.assertEqual((w.getframerate(), w.getnframes()), (16000, 16000))
+        self.assertEqual(info["duration"], 1.0)
+        for bad in (("", "wav", 1.0), ("x" * 5000, "wav", 1.0), ("halo", "mp3", 1.0), ("halo", "wav", 9.0)):
+            with self.assertRaises(T.TtsError):
+                svc.speech(bad[0], None, None, bad[2], bad[1])
 
     def test_model_bytes(self):
         from bihaba_serve.daemon import model_bytes

@@ -1,6 +1,7 @@
 """
 Zero-Dependency OpenAI-Compatible HTTP Server (Python Stdlib Only).
-Endpoints: /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WebSocket) | /v1/models | /v1/state/bake | /health
+Endpoints: /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WebSocket) | /v1/audio/speech | /v1/audio/voices
+           | /v1/services | /v1/models | /v1/state/bake | /health
 
 Keamanan (default aman untuk laptop di jaringan publik):
   • bind 127.0.0.1 kecuali --host diubah; --api-key wajib bila dibuka ke jaringan;
@@ -164,11 +165,25 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     "max_seq": act.max_seq if act else 0,
                     "baked_prefix_tokens": act.baked_toks if act else 0,
                     "asr_model": next(iter(getattr(pool, 'asr_catalog', {})), None),
+                    "tts_model": getattr(pool, "tts_spec", None),
                     "total_requests": pool.total_requests,
                     "uptime_sec": round(time.time() - pool.started_at, 1),
                 })
                 return
             if not self._authorized():
+                return
+            if self.path == "/v1/audio/voices":
+                from .tts import TtsError
+                try:
+                    tts = pool.get_tts() if hasattr(pool, "get_tts") else None
+                except TtsError as exc:
+                    self._send_json(500, {"error": {"message": str(exc)}})
+                    return
+                if tts is None:
+                    self._send_json(400, {"error": {"message": "text-to-speech tidak aktif (jalankan server dengan --tts-model system)"}})
+                    return
+                self._send_json(200, {"object": "list", "model": tts.name, "family": tts.backend.family,
+                                      "sample_rate": tts.backend.sample_rate, "data": tts.backend.voices()})
                 return
             if self.path == "/v1/services":
                 svc = pool.services() if hasattr(pool, "services") else []
@@ -271,8 +286,42 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             if req is None:
                 return
 
+            if self.path == "/v1/audio/speech":
+                from .tts import FORMATS, TtsError
+                fmt = str(req.get("response_format") or "wav").lower()
+                try:
+                    tts = pool.get_tts() if hasattr(pool, "get_tts") else None
+                    if tts is None:
+                        self._send_json(400, {"error": {"message": "text-to-speech tidak aktif (jalankan server dengan --tts-model system)"}})
+                        return
+                    body, info = tts.speech(str(req.get("input") or ""), req.get("voice"), req.get("language"),
+                                            float(req.get("speed") or 1.0), fmt)
+                except (TtsError, ValueError) as exc:
+                    self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                    return
+                pool.total_requests += 1
+                self.send_response(200)
+                self.send_header("Content-Type", FORMATS[fmt])
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-Bihaba-Duration", str(info["duration"]))
+                self.send_header("X-Bihaba-Synth-Ms", str(info["synth_ms"]))
+                self.send_header("X-Bihaba-Sample-Rate", str(info["sample_rate"]))
+                self._send_cors()
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             if self.path == "/v1/services":
                 slot, action = req.get("slot"), req.get("action")
+                if slot == "tts" and action in ("load", "unload") and hasattr(pool, "get_tts"):
+                    from .tts import TtsError
+                    try:
+                        ok = (pool.get_tts() is not None) if action == "load" else pool.unload_tts()
+                        msg = None if ok else ("--tts-model tidak diatur" if action == "load" else "tidak dimuat")
+                    except TtsError as exc:
+                        ok, msg = False, str(exc)
+                    self._send_json(200 if ok else 409, {"ok": ok, "error": msg, "data": pool.services()})
+                    return
                 if slot != "stt" or action not in ("load", "unload") or not hasattr(pool, "get_asr"):
                     self._send_json(400, {"error": {"message": "slot 'stt' dengan action 'load' atau 'unload' "
                                                                "(slot 'chat' selalu dimuat; ganti model lewat 'model')"}})
@@ -400,7 +449,9 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
     if len(pool.catalog) > 1:
         print(f"   Catalog: {', '.join(pool.catalog.keys())} (hot-swap enabled)")
     print(f"   UI     : http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/  ← buka di browser")
-    print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WS) | /v1/services | /v1/models | /v1/state/bake | /v1/state/clear | /health")
+    print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WS) | /v1/audio/speech | /v1/audio/voices | /v1/services | /v1/models | /v1/state/bake | /v1/state/clear | /health")
+    if getattr(pool, "tts_spec", None):
+        print(f"   TTS    : {pool.tts_spec} (dimuat saat sintesis pertama)")
     if getattr(pool, 'asr_catalog', {}):
         print(f"   STT    : {', '.join(getattr(pool, 'asr_catalog', {}))} (dimuat saat transkripsi pertama)")
     print(f"   Auth   : {'API key aktif' if api_key else 'TANPA API key'} | CORS: {cors_origin or 'mati'} | "

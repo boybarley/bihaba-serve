@@ -95,6 +95,8 @@ def main() -> None:
     p_srv.add_argument("--models-dir", default=None, help="Scan directory for multi-model hot-swap (/v1/models)")
     p_srv.add_argument("--asr-model", default=None,
                        help="Model speech-to-text (Qwen3-ASR) untuk /v1/audio/transcriptions; dimuat saat dipakai pertama")
+    p_srv.add_argument("--tts-model", default=None,
+                       help="Text-to-speech untuk /v1/audio/speech: 'system' (suara macOS) atau folder model")
     p_srv.add_argument("--idle-unload-min", type=float, default=15.0,
                        help="Lepas model opsional (STT) setelah sekian menit tanpa permintaan (0 = tidak pernah)")
     p_srv.add_argument("--mem-budget-gb", type=float, default=0.0,
@@ -159,6 +161,15 @@ def main() -> None:
     p_tr.add_argument("--max-seq", type=int, default=16384)
     p_tr.add_argument("--json", action="store_true", help="keluaran JSON (teks, bahasa, durasi, statistik)")
 
+    p_sp = sub.add_parser("speak", help="Text-to-speech ke file audio")
+    p_sp.add_argument("text", help="teks (atau @file.txt)")
+    p_sp.add_argument("--tts-model", default="system", help="'system' (suara macOS) atau folder model")
+    p_sp.add_argument("--voice", default=None)
+    p_sp.add_argument("--language", default=None, help="mis. id, en")
+    p_sp.add_argument("--speed", type=float, default=1.0)
+    p_sp.add_argument("-o", "--out", default="speech.wav", help="wav, flac, aac, atau pcm (dari ekstensi)")
+    p_sp.add_argument("--voices", action="store_true", help="tampilkan daftar suara lalu keluar")
+
     p_al = sub.add_parser("align", help="64-byte align .safetensors headers in-place for ~250ms zero-copy boot")
     p_al.add_argument("dirs", nargs="+")
 
@@ -202,6 +213,24 @@ def main() -> None:
                   f"({r['duration'] / max(wall, 1e-6):.1f}× real-time) | encoder {st.get('audio_ms', 0):.0f} ms, "
                   f"{st.get('audio_tok', 0)} token audio, prefill {st.get('prefill_ms', 0):.0f} ms, "
                   f"decode {st.get('tps', 0):.0f} tok/s", file=sys.stderr)
+        return
+
+    if args.cmd == "speak":
+        from .tts import TtsError, TtsService
+        try:
+            svc = TtsService(args.tts_model)
+            if args.voices:
+                for v in svc.backend.voices():
+                    print(f"  {v['id']:<32} {v['locale']}")
+                return
+            text = Path(args.text[1:]).expanduser().read_text() if args.text.startswith("@") else args.text
+            fmt = Path(args.out).suffix.lstrip(".").lower() or "wav"
+            body, info = svc.speech(text, args.voice, args.language, args.speed, fmt)
+        except TtsError as exc:
+            sys.exit(f"✗ {exc}")
+        Path(args.out).write_bytes(body)
+        print(f"✓ {args.out}: {info['duration']:.1f} s audio dalam {info['synth_ms'] / 1000:.2f} s "
+              f"({info['rtf']}× real-time, {info['sample_rate']} Hz)")
         return
 
     if args.cmd == "list":
@@ -259,6 +288,7 @@ def main() -> None:
         sys_text = Path(args.system_file).expanduser().read_text() if args.system_file else None
         pool = ModelPool(
             repo, default_model=args.model, models_dir=args.models_dir, asr_model=args.asr_model,
+            tts_model=args.tts_model,
             rep_penalty=args.rep_penalty, enable_thinking=args.thinking,
             top_k_moe=args.top_k, max_spec=args.spec, max_seq=args.max_seq,
             load_state=args.load_state, default_temp=args.temp, prefill_chunk=args.prefill_chunk,

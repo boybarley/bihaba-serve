@@ -139,7 +139,7 @@ Vision: Qwen3.5 and Qwen4 models that ship a `vision_config` and vision tower we
 
 Speech-to-text: Qwen3-ASR (`qwen3_asr`) in the transformer engine, tested with the official BF16 `Qwen/Qwen3-ASR-1.7B` checkpoint (the mlx-community 8-bit one repeats itself on long Indonesian audio). It needs a `tokenizer.json`; the server prints the one-line command to create it if it is missing.
 
-Not supported yet: GGUF containers, text-to-speech, image generation.
+Not supported yet: GGUF containers, native text-to-speech models (the macOS system voices work through `--tts-model system`), image generation.
 
 ## Quick start
 
@@ -241,6 +241,16 @@ ctx.createMediaStreamSource(mic).connect(proc); proc.connect(ctx.destination);
 // later: ws.send(JSON.stringify({ type: "stop" }))
 ```
 `scripts/cek_asr_live.py <file.wav>` is a complete Python client that streams a file at microphone speed.
+
+### Text-to-speech
+```zsh
+bihaba-serve serve --model <chat model> --asr-model ~/models/Qwen3-ASR-1.7B --tts-model system --port 8090
+curl -s http://127.0.0.1:8090/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"input":"Selamat pagi, ini suara dari Mac.","language":"id"}' -o pagi.wav
+curl -s http://127.0.0.1:8090/v1/audio/voices                      # voices of the active adapter
+bihaba-serve speak "Selamat pagi." --language id -o pagi.wav      # without a server
+```
+`--tts-model system` uses the voices built into macOS (Indonesian included). Native model adapters (Supertonic 3 first) plug into the same API, so clients do not change when the model does.
 
 **Slots and memory.** The chat model is always loaded; the speech-to-text model is loaded on first use and released after `--idle-unload-min` minutes idle (default 15; never while a live session is open). Before loading, the server checks the model sizes against `--mem-budget-gb` (default 75% of RAM). `GET /v1/services` shows each slot; `POST /v1/services` with `{"slot":"stt","action":"load"}` or `"unload"` controls it.
 

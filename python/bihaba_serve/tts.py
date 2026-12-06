@@ -1,0 +1,185 @@
+"""Text-to-speech: kontrak slot "tts" dan adapter per keluarga model.
+
+Server (`/v1/audio/speech`, `/v1/audio/voices`) hanya bicara dengan antarmuka TtsBackend; model baru = adapter baru
+yang dipilih dari `--tts-model`. Keluarga yang direncanakan: non-autoregresif (flow-matching/difusi + vocoder,
+mis. Supertonic 3) dan LLM + codec audio (bagian LLM memakai engine yang sudah ada).
+
+Adapter pertama, `system`: suara bawaan macOS (`say`, ImageIO/CoreAudio), tersedia di setiap Mac tanpa unduhan —
+termasuk bahasa Indonesia (Damayanti). Ia menguji kontrak ujung ke ujung dan memberi TTS yang langsung berfungsi.
+"""
+from __future__ import annotations
+
+import io
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import wave
+from pathlib import Path
+
+MAX_INPUT_CHARS = 4096          # sama dengan batas OpenAI
+FORMATS = {"wav": "audio/wav", "pcm": "audio/pcm", "flac": "audio/flac", "aac": "audio/aac"}
+
+
+class TtsError(ValueError):
+    pass
+
+
+class TtsBackend:
+    """Antarmuka adapter. synthesize → PCM16 mono little-endian pada self.sample_rate."""
+    name = "?"
+    family = "?"
+    sample_rate = 24000
+
+    def voices(self) -> list[dict]:
+        raise NotImplementedError
+
+    def synthesize(self, text: str, voice: str | None = None, language: str | None = None,
+                   speed: float = 1.0) -> bytes:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+# ── adapter "system": suara bawaan macOS ──
+_SAY_LINE = re.compile(r"^(?P<name>.+?)\s+(?P<loc>[a-z]{2,3}[_-][A-Za-z0-9]{2,4})\s+#")
+
+
+def parse_say_voices(out: str) -> list[dict]:
+    """Keluaran `say -v '?'` → [{"id", "language" (ISO-639-1), "locale"}]."""
+    res = []
+    for line in out.splitlines():
+        m = _SAY_LINE.match(line.rstrip())
+        if m:
+            loc = m.group("loc").replace("-", "_")
+            res.append({"id": m.group("name").strip(), "language": loc.split("_")[0].lower(), "locale": loc})
+    return res
+
+
+class SystemSayBackend(TtsBackend):
+    name = "system"
+    family = "macos-say"
+    sample_rate = 24000
+
+    def __init__(self):
+        if not shutil.which("say") or not shutil.which("afconvert"):
+            raise TtsError("adapter 'system' butuh `say` dan `afconvert` (bawaan macOS)")
+        out = subprocess.run(["say", "-v", "?"], capture_output=True, text=True).stdout
+        self._voices = parse_say_voices(out)
+        if not self._voices:
+            raise TtsError("tidak ada suara sistem yang terpasang (System Settings → Accessibility → Spoken Content)")
+
+    def voices(self) -> list[dict]:
+        return self._voices
+
+    def pick(self, voice: str | None, language: str | None) -> str:
+        if voice:
+            for v in self._voices:
+                if v["id"].lower() == voice.lower() or v["id"].split(" (")[0].lower() == voice.lower():
+                    return v["id"]
+        lang = (language or "").lower()[:2]
+        if lang:
+            for v in self._voices:
+                if v["language"] == lang:
+                    return v["id"]
+        if voice or lang:
+            raise TtsError(f"suara '{voice or ''}' / bahasa '{language or ''}' tidak tersedia; lihat /v1/audio/voices")
+        return self._voices[0]["id"]
+
+    def synthesize(self, text, voice=None, language=None, speed=1.0):
+        v = self.pick(voice, language)
+        rate = str(int(max(60, min(500, 175 * float(speed or 1.0)))))   # kata per menit; 175 ≈ normal
+        with tempfile.TemporaryDirectory(prefix="bihaba-tts-") as td:
+            src, wav = Path(td) / "in.txt", Path(td) / "out.wav"
+            src.write_text(text, encoding="utf-8")
+            r = subprocess.run(["say", "-v", v, "-r", rate, "-f", str(src), "-o", str(wav),
+                                "--file-format=WAVE", f"--data-format=LEI16@{self.sample_rate}"],
+                               capture_output=True, text=True)
+            if r.returncode != 0 or not wav.exists():
+                raise TtsError(f"say gagal: {(r.stderr or r.stdout).strip()[:200]}")
+            with wave.open(str(wav), "rb") as w:
+                if w.getsampwidth() != 2:
+                    raise TtsError("say: format keluaran tak terduga")
+                pcm = w.readframes(w.getnframes())
+                if w.getnchannels() == 2:   # jaga-jaga: ambil kanal kiri
+                    import array
+                    a = array.array("h"); a.frombytes(pcm); pcm = a[::2].tobytes()
+        return pcm
+
+
+def make_backend(spec: str) -> TtsBackend:
+    """`--tts-model`: "system" atau folder model (adapter dipilih dari config.json; menyusul)."""
+    if spec in ("system", "say", "macos"):
+        return SystemSayBackend()
+    p = Path(spec).expanduser()
+    if p.is_dir():
+        raise TtsError(f"{p.name}: adapter untuk model TTS ini belum ada (tersedia: system). "
+                       "Adapter Supertonic 3 sedang disiapkan.")
+    raise TtsError(f"--tts-model tidak dikenal: {spec}")
+
+
+def pcm_to_wav(pcm: bytes, sr: int) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def encode(pcm: bytes, sr: int, fmt: str) -> bytes:
+    if fmt == "pcm":
+        return pcm
+    wav = pcm_to_wav(pcm, sr)
+    if fmt == "wav":
+        return wav
+    args = {"flac": ["-f", "flac", "-d", "flac"], "aac": ["-f", "adts", "-d", "aac"]}.get(fmt)
+    if not args:
+        raise TtsError(f"response_format {fmt!r} tidak didukung (wav, pcm, flac, aac)")
+    with tempfile.TemporaryDirectory(prefix="bihaba-tts-") as td:
+        a, b = Path(td) / "a.wav", Path(td) / f"b.{fmt}"
+        a.write_bytes(wav)
+        r = subprocess.run(["afconvert", *args, str(a), str(b)], capture_output=True, text=True)
+        if r.returncode != 0 or not b.exists():
+            raise TtsError(f"konversi {fmt} gagal: {(r.stderr or r.stdout).strip()[:200]}")
+        return b.read_bytes()
+
+
+class TtsService:
+    """Slot "tts": satu backend, satu sintesis pada satu waktu."""
+
+    def __init__(self, spec: str):
+        self.spec = spec
+        self.backend = make_backend(spec)
+        self.lock = threading.Lock()
+        self.last_used = time.time()
+        self.users = 0
+
+    @property
+    def name(self) -> str:
+        return self.backend.name if self.spec in ("system", "say", "macos") else Path(self.spec).name
+
+    def speech(self, text: str, voice: str | None, language: str | None, speed: float, fmt: str) -> tuple[bytes, dict]:
+        text = (text or "").strip()
+        if not text:
+            raise TtsError("input kosong")
+        if len(text) > MAX_INPUT_CHARS:
+            raise TtsError(f"input lebih dari {MAX_INPUT_CHARS} karakter")
+        if fmt not in FORMATS:
+            raise TtsError(f"response_format {fmt!r} tidak didukung (wav, pcm, flac, aac)")
+        if not 0.25 <= float(speed) <= 4.0:
+            raise TtsError("speed harus 0.25–4.0")
+        with self.lock:
+            self.last_used = time.time()
+            t0 = time.perf_counter()
+            pcm = self.backend.synthesize(text, voice, language, float(speed))
+            ms = (time.perf_counter() - t0) * 1000
+        sr = self.backend.sample_rate
+        dur = len(pcm) / 2 / sr
+        return encode(pcm, sr, fmt), {"duration": round(dur, 3), "synth_ms": round(ms, 1), "sample_rate": sr,
+                                      "rtf": round(dur * 1000 / ms, 1) if ms else None}
+
+    def close(self) -> None:
+        self.backend.close()
