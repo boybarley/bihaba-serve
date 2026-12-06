@@ -2273,6 +2273,19 @@ struct Qwen35Engine {
                 const double fsw = 2.0 * 2.0 * double(M) * top_k * Lm.moe_gp.K * Lm.moe_gp.N;   // gate + up
                 const double fdn = 2.0 * double(M) * top_k * Lm.moe_dp.K * Lm.moe_dp.N;
                 printf("   ── MoE prefill (routing nyata layer terakhir, ubin %d) ──\n", tsz);
+                {   // sebaran routing: berapa expert terpakai, seberapa timpang, berapa ubin (menentukan biaya dekuantisasi)
+                    std::vector<int> cnt(size_t(num_experts), 0);
+                    const int32_t* ti = (const int32_t*)[b_top_ids contents];
+                    for (int i = 0; i < M * top_k; ++i) if (ti[i] >= 0 && ti[i] < num_experts) cnt[size_t(ti[i])]++;
+                    int used = 0, mx = 0, t8 = 0, t16 = 0, t32 = 0, le2 = 0, le4 = 0, le8 = 0;
+                    for (int c : cnt) {
+                        if (!c) continue;
+                        used++; mx = std::max(mx, c); t8 += (c + 7) / 8; t16 += (c + 15) / 16; t32 += (c + 31) / 32;
+                        le2 += c <= 2; le4 += c <= 4; le8 += c <= 8;
+                    }
+                    printf("   routing: %d pasangan → %d/%d expert terpakai, maks %d token/expert | expert ≤2: %d, ≤4: %d, ≤8: %d | ubin t8 %d, t16 %d (isi %.0f%%), t32 %d\n",
+                           M * top_k, used, num_experts, mx, le2, le4, le8, t8, t16, 100.0 * M * top_k / std::max(1, 16 * t16), t32);
+                }
                 printf("   moe_group (1 TG)       %8.1f µs\n", tm(grp));
                 printf("   moe_group paralel      %8.1f µs\n", tm([&](id<MTLComputeCommandEncoder> e) { enc_moe_group(e, M, t32); }));
                 double us = tm(sw);
