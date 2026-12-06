@@ -584,7 +584,8 @@ struct Qwen35Engine {
     // 1.8.5.dev7: hibrida ubin t16 — expert dengan ≤ moe_small token (pasangan) memakai moe_*_g4 (dot SIMD, bobot dibaca
     // sekali per ≤4 token, tanpa dekuantisasi ke threadgroup memory) serentak dengan ubin MMA untuk expert ramai.
     // Prompt bergambar 229 token: 102/206 expert ≤4 token, ubin t16 terisi 45%. BIHABA_MOE_SMALL=0 → hanya MMA.
-    int moe_small = 4;
+    // Sapuan (Qwen4, 229 token, gambar/teks ms): 0 601/523, 2 569/494, 4 548/483, 8 542/481, 12 550/487, 16 562/488.
+    int moe_small = 8;
     // 1.7.4: shared expert dijadwalkan bersamaan dengan moe_group / expert swiglu; default sejak 1.7.4.dev4
     // (MoE prefill +2.2%, bit-identik). env BIHABA_MOE_OVERLAP=0 → jadwal lama
     bool moe_overlap = true;
