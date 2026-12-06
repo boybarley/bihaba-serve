@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased (1.8.5.dev7)
+## v1.8.5
+Qwen4 arrives with text, long context, speculation and image input, and bihaba gains speech-to-text, for files and live. All 6 text classes and the vision row pass `scripts/uji_semua.py` with answers identical to the baseline.
+
+| Qwen4-35B-A3B vs mlx-lm PR #2141 (M1 Max) | bihaba | mlx-lm | Difference |
+|---|---|---|---|
+| Decode, 512-token prompt | 73.7 tok/s | 42.1 | +74.9% |
+| Prefill, 512 tokens | 529 tok/s | 458 | +15.5% |
+| Decode at 8k | 62.1 tok/s | 38.0 | +63.6% |
+| Prefill, 8k tokens | 587 tok/s | 520 | +12.9% |
+| Image prompt (229 tokens): time to first token | ≈724 ms | ≈861 ms | −16% |
+| Image conversation decode | 67–71 tok/s | 35.7 | +88–99% |
+
+Speech-to-text (Qwen3-ASR-1.7B, BF16): files at 16–23× real time with WER 0–0.6% on the test clips; live finals 0.6–0.7 s after a pause. Also in this release: hybrid MoE prefill (Qwen3.6 MoE 719 → 773 tok/s), cheaper 2-row verification on MoE (Qwen4 1.83× → 1.55× a decode step), corrected speculation claims, and the runtime renamed to Bihaba-Metal.
+
 ### Live speech-to-text: WebSocket `/v1/audio/live` and dictation in the Web Console
 - One API for other apps (web, mobile, server-to-server): the client sends PCM 16-bit 16 kHz mono in binary frames, the server answers with JSON events `ready`, `partial`, `final` (text, start/end in seconds, language) and `end`. Control messages: `{"type":"start","language","prompt","strategy","silence_ms"}` and `{"type":"stop"}`. The WebSocket handshake and framing (RFC 6455) are written on the standard library, so the server still has no web dependencies. Browsers cannot set an Authorization header on a WebSocket, so the API key may also come as `?key=`.
 - Segmentation runs in the server, so every client behaves the same: 20 ms frame energy against an adaptive noise floor, speech after 60 ms above threshold (keeping 200 ms before the onset), a segment ends after `silence_ms` (default 500) of silence, and segments longer than 12 s (`max_segment_s`, 4–30) are cut at the quietest point. Segments with less than 300 ms of speech are dropped as noise. The language of the first segment is kept for the rest.
@@ -57,7 +70,6 @@ Results, and two corrections to earlier claims: on everyday single replies the s
 - Prefill diagnosis at M=512: the down-proj with N=260 (256 low-rank + 4 inject rows) wasted a whole 64-row GEMM tile (802 µs vs 544 µs at N=256). The inject rows now run in a separate kernel, concurrent with the 4 split-K GEMMs. Dense BF16 weights would gain only 13–18% for about 700 MB of RAM, so they were not adopted; the 4-bit up GEMM already reaches 4.1 TFLOPS (reference 4.6).
 - Prefill compared with Qwen3.6-35B-A3B on the same architecture: `uji_semua` runs the Qwen3.6 class with `--top-k 4`, so 719 vs 494 tok/s is not a like-for-like comparison. At top-8 with the same prompt, Qwen4 is about 12% slower, which matches the 11.6% extra FLOPs of the hyper-connections. The remaining prefill headroom is in the MoE expert kernels, shared by both models.
 
-## 1.8.5.dev6
 ### Speech-to-text, first stage: Qwen3-ASR in the transformer engine
 - Audio encoder (AuT) in Metal: log-mel features on the CPU through Accelerate, a convolution stem built from im2col and the existing GEMM, windowed attention over 104 tokens, and 24 encoder layers. It matches a NumPy reference written from the specification with cosine 1.000000.
 - Audio embeddings are injected into the Qwen3 decoder during prefill, and greedy decode is pipelined.

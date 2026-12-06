@@ -20,7 +20,7 @@
 
 **bihaba-serve** is an inference runtime written in Objective-C++ and Apple Metal (the custom **Bihaba-Metal** compute runtime), created by **Boy Barley** from **Bihaba — Team Pasai Aceh**.
 
-It runs quantized **Qwen4 MoE, Qwen3.5 dense and 256-expert MoE (with image input), Qwen3, Qwen2.5 and Llama** models straight from standard `.safetensors` folders through zero-copy `mmap()`. There is no format conversion, no extra disk copy, and no PyTorch, MLX runtime, FastAPI or Conda: the server is Python's standard library plus `tokenizers`.
+It runs quantized **Qwen4 MoE, Qwen3.5 dense and 256-expert MoE (with image input), Qwen3, Qwen2.5 and Llama** models, plus **Qwen3-ASR speech-to-text** (file and live), straight from standard `.safetensors` folders through zero-copy `mmap()`. There is no format conversion, no extra disk copy, and no PyTorch, MLX runtime, FastAPI or Conda: the server is Python's standard library plus `tokenizers`.
 
 ## Benchmarks (Apple M1 Max, 64 GB)
 
@@ -105,9 +105,9 @@ Every build is gated by this suite: greedy output, prefill correctness and chat 
 | Transformer, small | MNN-Pocket-0.3B (4-bit) | 516 | 7173 | 1283 |
 | Transformer, medium | Bihaba-AI-1.7B (6-bit) | 163 | 1491 | 471 |
 | Qwen3.5 dense | Qwythos-9B (4-bit) | 58 | 316 | 139 |
-| Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`) | 110 | 769 | 246 |
+| Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`) | 111 | 773 | 246 |
 | Qwen3.5 dense, large | Qwen3.8-27B (4-bit) | 19 | 91 | 44 |
-| Qwen4 MoE | Qwen4-35B-A3B (4-bit) | 73 | 523 | 158 |
+| Qwen4 MoE | Qwen4-35B-A3B (4-bit) | 74 | 526 | 162 |
 | Vision | Qwythos-9B + test image | 58 | ViT 177 ms | – |
 
 ¹ `bench` uses a synthetic repeating prompt, the best case for n-gram drafting. On everyday single replies, measured with [`scripts/spek_nyata.py`](scripts/spek_nyata.py) (prose, chat, code, rewriting a given text, JSON extraction, a two-turn code revision; 256 tokens each), the gain is small: median 1.00× on Qwen4 and 1.02× on 9B, at most 1.09×. It helps most when the reply copies from the context (rewriting reaches 1.45 tokens per step on 9B). Every accepted token is the greedy choice of the verification step, but the verification kernels are not bit-identical to the decode kernels, so at near-ties the text can branch from plain greedy: 5 of 12 replies did, always to a token in the top 3, with logit gaps of 0.000–0.41 (two were exact ties).
@@ -124,7 +124,8 @@ Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in th
 - **Speculative decoding.** N-gram drafting with up to 7 draft tokens, verified by the model, so every emitted token is the model's greedy (or sampled) choice. For Qwen3.5, the FP32 DeltaNet state is read once, draft tokens are stepped in GPU registers, and only accepted tokens are committed. On the synthetic bench the output equals plain greedy (`=greedy 128/128`); on real text it can branch at near-ties (see the benchmark footnote).
 - **Baked prefix state (`.tstate`).** Shared system prompts are snapshotted in GPU RAM, and can be baked to disk (`bihaba-serve bake`, `POST /v1/state/bake`). On the 35B-A3B MoE, multi-user TTFT drops from about 1.3 s to about 62 ms.
 - **Exact sampling.** GPU top-64 with CPU fallback, plus `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed` and `stop`, all compatible with speculation.
-- **OpenAI-compatible server and Web Console.** `/v1/chat/completions` (SSE streaming), `/v1/models`, `/v1/state/bake`, `/health`, multi-model hot-swap, and a built-in Web UI with live telemetry.
+- **Speech-to-text (Qwen3-ASR).** The audio encoder and decoder run in Metal. Files go through the OpenAI-compatible `/v1/audio/transcriptions` (any format macOS can read; long audio is cut at quiet points), and live audio through the WebSocket `/v1/audio/live`, with a final per pause and optional growing partial text. The Web Console has a 🎙 dictation button.
+- **OpenAI-compatible server and Web Console.** `/v1/chat/completions` (SSE streaming), `/v1/audio/transcriptions`, `/v1/audio/live` (WebSocket), `/v1/models`, `/v1/state/bake`, `/health`, multi-model hot-swap, and a built-in Web UI with live telemetry.
 - **Secure by default.** Binds `127.0.0.1`, Bearer `--api-key`, 16 MB request limit, CORS only with `--cors`, and HTTP baking confined to `--state-dir`.
 
 ## Supported models
@@ -136,7 +137,9 @@ Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in th
 
 Vision: Qwen3.5 and Qwen4 models that ship a `vision_config` and vision tower weights (tested on Qwythos-9B, Qwen3.8-27B, the 35B-A3B MoE and Qwen4-35B-A3B). Single images are supported; video input and remote `http(s)` image URLs are not.
 
-Not supported yet: GGUF containers.
+Speech-to-text: Qwen3-ASR (`qwen3_asr`) in the transformer engine, tested with the official BF16 `Qwen/Qwen3-ASR-1.7B` checkpoint (the mlx-community 8-bit one repeats itself on long Indonesian audio). It needs a `tokenizer.json`; the server prints the one-line command to create it if it is missing.
+
+Not supported yet: GGUF containers, text-to-speech, image generation.
 
 ## Quick start
 
@@ -182,7 +185,8 @@ bihaba-serve serve --model ~/models/Bihaba-bagus-pakai --top-k 4 --host 0.0.0.0 
 - live telemetry: tok/s, TTFT, prefill time, tokens per speculative step and reused prefix;
 - sampling controls;
 - a system prompt with a one-click **Bake to GPU** button;
-- local chat history with edit, regenerate, and Markdown/JSON export and import.
+- local chat history with edit, regenerate, and Markdown/JSON export and import;
+- 🎙 dictation into the message box when the server has a speech-to-text model (`--asr-model`).
 
 When the server uses `--api-key`, enter the key in the Connection panel.
 
@@ -195,6 +199,50 @@ curl -s http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/
     {"type": "text", "text": "Describe this image."}]}]}'
 ```
 `/v1/models` reports `"vision": true` for models that accept images.
+
+### Speech-to-text
+Add a Qwen3-ASR model next to the chat model; it is loaded on the first transcription and kept apart from the chat engine:
+```zsh
+bihaba-serve serve --model ~/models/Bihaba-bagus-pakai --top-k 4 --asr-model ~/models/Qwen3-ASR-1.7B --port 8090
+bihaba-serve transcribe meeting.m4a --model ~/models/Qwen3-ASR-1.7B --language id     # without a server
+```
+
+**A file** (OpenAI-compatible; `language` is optional, e.g. `id` or `en`; `prompt` gives context or terms; `response_format` is `json`, `text` or `verbose_json`):
+```zsh
+curl -s http://127.0.0.1:8090/v1/audio/transcriptions -F file=@meeting.m4a -F language=id -F response_format=verbose_json
+```
+Any format macOS reads works (wav, mp3, m4a/aac, flac, caf, aiff). Audio longer than 40 s is cut at the quietest point before each 30 s mark, and the language found in the first segment is kept.
+
+**Live, over WebSocket** `ws://127.0.0.1:8090/v1/audio/live` (with `--api-key`, add `?key=<key>`; browsers cannot set headers on a WebSocket):
+
+| Direction | Message |
+|---|---|
+| client → server | optional first: `{"type":"start","language":"id","prompt":"…","strategy":"stream","silence_ms":500,"max_segment_s":12}` |
+| client → server | binary frames: PCM 16-bit little-endian, mono, 16 kHz (100–200 ms each is a good size) |
+| client → server | `{"type":"stop"}`: the rest is transcribed, then `end` |
+| server → client | `{"type":"ready","model":…,"sample_rate":16000,"strategy":…}` |
+| server → client | `{"type":"partial","segment":n,"text":…}`: only with `strategy: "stream"`, the open segment re-transcribed about once a second |
+| server → client | `{"type":"final","segment":n,"text":…,"start":s,"end":s,"language":…}`: after each pause (`silence_ms`), or at `max_segment_s` |
+| server → client | `{"type":"end","text":<all finals>}` or `{"type":"error","message":…}` |
+
+The server finds the pauses itself, so every client behaves the same. A minimal browser client:
+```js
+const ws = new WebSocket("ws://127.0.0.1:8090/v1/audio/live"); ws.binaryType = "arraybuffer";
+const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+const ctx = new AudioContext({ sampleRate: 16000 }), proc = ctx.createScriptProcessor(4096, 1, 1);
+ws.onopen = () => ws.send(JSON.stringify({ type: "start", language: "id", strategy: "stream" }));
+ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "final") console.log(m.text); };
+proc.onaudioprocess = (e) => {
+  const f = e.inputBuffer.getChannelData(0), pcm = new Int16Array(f.length);
+  for (let i = 0; i < f.length; i++) pcm[i] = Math.max(-32768, Math.min(32767, f[i] * 32767));
+  if (ws.readyState === 1) ws.send(pcm.buffer);
+};
+ctx.createMediaStreamSource(mic).connect(proc); proc.connect(ctx.destination);
+// later: ws.send(JSON.stringify({ type: "stop" }))
+```
+`scripts/cek_asr_live.py <file.wav>` is a complete Python client that streams a file at microphone speed.
+
+Measured on M1 Max with Qwen3-ASR-1.7B (BF16): files run at 16–23× real time with WER 0–0.6% on the test clips (`scripts/cek_asr_api.py`); live, a final arrives 0.6–0.7 s after a pause, and the joined finals have the same WER as the file path (`scripts/cek_asr_live.py`).
 
 ## Testing every build
 
@@ -230,7 +278,7 @@ The engines talk to the Python control plane through a single NDJSON stdin/stdou
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
-- **v1.8.5 (in development):** Qwen4-35B-A3B support (text, long context with the QSA indexer, speculation, image input), ahead of mlx-lm PR #2141 by 64–75% in decode and 13–16% in prefill at 512 and 8k tokens. Hybrid MoE prefill: experts with few tokens use a SIMD-dot kernel next to the MMA tiles (Qwen3.6 MoE prefill 719 → 769 tok/s, Qwen4 image prompt 601 → 542 ms). The runtime is now named Bihaba-Metal, and the unused single-file `.taalas2` format is removed.
+- **v1.8.5:** Qwen4-35B-A3B support (text, long context with the QSA indexer, speculation, image input), ahead of mlx-lm PR #2141 by 64–75% in decode and 13–16% in prefill at 512 and 8k tokens. Speech-to-text with Qwen3-ASR: `/v1/audio/transcriptions`, live WebSocket `/v1/audio/live` and Web Console dictation. Hybrid MoE prefill (Qwen3.6 MoE 719 → 773 tok/s, Qwen4 image prompt 601 → 542 ms) and cheaper 2-row verification on MoE (Qwen4 1.83× → 1.55× a decode step). The speculation claims are corrected with measurements on everyday text. The runtime is now named Bihaba-Metal, and the unused single-file `.taalas2` format is removed.
 - **v1.8.4:** leads mlx-lm in all 20 cells (5 models × decode/prefill × 512 and 8k tokens, no overlapping ranges) and mlx-vlm on image conversations. Pipelined greedy decode in the transformer engine (0.3B +22%, 1.7B +6.6%). Two-stage argmax and top-64 sampling instead of a one-core vocabulary scan (9B decode 57.4 → 58.5). Flash prefill for every chunk, plus a wider head-dim-64 tile (0.3B prefill +31% at 512 and +9% at 8k). Cheaper speculative verification (2-row step 1.93× → 1.55× a decode step). 2048-token prefill chunks for the 9B. Output is identical to v1.8.3 in the test suite.
 - **v1.8.3:** the vision encoder is now faster than mlx-vlm: 448² 180 vs 191 ms, 1024×768 751 vs 811 ms. Its GEMM uses 64×64 tiles with a K step of 16 and 6 KB of threadgroup memory, and is bit-identical to the old kernel. Benchmarks are steadier: decode is the best of 3 runs.
 - **v1.8.2:** leads or ties mlx-lm on all 8 cells at an 8k-token context:
