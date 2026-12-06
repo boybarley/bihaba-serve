@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Supertonic 3 native port, stage 2a: vocoder on Metal (`make supertonic`, test only)
+- New engine `engines/supertonic/` (binary `bihaba-supertonic`, not yet part of `make all` or the server). The vocoder (25.3M parameters) is written from the ONNX graph: unpacking the 144-channel latent to 24 channels × 6 frames, the input conv, 10 ConvNeXt blocks with dilations 1 2 4 1 2 4 1 1 1 1, BatchNorm, and the conv + PReLU + conv head, 512 samples per frame at 44.1 kHz. Every convolution is causal with edge padding, so it runs as im2col plus the existing half-precision GEMM (`vis_gemm_k16`, float accumulation); the residual stream stays in float32, and the ConvNeXt layer scale is applied in float rather than folded into half weights.
+- `./build/bihaba-supertonic --vocoder-test ~/bihaba-acuan/supertonic [--wav out.wav]` feeds the recorded latent from `ref/vocoder_0.npz` and compares the waveform with the ONNX output (cosine, SNR, max difference) and prints the speed. Pass mark: cosine ≥ 0.9999.
+
 ### Supertonic 3 adapter (ONNX bridge)
 - `--tts-model ~/models/supertonic-3` picks the adapter from the folder (`onnx/vector_estimator.onnx` + `vocoder.onnx`). Supertonic 3 (99M parameters, 31 languages including Indonesian, flow matching + vocoder) runs through its official SDK in a worker process in a separate Python env (`--tts-python`, default `~/tts-env/bin/python`), with NDJSON over stdin/stdout like the engines. The server core keeps no dependency; onnxruntime and `supertonic` live only in the worker env. One failed request does not stop the worker.
 - This is a bridge: it gives Supertonic speech through the same `/v1/audio/speech` now, and it is the correctness reference for the native Metal port. The graph is small and standard (text encoder 9.0M, duration predictor 0.9M, flow-matching vector estimator 64.0M run for several steps, vocoder 25.3M; Conv1d, LayerNorm, GELU, attention), measured at 6.35 s of audio in 1.81 s on the CPU through ONNX.

@@ -5,7 +5,7 @@ FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framewo
 
 BUILD_DIR  := build
 
-.PHONY: all qwen35 transformer clean install uninstall
+.PHONY: all qwen35 transformer supertonic clean install uninstall
 
 all: qwen35 transformer
 
@@ -26,6 +26,13 @@ transformer: $(BUILD_DIR)
 	@cp engines/transformer/audio.metal $(BUILD_DIR)/transformer_audio.metal
 	@cp engines/qwen35/vision.metal $(BUILD_DIR)/qwen35_vision.metal
 	@echo "✓ Built $(BUILD_DIR)/bihaba-transformer"
+
+supertonic: $(BUILD_DIR)
+	@echo "▸ Compiling bihaba-supertonic (Supertonic 3 TTS, port Metal — tahap vocoder)..."
+	$(CXX) $(CXXFLAGS) engines/supertonic/main.mm $(FRAMEWORKS) -o $(BUILD_DIR)/bihaba-supertonic
+	@cp engines/supertonic/kernels.metal $(BUILD_DIR)/supertonic_kernels.metal
+	@cp engines/qwen35/vision.metal $(BUILD_DIR)/qwen35_vision.metal
+	@echo "✓ Built $(BUILD_DIR)/bihaba-supertonic"
 
 install:
 	@./install.sh
