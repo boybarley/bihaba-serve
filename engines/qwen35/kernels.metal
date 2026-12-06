@@ -33,7 +33,7 @@ struct DeltaNetParams   { int M, n_kh, n_vh, k_hd, v_hd; float eps; };
 struct QKNormRopeParams { int M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int mrope, mr_hlim, mr_wlim; };
 struct GQA256Params     { int M, n_heads, n_kv_heads, pos, max_seq; };
 struct TopKParams       { int M, E, top_k; };
-struct MoEProjParams    { int M, K, N, top_k, gs_shift; ulong stride_w, stride_s; };
+struct MoEProjParams    { int M, K, N, top_k, gs_shift; ulong stride_w, stride_s; int small; };   // small: expert ≤ small token → jalur g4 (1.8.5.dev7)
 struct DeltaNetInParams { int M, K, gs_shift, n_qkv, n_z, n_a, n_b; };
 struct FullQKVParams    { int M, K, gs_shift, n_q, n_k, n_v; };
 
@@ -3187,7 +3187,7 @@ kernel void moe_swiglu_g4(
     const int ei = int(tg_id.y);
     if (row0 >= p.N) return;
     const int c = g_cnt[ei];
-    if (c == 0) return;
+    if (c == 0 || (p.small > 0 && c > p.small)) return;   // hibrida: expert ramai diurus ubin MMA
     const int base = g_off[ei];
     const int r0 = row0, r1 = min(row0 + 1, p.N - 1);
     const ulong e = ulong(ei);
@@ -3249,7 +3249,7 @@ kernel void moe_down_g4(
     const int ei = int(tg_id.y);
     if (row0 >= p.N) return;
     const int c = g_cnt[ei];
-    if (c == 0) return;
+    if (c == 0 || (p.small > 0 && c > p.small)) return;   // hibrida: expert ramai diurus ubin MMA
     const int base = g_off[ei];
     const int r0 = row0, r1 = min(row0 + 1, p.N - 1), r2 = min(row0 + 2, p.N - 1), r3 = min(row0 + 3, p.N - 1);
     const ulong e = ulong(ei);
@@ -3325,6 +3325,7 @@ kernel void moe_swiglu_t16(
     if (ti >= g_tiles[0]) return;
     const int packed = g_tiles[1 + ti];
     const int ei = packed >> 16, t0 = packed & 0xFFFF;
+    if (g_cnt[ei] <= p.small) return;   // hibrida: expert sepi diurus moe_*_g4 (serentak)
     const int Mt = min(16, g_cnt[ei] - t0);
     device const int* pairs = g_pairs + g_off[ei] + t0;
     const int K = p.K, N = p.N, gsh = p.gs_shift, KG = K >> gsh;
@@ -3412,6 +3413,7 @@ kernel void moe_down_t16(
     if (ti >= g_tiles[0]) return;
     const int packed = g_tiles[1 + ti];
     const int ei = packed >> 16, t0 = packed & 0xFFFF;
+    if (g_cnt[ei] <= p.small) return;   // hibrida: expert sepi diurus moe_*_g4 (serentak)
     const int Mt = min(16, g_cnt[ei] - t0);
     device const int* pairs = g_pairs + g_off[ei] + t0;
     const int K = p.K, N = p.N, gsh = p.gs_shift, KG = K >> gsh;
