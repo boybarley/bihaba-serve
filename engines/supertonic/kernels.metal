@@ -149,18 +149,18 @@ kernel void st_row_add_mask(device float* h [[buffer(0)]], device const float* v
 
 // RoPE setengah-putar per kepala: x1 = q[.., j], x2 = q[.., half + j];
 // (x1·cos − x2·sin, x1·sin + x2·cos); tabel cos/sin [L, half] dihitung host (posisi / panjang · theta).
-struct StRopeP { int R, L, H, D, half, ld; };
+struct StRopeP { int R, L, H, D, hf, ld; };
 kernel void st_rope(device float* q [[buffer(0)]], device const float* cs [[buffer(1)]], device const float* sn [[buffer(2)]],
                     constant StRopeP& p [[buffer(3)]], uint2 gid [[thread_position_in_grid]])
 {
     const int i = int(gid.x), r = int(gid.y);
-    if (i >= p.H * p.half || r >= p.R) return;
-    const int h = i / p.half, j = i - h * p.half, t = r % p.L;
+    if (i >= p.H * p.hf || r >= p.R) return;
+    const int h = i / p.hf, j = i - h * p.hf, t = r % p.L;
     device float* x = q + long(r) * p.ld + h * p.D;
-    const float c = cs[t * p.half + j], s = sn[t * p.half + j];
-    const float x1 = x[j], x2 = x[p.half + j];
+    const float c = cs[t * p.hf + j], s = sn[t * p.hf + j];
+    const float x1 = x[j], x2 = x[p.hf + j];
     x[j] = x1 * c - x2 * s;
-    x[p.half + j] = x1 * s + x2 * c;
+    x[p.hf + j] = x1 * s + x2 * c;
 }
 
 // Atensi silang: satu threadgroup per (baris kueri r, kepala h). Cabang b = r / L memakai K/V baris b·Lk .. b·Lk+Lk−1.
@@ -170,10 +170,11 @@ kernel void st_attn(device const float* q [[buffer(0)]], device const float* k [
                     device const float* v [[buffer(2)]], device float* o [[buffer(3)]],
                     constant StAttnP& p [[buffer(4)]],
                     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                    uint tn [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint2 tn2 [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]])
 {
     threadgroup float sc[1024], qs[128], red[32];
+    const uint tn = tn2.x;   // grid 2D → atribut posisi harus bertipe vektor sama
     const uint nsg = (tn + 31) / 32;
     const int r = int(tg.x), h = int(tg.y), b = r / p.L;
     const device float* qr = q + long(r) * p.ld + h * p.D;
