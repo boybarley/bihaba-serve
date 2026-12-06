@@ -2,6 +2,12 @@
 """Ukur tingkat penerimaan draft MTP Qwen4 secara offline (mlx-lm), sebelum ada kernel apa pun.
 
   ~/q4-env/bin/python scripts/ukur_mtp_q4.py ~/models/Qwen4-35B-A3B-4bit [--n 128] [--kedalaman 3]
+        [--biaya "1.45,1.8,2.15"] [--draft 0.09] [--varian]
+
+--biaya: biaya langkah verifikasi 2, 3, 4 baris relatif terhadap satu langkah decode (ukur dengan microbench engine);
+--draft: biaya satu draft MTP relatif terhadap decode (1 lapisan + lm_head ≈ 1/40 + lm_head);
+--varian: ulangi uji varian struktur di kedalaman 1 (hasil 1.8.5.dev7: residual e wajib — 68.5% lawan 14.8%;
+          posisi RoPE t / t+1 identik karena pergeseran seragam tidak mengubah atensi relatif).
 
 Butuh <model>/mtp/mtp.safetensors dari scripts/ambil_mtp_q4.py.
 
@@ -172,6 +178,12 @@ def greedy(model, ids: list[int], n: int, eos: set[int]) -> list[int]:
 def main() -> int:
     args = sys.argv[1:]
     n, D = 128, 3
+    biaya, cdraft, varian = [1.45, 1.8, 2.15], 0.09, "--varian" in args
+    args = [a for a in args if a != "--varian"]
+    if "--biaya" in args:
+        i = args.index("--biaya"); biaya = [float(x) for x in args[i + 1].split(",")]; del args[i:i + 2]
+    if "--draft" in args:
+        i = args.index("--draft"); cdraft = float(args[i + 1]); del args[i:i + 2]
     if "--n" in args:
         i = args.index("--n"); n = int(args[i + 1]); del args[i:i + 2]
     if "--kedalaman" in args:
@@ -205,15 +217,18 @@ def main() -> int:
         t = mx.arange(S - 1)
         h0 = mtp.masuk(H[:-1], ids[1:], resid)
         h1, lg1, K1, V1 = mtp.lapis(h0, t + shift)
-        d1 = mx.argmax(lg1.astype(mx.float32), axis=-1)                # draft untuk x[t+2]
+        pr = mx.softmax(lg1.astype(mx.float32), axis=-1)
+        d1 = mx.argmax(pr, axis=-1)                                    # draft untuk x[t+2]
+        conf = mx.max(pr, axis=-1)                                     # keyakinan draft (untuk gating)
+        kedalaman1.conf = conf
         ok = d1[: S - 1] == target[1:S]                                # target[t+1] = x[t+2]; t = 0..S-2
         lo = P - 1                                                     # mulai di token keluaran pertama
         return h1, d1, K1, V1, ok, lo
 
     # varian di kedalaman 1
     print("\nkedalaman 1 per varian (posisi RoPE entri MTP, e ditambahkan ke stream):")
-    best, best_acc = None, -1.0
-    for shift in (1, 0):
+    best, best_acc = (1, True), -1.0
+    for shift in ((1, 0) if varian else ()):
         for resid in (True, False):
             tot = acc = 0
             for nama, p, g, ids, H, target in data:
@@ -226,7 +241,8 @@ def main() -> int:
             if r > best_acc:
                 best, best_acc = (shift, resid), r
     shift, resid = best
-    print(f"→ dipakai: posisi t+{shift}, residual e {'ya' if resid else 'tidak'}")
+    print(f"→ dipakai: posisi t+{shift}, residual e {'ya' if resid else 'tidak'}"
+          + ("" if varian else "  (tanpa --varian: langsung struktur yang terbukti)"))
 
     print(f"\nrantai draft (diterima = semua draft 1..j benar), kedalaman sampai {D}:")
     ringkas = []
@@ -246,15 +262,37 @@ def main() -> int:
             rantai = rantai[: S - j] & okj
             acc.append(rantai[lo:])
         mx.eval(*acc)
+        conf1 = kedalaman1.conf[: S - 1][lo:]
+        mx.eval(conf1)
         frac = [float(a.sum()) / max(a.shape[0], 1) for a in acc]
         ringkas.append((nama, frac, acc[0].shape[0]))
         cond = [frac[0]] + [frac[j] / frac[j - 1] if frac[j - 1] > 0 else 0.0 for j in range(1, len(frac))]
         exp = [1 + sum(frac[:k]) for k in range(1, len(frac) + 1)]
+        ringkas[-1] = (nama, frac, acc[0].shape[0], acc, conf1)
         print(f"   [{nama}] P(1..j benar): " + ", ".join(f"j{j + 1} {100 * f:.1f}%" for j, f in enumerate(frac))
               + " | bersyarat: " + ", ".join(f"{100 * c:.0f}%" for c in cond)
               + " | token per langkah k=1..: " + ", ".join(f"{e:.2f}" for e in exp))
-    print("\ntoken per langkah = 1 (token model utama) + jumlah draft yang diterima, rata-rata; "
-          "kecepatan nyata = token per langkah ÷ (biaya verifikasi k+1 baris + biaya draft) relatif terhadap decode.")
+    # ── perkiraan kecepatan dengan model biaya, termasuk gating keyakinan ──
+    # Tanpa gating, k draft: waktu = biaya[k-1] + k·draft, token = 1 + Σ P(1..j).
+    # Gating k=1 (draft 1 dihitung selalu, diverifikasi hanya bila keyakinan ≥ τ):
+    #   waktu = 1 + draft + f·(biaya[0] − 1), token = 1 + f·a  (f = porsi yang diverifikasi, a = terima di antaranya)
+    print(f"\nperkiraan kecepatan relatif decode biasa (biaya verifikasi 2/3/4 baris = {biaya}, draft = {cdraft}):")
+    for nama, frac, ntok, acc, conf1 in ringkas:
+        row = []
+        for k in range(1, min(len(frac), len(biaya)) + 1):
+            tokens = 1 + sum(frac[:k])
+            row.append(f"k={k} {tokens / (biaya[k - 1] + k * cdraft):.2f}×")
+        a1 = acc[0].astype(mx.float32)
+        gate = []
+        for tau in (0.3, 0.5, 0.7, 0.8, 0.9):
+            sel = (conf1 >= tau).astype(mx.float32)
+            f = float(sel.mean())
+            a = float((sel * a1).sum()) / max(float(sel.sum()), 1.0)
+            sp = (1 + f * a) / (1 + cdraft + f * (biaya[0] - 1))
+            gate.append(f"τ{tau}: {sp:.2f}× (verif {100 * f:.0f}%, terima {100 * a:.0f}%)")
+        print(f"   [{nama}] tanpa gating: " + ", ".join(row))
+        print(f"   [{nama}] gating k=1: " + " | ".join(gate))
+    print("\n1.00× = sama dengan decode biasa. Model biaya ini perkiraan; angka pasti datang dari engine.")
     return 0
 
 
