@@ -1134,5 +1134,124 @@ class TestSupertonicMetalAdapter(unittest.TestCase):
                     os.environ["BIHABA_TTS_BACKEND"] = old
 
 
+
+# ─── align: salinan + fsync + rename atomik; interupsi aman; pembaca yang sedang memetakan tidak terganggu ─────────
+def _make_st(path: Path, hdr_extra: int = 0) -> tuple[bytes, dict]:
+    import struct as _s
+    payload = bytes((i * 7 + 3) % 251 for i in range(4096 + 37))
+    meta = {"a": {"dtype": "F32", "shape": [8], "data_offsets": [0, 32]},
+            "b": {"dtype": "U8", "shape": [4101], "data_offsets": [32, 4133]},
+            "__metadata__": {"format": "pt"}}
+    hdr = json.dumps(meta).encode() + b" " * hdr_extra
+    if (8 + len(hdr)) % 64 == 0:
+        hdr += b" "
+    path.write_bytes(_s.pack("<Q", len(hdr)) + hdr + payload)
+    return payload, meta
+
+
+def _read_st(path: Path) -> tuple[int, dict, bytes]:
+    import struct as _s
+    b = path.read_bytes()
+    hl = _s.unpack("<Q", b[:8])[0]
+    return 8 + hl, json.loads(b[8:8 + hl]), b[8 + hl:]
+
+
+class TestAlign(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.d = Path(self.td.name)
+        self.log = []
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_aligns_and_preserves_payload(self):
+        from bihaba_serve.align import align_model_dir
+        fp = self.d / "model.safetensors"
+        payload, meta = _make_st(fp)
+        self.assertEqual(align_model_dir(self.d, verify=True, log=self.log.append), 0)
+        off, meta2, payload2 = _read_st(fp)
+        self.assertEqual(off % 64, 0)
+        self.assertEqual(meta2, meta)
+        self.assertEqual(payload2, payload)
+        self.assertFalse(list(self.d.glob("*.align_tmp")))
+        self.assertEqual(align_model_dir(self.d, log=self.log.append), 0)   # kedua kali: sudah selaras
+        self.assertTrue(any("sudah selaras" in x for x in self.log))
+
+    def test_check_changes_nothing(self):
+        from bihaba_serve.align import align_model_dir
+        fp = self.d / "m.safetensors"
+        _make_st(fp)
+        before = fp.read_bytes()
+        self.assertEqual(align_model_dir(self.d, check=True, log=self.log.append), 1)
+        self.assertEqual(fp.read_bytes(), before)
+
+    def test_interrupt_midway_keeps_original(self):
+        from bihaba_serve import align as A
+        fp = self.d / "m.safetensors"
+        _make_st(fp)
+        before = fp.read_bytes()
+        orig = A._copy
+
+        def boom(src, dst, n, h):
+            dst.write(src.read(n // 2))
+            raise KeyboardInterrupt
+        A._copy = boom
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                A.align_model_dir(self.d, log=self.log.append)
+        finally:
+            A._copy = orig
+        self.assertEqual(fp.read_bytes(), before)              # asli utuh, masih terbaca
+        self.assertEqual(_read_st(fp)[1]["b"]["data_offsets"], [32, 4133])
+        self.assertFalse(list(self.d.glob("*.align_tmp")))     # salinan sementara dibersihkan
+
+    def test_stale_tmp_removed(self):
+        from bihaba_serve.align import align_model_dir
+        fp = self.d / "m.safetensors"
+        payload, _ = _make_st(fp)
+        (self.d / "m.safetensors.align_tmp").write_bytes(b"sisa")
+        self.assertEqual(align_model_dir(self.d, log=self.log.append), 0)
+        self.assertFalse(list(self.d.glob("*.align_tmp")))
+        self.assertEqual(_read_st(fp)[2], payload)
+
+    @unittest.skipIf(os.name == "nt", "butuh semantik inode POSIX")
+    def test_reader_with_mapping_open_during_align(self):
+        import mmap
+        from bihaba_serve.align import align_model_dir
+        fp = self.d / "m.safetensors"
+        payload, _ = _make_st(fp)
+        old = fp.read_bytes()
+        with fp.open("rb") as f:
+            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)   # pembaca lain sudah memetakan file
+            try:
+                self.assertEqual(align_model_dir(self.d, log=self.log.append), 0)
+                self.assertEqual(mm[:], old)                           # pemetaan lama tetap utuh (inode lama)
+            finally:
+                mm.close()
+        self.assertEqual(_read_st(fp)[2], payload)                     # pembaca baru: file baru yang selaras
+
+    @unittest.skipIf(os.name == "nt", "symlink")
+    def test_symlink_skipped(self):
+        from bihaba_serve.align import align_model_dir
+        blob = self.d / "blob"
+        _make_st(blob)
+        before = blob.read_bytes()
+        (self.d / "m.safetensors").symlink_to(blob)
+        self.assertEqual(align_model_dir(self.d, log=self.log.append), 0)
+        self.assertEqual(blob.read_bytes(), before)
+        self.assertTrue(any("symlink" in x for x in self.log))
+
+    def test_bad_header_refused(self):
+        import struct as _s
+        from bihaba_serve.align import align_model_dir
+        fp = self.d / "m.safetensors"
+        hdr = json.dumps({"a": {"dtype": "F32", "shape": [8], "data_offsets": [0, 9999]}}).encode()
+        fp.write_bytes(_s.pack("<Q", len(hdr)) + hdr + b"x" * 32)
+        before = fp.read_bytes()
+        self.assertEqual(align_model_dir(self.d, log=self.log.append), 1)
+        self.assertEqual(fp.read_bytes(), before)
+
+
 if __name__ == "__main__":
     unittest.main()

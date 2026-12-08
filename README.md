@@ -117,7 +117,7 @@ Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in th
 ## Key features
 
 - **Hand-tuned Metal kernels.** Hardware MMA (`simdgroup_half8x8`) GEMM for prefill with 64-token tiles (about 4.7 TFLOPS on M1 Max), 16-byte wide-read 4-bit decode matvec (about 320 GB/s on M1 Max), fused SwiGLU and projection kernels, register-only 32-lane SIMD top-k routing, grouped MoE expert kernels, and native BF16/FP16 affine dequantization (2/3/4/6/8-bit).
-- **Zero-copy `.safetensors` `mmap()`.** Point at any MLX-format model folder: no GGUF conversion and 0 GB extra disk. `bihaba-serve align` pads headers to 64 bytes in place for a cold start of about 270 ms.
+- **Zero-copy `.safetensors` `mmap()`.** Point at any MLX-format model folder: no GGUF conversion and 0 GB extra disk. `bihaba-serve align` pads each header so the tensor data starts on a 64-byte boundary, for a cold start of about 270 ms. It is not an in-place edit: each shard is written as a copy next to the original, fsynced, then swapped in with an atomic rename. A program that already has the file mapped (mlx-lm, another engine) keeps the old complete file, and an interrupted run leaves the original untouched. Tensor bytes and the header JSON do not change. It needs free space for one shard; `--verify` compares SHA-256 of the data before and after, and `--check` only reports. HuggingFace cache symlinks are skipped, so the cache blobs keep matching their hashes.
 - **Image input (Qwen3.5 vision).** The Qwen3-VL vision encoder runs natively in Metal, with no Python image stack. Images are decoded with ImageIO, and the encoder uses 128×64-token FP16 GEMM tiles and a fused attention kernel that does softmax in registers, so there is no N×N score matrix. Image embeddings and multimodal RoPE (MRoPE) go into the decoder. Follow-up turns in an image conversation reuse the GPU state instead of re-reading the whole history. Images are sent as OpenAI `image_url` data URLs, or attached in the Web Console (button, paste or drag-and-drop).
 - **Long-context prefill.** Prompt attention uses a causal flash kernel with hardware MMA and softmax in registers. It is on by default for dense models once the context reaches 2048 tokens. With 8k tokens of history, prefilling 512 more tokens on 9B goes from 2.9 s to 2.0 s.
 - **Multi-conversation session cache.** The server remembers the exact tokens of the last 8 conversations, and the engine keeps their GPU state as end-of-turn snapshots, within a 2 GB budget by default (`BIHABA_CKPT_MB`). Switching tabs, or two users taking turns, no longer re-prefills the history: a 3.8k-token conversation resumes with a 236 ms prefill instead of a full one (14.8 s from scratch).
@@ -158,7 +158,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 
 Start the server with the Web Console, then open `http://127.0.0.1:8090/`:
 ```zsh
-bihaba-serve align ~/models/Bihaba-bagus-pakai          # optional, once: zero-copy mmap
+bihaba-serve align ~/models/Bihaba-bagus-pakai          # optional, once: zero-copy mmap (copy + atomic rename)
 bihaba-serve serve --models-dir ~/models --model ~/models/Bihaba-bagus-pakai --top-k 4 --port 8090
 ```
 

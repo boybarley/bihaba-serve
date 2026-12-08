@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### `align`: crash-safe and documented correctly
+- The README and `--help` called `align` an in-place edit. It never was: each shard is written as a copy and swapped in with `os.replace`, so readers that already map the file keep the old complete file. The documentation now says so (prompted by an outside review).
+- Gaps that the review exposed, now closed:
+  - **Crash safety.** The copy is fsynced before the rename and the folder after it, so a power loss right after the swap cannot leave an empty or partial file.
+  - **Clean interruption.** On Ctrl-C or an error the temporary copy is deleted, and a leftover from an earlier crash is removed on the next run.
+  - **Checks before the swap.** The header is validated first (a JSON object, every tensor offset inside the data block). Before the swap the copy's size and header are checked, and with `--verify` the SHA-256 of the data block, computed while copying and again from the fsynced copy, must match. File permissions are kept.
+  - **HuggingFace cache symlinks are skipped.** Rewriting a `blobs/<hash>` file would make its content no longer match its name, and replacing the link with a real file would double the disk use.
+- One implementation: `scripts/align_safetensors.py` now calls the same module as `bihaba-serve align`. The two copies differed: only the script checked the size of the copy. New flags `--check` (report only) and `--verify`. The exit code is non-zero if any shard fails or, with `--check`, needs aligning.
+- Offline tests cover the two cases the review asked for:
+  - interrupting `align` midway leaves the original byte for byte and readable, with no temporary file left behind;
+  - a reader that has the file `mmap`ed during `align` keeps reading the old bytes, while a new open gets the aligned file.
+
+  The other tests check that tensor bytes and the header are preserved, `--check` changes nothing, leftover temporary files are cleaned up, symlinks are skipped, and a header with out-of-range offsets is refused.
+
 ### Supertonic 3 native is the default TTS path
 - Measured end to end on the M1 Max (`scripts/cek_supertonic_metal.py`): the character ids for the reference sentence equal the SDK's exactly (96 of 96), and the duration equals the SDK's (relative difference 1.5e-7). 6.41 s of speech in 274 ms, 23× real time (text and duration 14 ms, 8 flow steps 230 ms, vocoder 30 ms), against 4.5× for the ONNX bridge. Two paragraphs through the adapter, with chunking and the 0.3 s pause: 16.32 s in 668 ms (24×). Engine ready in 0.74 s.
 - `make all` builds `bihaba-supertonic`, and `install.sh` installs it with its kernels.

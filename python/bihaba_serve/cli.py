@@ -173,8 +173,10 @@ def main() -> None:
     p_sp.add_argument("-o", "--out", default="speech.wav", help="wav, flac, aac, atau pcm (dari ekstensi)")
     p_sp.add_argument("--voices", action="store_true", help="tampilkan daftar suara lalu keluar")
 
-    p_al = sub.add_parser("align", help="64-byte align .safetensors headers in-place for ~250ms zero-copy boot")
+    p_al = sub.add_parser("align", help="64-byte align .safetensors data (copy + fsync + atomic rename) for zero-copy load")
     p_al.add_argument("dirs", nargs="+")
+    p_al.add_argument("--verify", action="store_true", help="SHA-256 blok data sebelum/sesudah, dibandingkan sebelum mengganti file")
+    p_al.add_argument("--check", action="store_true", help="hanya laporkan shard yang belum selaras; tidak mengubah apa pun")
 
     p_ls = sub.add_parser("list", help="List compatible models in a directory")
     p_ls.add_argument("dir", nargs="?", default=str(Path.home() / "models"))
@@ -183,9 +185,10 @@ def main() -> None:
     repo = _repo_root()
 
     if args.cmd == "align":
+        rc = 0
         for d in args.dirs:
-            align_model_dir(d)
-        return
+            rc |= align_model_dir(d, verify=args.verify, check=args.check)
+        sys.exit(rc)
 
     if args.cmd == "transcribe":
         import json as _json
