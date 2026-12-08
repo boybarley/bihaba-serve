@@ -96,21 +96,33 @@ class WsConn:
             if fin and op0 is not None:
                 return op0, b"".join(parts)
 
-    def _send(self, op: int, data: bytes) -> None:
+    @staticmethod
+    def _frame(op: int, data: bytes) -> bytes:
         n = len(data)
         head = bytes([0x80 | op]) + (bytes([n]) if n < 126 else
                                      (bytes([126]) + struct.pack(">H", n) if n < 65536 else bytes([127]) + struct.pack(">Q", n)))
+        return head + data
+
+    def _send(self, op: int, data: bytes) -> None:
+        self._send_many([(op, data)])
+
+    def _send_many(self, frames: list[tuple[int, bytes]]) -> None:
+        """Beberapa frame berurutan tanpa disela benang lain (mis. header JSON audio + PCM-nya)."""
         with self.wlock:
             if self.closed:
                 return
             try:
-                self.w.write(head + data)
+                self.w.write(b"".join(self._frame(op, d) for op, d in frames))
                 self.w.flush()
             except OSError:
                 self.closed = True
 
     def send_json(self, obj: dict) -> None:
         self._send(1, json.dumps(obj, ensure_ascii=False).encode())
+
+    def send_json_bytes(self, obj: dict, data: bytes) -> None:
+        """Pesan JSON lalu frame biner miliknya, berdempetan."""
+        self._send_many([(1, json.dumps(obj, ensure_ascii=False).encode()), (2, data)])
 
     def close(self, code: int = 1000) -> None:
         if not self.closed:
@@ -144,6 +156,8 @@ class LiveSession:
         self.jobs: "queue.Queue[tuple | None]" = queue.Queue()
         self.busy = threading.Event()
         self.last_partial = 0.0
+        self.on_final = None                # kait opsional (asisten suara): on_final(teks, bahasa)
+        self.on_speech = None               # kait opsional: ucapan baru sudah ≥ 300 ms (barge-in)
         self.worker = threading.Thread(target=self._work, daemon=True)
         self.worker.start()
 
@@ -170,6 +184,8 @@ class LiveSession:
                         self.finals.append(r["text"])
                     self.ws.send_json({"type": "final", "segment": sid, "text": r["text"], "start": round(t0, 2),
                                        "end": round(t1, 2), "language": r.get("language") or self.language})
+                    if self.on_final and r["text"]:
+                        self.on_final(r["text"], r.get("language") or self.language)
                 elif sid == self.seg_id and self.speech_start is not None:   # partial basi dibuang
                     self.ws.send_json({"type": "partial", "segment": sid, "text": r["text"]})
             except AsrError as exc:
@@ -217,6 +233,8 @@ class LiveSession:
                 if e > thr:
                     self.voiced += 1
                     self.silent = 0
+                    if self.voiced == 15 and self.on_speech:   # ≥ 300 ms ucapan (bukan batuk/klik): barge-in
+                        self.on_speech()
                 else:
                     self.silent += 1
                     if self.silent >= self.silence_frames:
@@ -236,13 +254,14 @@ class LiveSession:
             pcm = self.buf[self.speech_start - self.base:]
             self.jobs.put(("partial", self.seg_id, pcm, 0.0, 0.0))
 
-    def finish(self) -> None:
+    def finish(self, send_end: bool = True) -> None:
         if self.speech_start is not None:
             self.voiced = max(self.voiced, 15)
             self._emit(self.base + len(self.buf))
         self.jobs.put(None)
         self.worker.join()
-        self.ws.send_json({"type": "end", "text": " ".join(self.finals)})
+        if send_end:
+            self.ws.send_json({"type": "end", "text": " ".join(self.finals)})
 
 
 def serve_live(ws: WsConn, asr) -> None:

@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Voice assistant and streaming speech
+- **Voice assistant, `/v1/audio/assistant` (WebSocket).** The microphone stream is segmented and transcribed as in `/v1/audio/live`, and each final goes to the chat model with the conversation so far. The reply is cut into sentences while the model is still writing (`SentenceSplitter`: a sentence ends at punctuation followed by a space, so "3.5" is not split; very short sentences are joined to the next; text that runs past 160 characters without an ending is cut at a comma). Each sentence is synthesized and sent as a binary PCM16 frame, right behind its JSON header, while generation continues. The first words are therefore heard after the first sentence, not after the whole answer.
+- **What gets spoken.** `<think>` blocks and markdown marks are removed. The cleanup never rewrites text it has already emitted, so sentence positions stay valid as text keeps arriving.
+- **Barge-in.** If the user speaks for 300 ms or more while a reply is in progress, the LLM generator is closed (the daemon discards what the engine still sends), synthesis stops, and the client gets `reply.cancelled` so it stops playback. Utterances that arrive during a reply are merged into one turn. History is kept per connection; `history` in `start` continues an existing text chat. Turns can also be typed (`{"type":"text"}`). The TTS slot is not unloaded while a conversation is open.
+- **Streaming speech, `/v1/audio/speech` with `"stream": true`.** Audio arrives as each sentence is synthesized: raw `pcm`, or `wav` with an open-ended header. `"stream_format": "sse"` sends OpenAI-style `speech.audio.delta` / `speech.audio.done` events. Input errors still come back as JSON 400 before any audio is sent. The native Supertonic adapter streams in chunks of up to 150 characters; whole requests keep the SDK's 300.
+- **Web Console.** A 🗣 assistant button, shown when STT and TTS are both configured. The transcript and the reply go into the current chat, which is also sent as history. Audio is played gap-free as it arrives and stopped on barge-in.
+- **`scripts/cek_asisten_suara.py <file.wav | --teks "…">`** measures what the user feels: end of speech → STT final → first token → first audio, and saves each reply to a WAV file.
+- **Offline tests.** Splitter and cleanup cases. A full microphone turn over the WebSocket with a fake STT/LLM/TTS: each audio header matches its PCM frame, the TTS gets exactly the three sentences in the STT language, and the slot user count returns to zero. History across typed turns. Barge-in cancels a slow reply and closes the LLM generator early. Streaming speech as SSE and as WAV, plus the JSON 400 on empty input.
+
 ### `align`: crash-safe and documented correctly
 - The README and `--help` called `align` an in-place edit. It never was: each shard is written as a copy and swapped in with `os.replace`, so readers that already map the file keep the old complete file. The documentation now says so (prompted by an outside review).
 - Gaps that the review exposed, now closed:

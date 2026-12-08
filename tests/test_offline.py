@@ -1253,5 +1253,255 @@ class TestAlign(unittest.TestCase):
         self.assertEqual(fp.read_bytes(), before)
 
 
+
+# ─── Asisten suara & TTS streaming ─────────────────────────────────────────────────────────────────────────────
+class TestSpeechSplit(unittest.TestCase):
+    def test_speakable(self):
+        from bihaba_serve.voice import speakable
+        self.assertEqual(speakable("<think>hmm</think>**Halo** `x`"), "Halo x")
+        self.assertEqual(speakable("Ya <think>belum selesai"), "Ya ")
+        self.assertEqual(speakable("# Judul\n- satu\n- dua\n1. tiga"), "Judul satu dua tiga")
+
+    def test_splitter_streaming(self):
+        from bihaba_serve.voice import SentenceSplitter
+        text = "Halo, saya asisten suara. Harganya 3.5 juta rupiah. Ya. Selesai tanpa titik"
+        sp, out = SentenceSplitter(), []
+        for i in range(0, len(text), 3):            # delta kecil seperti token
+            out += sp.feed(text[i:i + 3])
+        out += sp.flush()
+        self.assertEqual(out, ["Halo, saya asisten suara.", "Harganya 3.5 juta rupiah.", "Ya. Selesai tanpa titik"])
+        self.assertEqual(" ".join(out), text)
+
+    def test_splitter_long_without_period(self):
+        from bihaba_serve.voice import MAX_PENDING, SentenceSplitter
+        sp = SentenceSplitter()
+        out = sp.feed(("kata, " * 60).strip())
+        self.assertTrue(out and all(len(x) <= MAX_PENDING for x in out))
+        self.assertEqual(" ".join(out + sp.flush()), ("kata, " * 60).strip())
+
+
+class _TtsFake:
+    name, family, sample_rate = "fake-tts", "fake", 24000
+
+    def __init__(self):
+        self.said = []
+
+    def voices(self):
+        return [{"id": "v"}]
+
+    def synthesize(self, text, voice=None, language=None, speed=1.0):
+        return b"\x01\x00" * (10 * len(text))
+
+    def stream(self, text, voice=None, language=None, speed=1.0):
+        self.said.append((text, language))
+        for part in text.split(" "):
+            yield b"\x01\x00" * (10 * len(part))
+
+    def close(self):
+        pass
+
+
+def _tts_service(backend):
+    import threading as _th, time as _t
+    from bihaba_serve.tts import TtsService
+    svc = TtsService.__new__(TtsService)
+    svc.spec, svc.backend, svc.lock, svc.last_used, svc.users = "system", backend, _th.Lock(), _t.time(), 0
+    return svc
+
+
+class _ScriptDaemon(_FakeDaemon):
+    def __init__(self, reply, delay=0.0):
+        super().__init__()
+        self.reply, self.delay, self.seen, self.closed_early = reply, delay, [], False
+
+    def stream_tokens(self, messages, **kw):
+        import time as _t
+        self.seen.append([dict(m) for m in messages])
+        try:
+            for i in range(0, len(self.reply), 4):
+                if self.delay:
+                    _t.sleep(self.delay)
+                yield {"delta": self.reply[i:i + 4]}
+            yield {"done": True, "stats": {"tokens": 9, "prompt_tokens": 3, "finish_reason": "stop"}}
+        except GeneratorExit:
+            self.closed_early = True
+            raise
+
+
+class _VoicePool(_FakePool):
+    def __init__(self, reply, delay=0.0, with_asr=True):
+        super().__init__()
+        self.active = _ScriptDaemon(reply, delay)
+        self.tts = _tts_service(_TtsFake())
+        self.asr = _FakeAsr() if with_asr else None
+        self.asr_catalog = {"fake-asr": None} if with_asr else {}
+
+    def get_tts(self):
+        return self.tts
+
+    def get_asr(self):
+        return self.asr
+
+
+class _CaptureWs:
+    def __init__(self):
+        import threading as _th
+        self.ev, self.bin, self.lock = [], [], _th.Lock()
+
+    def send_json(self, o):
+        with self.lock:
+            self.ev.append(o)
+
+    def send_json_bytes(self, o, data):
+        with self.lock:
+            self.ev.append(o); self.bin.append(data)
+
+
+class TestAssistant(unittest.TestCase):
+    REPLY = "Halo, saya asisten suara. Pelabuhan dibuka jam enam pagi! Sampai jumpa"
+
+    @classmethod
+    def setUpClass(cls):
+        import socket, time
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); cls.port = s.getsockname()[1]; s.close()
+        cls.pool = _VoicePool(cls.REPLY)
+        cls._stdout = sys.stdout
+        sys.stdout = io.StringIO()
+        threading.Thread(target=srv.run_server, args=(cls.pool, "127.0.0.1", cls.port),
+                         kwargs=dict(api_key="rahasia"), daemon=True).start()
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{cls.port}/health", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.05)
+        sys.stdout = cls._stdout
+
+    def _ws(self, path):
+        import socket, base64, os as _os
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=20)
+        k = base64.b64encode(_os.urandom(16)).decode()
+        sock.sendall((f"GET {path}?key=rahasia HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {k}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            resp += sock.recv(4096)
+        self.assertIn("101", resp.decode("latin-1").splitlines()[0])
+        return sock
+
+    def _collect(self, sock):
+        ev, audio = [], []
+        while True:
+            op, data = _ws_read(sock)
+            if op == 8:
+                return ev, audio
+            if op == 2:
+                audio.append(data)
+            else:
+                ev.append(json.loads(data))
+
+    def test_voice_turn_from_microphone(self):
+        import array, math
+        self.pool.tts.backend.said.clear()
+        sock = self._ws("/v1/audio/assistant")
+        sock.sendall(_ws_frame(1, json.dumps({"type": "start", "language": "id", "voice": "F1"}).encode()))
+        sr = 16000
+        pcm = array.array("h", [0] * (sr // 2))
+        pcm.extend(int(6000 * math.sin(2 * math.pi * 300 * i / sr)) for i in range(int(1.2 * sr)))
+        pcm.extend([0] * sr)
+        raw = pcm.tobytes()
+        for i in range(0, len(raw), 6400):
+            sock.sendall(_ws_frame(2, raw[i:i + 6400]))
+        sock.sendall(_ws_frame(1, json.dumps({"type": "stop"}).encode()))
+        ev, audio = self._collect(sock)
+        sock.close()
+        types = [e["type"] for e in ev]
+        self.assertEqual(types[0], "ready")
+        self.assertIn("final", types)
+        start = next(e for e in ev if e["type"] == "reply.start")
+        self.assertEqual(start["user"], "seg1")
+        heads = [e for e in ev if e["type"] == "audio"]
+        self.assertEqual([h["text"] for h in heads if h["seq"] == 0], ["Halo, saya asisten suara."])
+        self.assertEqual(len(heads), len(audio))
+        self.assertEqual([h["bytes"] for h in heads], [len(a) for a in audio])   # header & PCM berdempetan
+        said = [t for t, _ in self.pool.tts.backend.said]
+        self.assertEqual(said, ["Halo, saya asisten suara.", "Pelabuhan dibuka jam enam pagi!", "Sampai jumpa"])
+        self.assertTrue(all(lang == "id" for _, lang in self.pool.tts.backend.said))
+        done = next(e for e in ev if e["type"] == "reply.done")
+        self.assertEqual(done["text"], self.REPLY)
+        self.assertIsNotNone(done["stats"]["first_audio_ms"])
+        self.assertEqual(types[-1], "end")
+        self.assertEqual(self.pool.tts.users, 0)
+
+    def test_text_turns_keep_history(self):
+        sock = self._ws("/v1/audio/assistant")
+        sock.sendall(_ws_frame(1, json.dumps({"type": "start", "system": "Sistem uji."}).encode()))
+        sock.sendall(_ws_frame(1, json.dumps({"type": "text", "text": "pertama"}).encode()))
+        import time as _t
+        for _ in range(200):             # tunggu giliran pertama selesai sebelum giliran kedua
+            if len(self.pool.active.seen) >= 1 and self.pool.tts.users == 1 and not self.pool.tts.lock.locked():
+                _t.sleep(0.2); break
+            _t.sleep(0.01)
+        sock.sendall(_ws_frame(1, json.dumps({"type": "text", "text": "kedua"}).encode()))
+        sock.sendall(_ws_frame(1, json.dumps({"type": "stop"}).encode()))
+        ev, _ = self._collect(sock)
+        sock.close()
+        seen = self.pool.active.seen[-1]
+        self.assertEqual(seen[0], {"role": "system", "content": "Sistem uji."})
+        self.assertIn({"role": "user", "content": "pertama"}, seen)
+        self.assertIn({"role": "assistant", "content": self.REPLY}, seen)
+        self.assertEqual(seen[-1]["content"].split()[-1], "kedua")
+        self.assertGreaterEqual(sum(e["type"] == "reply.done" for e in ev), 1)
+
+    def test_barge_in_cancels_reply(self):
+        import time as _t
+        from bihaba_serve.voice import Assistant
+        pool = _VoicePool("Kalimat pertama yang cukup panjang. " * 20, delay=0.02, with_asr=False)
+        ws = _CaptureWs()
+        a = Assistant(ws, None, pool.tts, pool, {"language": "id"})
+        a.on_final("tolong ceritakan", "Indonesian")
+        for _ in range(300):
+            if ws.bin:
+                break
+            _t.sleep(0.01)
+        a.on_speech()                       # pengguna mulai bicara
+        for _ in range(300):
+            if any(e["type"] in ("reply.cancelled", "reply.done") for e in ws.ev):
+                break
+            _t.sleep(0.01)
+        a.close()
+        types = [e["type"] for e in ws.ev]
+        self.assertIn("reply.cancelled", types)
+        self.assertNotIn("reply.done", types)
+        self.assertTrue(pool.active.closed_early)    # generasi LLM dihentikan, bukan ditunggu sampai habis
+        self.assertLess(sum(t == "reply.delta" for t in types), len("Kalimat pertama yang cukup panjang. " * 20) // 4)
+
+    def test_speech_stream_sse_and_raw(self):
+        import base64
+        body = {"input": "satu dua tiga", "stream_format": "sse"}
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/audio/speech", data=json.dumps(body).encode(),
+                                   headers={"Authorization": "Bearer rahasia", "Content-Type": "application/json"})
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            self.assertEqual(resp.headers["Content-Type"], "text/event-stream")
+            evs = [json.loads(line[6:]) for line in resp.read().decode().splitlines() if line.startswith("data: ")]
+        deltas = [base64.b64decode(e["audio"]) for e in evs if e["type"] == "speech.audio.delta"]
+        self.assertEqual([len(d) for d in deltas], [80, 60, 80])
+        self.assertEqual(evs[-1]["type"], "speech.audio.done")
+        body = {"input": "satu dua tiga", "stream": True, "response_format": "wav"}
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/audio/speech", data=json.dumps(body).encode(),
+                                   headers={"Authorization": "Bearer rahasia", "Content-Type": "application/json"})
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            data = resp.read()
+            self.assertEqual(resp.headers["X-Bihaba-Sample-Rate"], "24000")
+        self.assertEqual(data[:4], b"RIFF")
+        self.assertEqual(len(data), 44 + 220)
+        body = {"input": "", "stream": True}
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/audio/speech", data=json.dumps(body).encode(),
+                                   headers={"Authorization": "Bearer rahasia", "Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(r, timeout=10)
+        self.assertEqual(cm.exception.code, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

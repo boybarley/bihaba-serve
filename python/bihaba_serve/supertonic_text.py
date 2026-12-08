@@ -16,6 +16,7 @@ LANGUAGES = ["en", "ko", "ja", "ar", "bg", "cs", "da", "de", "el", "es", "et", "
              "lt", "lv", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "vi", "na"]
 MAX_CHUNK = 300
 MAX_CHUNK_KO = 120
+STREAM_CHUNK = 150   # streaming: potongan lebih pendek → suara pertama lebih cepat (kalimat tetap utuh)
 SILENCE_S = 0.3
 
 _EMOJI = re.compile(
@@ -114,10 +115,13 @@ class Indexer:
         return out
 
 
-def text_to_chunks(text: str, lang: str, indexer: Indexer) -> list[list[int]]:
+def text_to_chunks(text: str, lang: str, indexer: Indexer, max_len: int | None = None) -> list[list[int]]:
     """Teks bebas → id per potongan (pemotongan, praproses, indexer), urutan sama dengan SDK."""
     if not text or not text.strip():
         raise ValueError("teks kosong")
     lang = (lang or "na").lower()
-    max_len = MAX_CHUNK_KO if lang == "ko" else MAX_CHUNK
+    if max_len is None:
+        max_len = MAX_CHUNK_KO if lang == "ko" else MAX_CHUNK
+    elif lang == "ko":
+        max_len = min(max_len, MAX_CHUNK_KO)
     return [indexer.ids(preprocess(c, lang)) for c in chunk_text(text, max_len)]

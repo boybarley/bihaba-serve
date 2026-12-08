@@ -42,6 +42,10 @@ class TtsBackend:
                    speed: float = 1.0) -> bytes:
         raise NotImplementedError
 
+    def stream(self, text: str, voice: str | None = None, language: str | None = None, speed: float = 1.0):
+        """PCM16 bertahap (potongan pertama secepat mungkin). Bawaan: satu potongan = seluruh teks."""
+        yield self.synthesize(text, voice, language, speed)
+
     def close(self) -> None:
         pass
 
@@ -209,8 +213,8 @@ class SupertonicMetalBackend(TtsBackend):
     def voices(self) -> list[dict]:
         return self._voices
 
-    def synthesize(self, text, voice=None, language=None, speed=1.0):
-        from .supertonic_text import SILENCE_S, text_to_chunks
+    def _chunks(self, text, language, speed, max_len):
+        from .supertonic_text import text_to_chunks
         if self.proc.poll() is not None:
             raise TtsError("engine Supertonic berhenti")
         lang = (language or "na").lower()[:2]
@@ -219,11 +223,14 @@ class SupertonicMetalBackend(TtsBackend):
         if not 0.7 <= float(speed) <= 2.0:
             raise TtsError("speed Supertonic harus 0.7–2.0")
         try:
-            chunks = text_to_chunks(text, lang, self.indexer)
+            return text_to_chunks(text, lang, self.indexer, max_len)
         except ValueError as e:
             raise TtsError(str(e))
+
+    def _run(self, chunks, voice, speed):
+        """Satu potongan id → PCM16 (jeda 0.3 s di depan potongan kedua dst., seperti SDK)."""
+        from .supertonic_text import SILENCE_S
         silence = b"\x00\x00" * int(SILENCE_S * self.sample_rate)
-        parts = []
         with tempfile.TemporaryDirectory(prefix="bihaba-tts-") as td:
             out = Path(td) / "out.pcm"
             for i, ids in enumerate(chunks):
@@ -236,10 +243,18 @@ class SupertonicMetalBackend(TtsBackend):
                 r = json.loads(line)
                 if not r.get("ok"):
                     raise TtsError(r.get("error") or "sintesis gagal")
-                if i:
-                    parts.append(silence)
-                parts.append(out.read_bytes())
-        return b"".join(parts)
+                yield (silence if i else b"") + out.read_bytes()
+
+    def synthesize(self, text, voice=None, language=None, speed=1.0):
+        from .supertonic_text import MAX_CHUNK, MAX_CHUNK_KO
+        lang = (language or "na").lower()[:2]
+        chunks = self._chunks(text, language, speed, MAX_CHUNK_KO if lang == "ko" else MAX_CHUNK)
+        return b"".join(self._run(chunks, voice, speed))
+
+    def stream(self, text, voice=None, language=None, speed=1.0):
+        """Per kalimat (potongan ≤ STREAM_CHUNK karakter): suara pertama keluar setelah kalimat pertama selesai."""
+        from .supertonic_text import STREAM_CHUNK
+        yield from self._run(self._chunks(text, language, speed, STREAM_CHUNK), voice, speed)
 
     def close(self) -> None:
         p = getattr(self, "proc", None)
@@ -339,6 +354,30 @@ class TtsService:
         dur = len(pcm) / 2 / sr
         return encode(pcm, sr, fmt), {"duration": round(dur, 3), "synth_ms": round(ms, 1), "sample_rate": sr,
                                       "rtf": round(dur * 1000 / ms, 1) if ms else None}
+
+    def check(self, text: str, speed: float) -> str:
+        text = (text or "").strip()
+        if not text:
+            raise TtsError("input kosong")
+        if len(text) > MAX_INPUT_CHARS:
+            raise TtsError(f"input lebih dari {MAX_INPUT_CHARS} karakter")
+        if not 0.25 <= float(speed) <= 4.0:
+            raise TtsError("speed harus 0.25–4.0")
+        return text
+
+    def stream(self, text: str, voice: str | None, language: str | None, speed: float):
+        """PCM16 bertahap pada backend.sample_rate (slot dikunci selama generator hidup)."""
+        text = self.check(text, speed)
+        with self.lock:
+            self.users += 1
+            try:
+                for pcm in self.backend.stream(text, voice, language, float(speed)):
+                    self.last_used = time.time()
+                    if pcm:
+                        yield pcm
+            finally:
+                self.users -= 1
+                self.last_used = time.time()
 
     def close(self) -> None:
         self.backend.close()

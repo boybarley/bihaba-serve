@@ -1,6 +1,7 @@
 """
 Zero-Dependency OpenAI-Compatible HTTP Server (Python Stdlib Only).
-Endpoints: /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WebSocket) | /v1/audio/speech | /v1/audio/voices
+Endpoints: /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WebSocket) | /v1/audio/assistant (WebSocket)
+           | /v1/audio/speech (stream) | /v1/audio/voices
            | /v1/services | /v1/models | /v1/state/bake | /health
 
 Keamanan (default aman untuk laptop di jaringan publik):
@@ -99,12 +100,13 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def _live(self):
-            """WebSocket STT live. Browser tidak bisa memasang header Authorization pada WebSocket → API key
-            boleh lewat query ?key=… (atau header seperti endpoint lain)."""
+        def _live(self, assistant: bool = False):
+            """WebSocket STT live (/v1/audio/live) atau asisten suara (/v1/audio/assistant). Browser tidak bisa
+            memasang header Authorization pada WebSocket → API key boleh lewat query ?key=… (atau header)."""
             from urllib.parse import parse_qs, urlsplit
             from .asr import AsrError
             from .live import WsConn, serve_live, ws_accept
+            from .tts import TtsError
             if api_key:
                 q = parse_qs(urlsplit(self.path).query)
                 token = (q.get("key") or q.get("api_key") or [""])[0]
@@ -117,9 +119,22 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             try:
                 asr = pool.get_asr() if hasattr(pool, "get_asr") else None
             except AsrError as exc:
-                self._send_json(500, {"error": {"message": str(exc)}})
-                return
-            if asr is None:
+                if not assistant:
+                    self._send_json(500, {"error": {"message": str(exc)}})
+                    return
+                asr = None                      # asisten tetap bisa dipakai lewat giliran teks
+            tts = None
+            if assistant:
+                try:
+                    tts = pool.get_tts() if hasattr(pool, "get_tts") else None
+                except (TtsError, OSError) as exc:
+                    self._send_json(500, {"error": {"message": f"text-to-speech gagal dimuat: {exc}"}})
+                    return
+                if tts is None:
+                    self._send_json(400, {"error": {"message": "asisten suara butuh text-to-speech: jalankan server "
+                                                               "dengan --tts-model (mis. ~/models/supertonic-3 atau system)"}})
+                    return
+            if asr is None and not assistant:
                 self._send_json(400, {"error": {"message": "tidak ada model speech-to-text; jalankan server dengan "
                                                            "--asr-model <folder Qwen3-ASR> atau taruh di --models-dir"}})
                 return
@@ -131,11 +146,18 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             self.wfile.flush()
             self.close_connection = True
             pool.total_requests += 1
-            serve_live(WsConn(self.rfile, self.wfile), asr)
+            if assistant:
+                from .voice import serve_assistant
+                serve_assistant(WsConn(self.rfile, self.wfile), asr, tts, pool)
+            else:
+                serve_live(WsConn(self.rfile, self.wfile), asr)
 
         def do_GET(self):
             if self.path.split("?", 1)[0] == "/v1/audio/live":
                 self._live()
+                return
+            if self.path.split("?", 1)[0] == "/v1/audio/assistant":
+                self._live(assistant=True)
                 return
             if self.path in ("/", "/index.html", "/ui"):
                 # UI dilayani dari origin yang sama → tidak butuh CORS. Halaman statis, tanpa data rahasia.
@@ -279,6 +301,76 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 return
             self._send_json(200, {"text": r["text"]})
 
+        def _speech_stream(self, req: dict):
+            """TTS bertahap: potongan PCM dikirim begitu tiap kalimat selesai disintesis.
+            stream_format "sse" (gaya OpenAI): data: {"type":"speech.audio.delta","audio":<base64 PCM16>} …
+            {"type":"speech.audio.done"}; selain itu ("audio" / stream:true): badan mentah audio/pcm atau audio/wav
+            (header WAV dengan panjang tak diketahui) sampai koneksi ditutup."""
+            import base64
+            from .tts import TtsError
+            fmt = str(req.get("response_format") or "pcm").lower()
+            sse = req.get("stream_format") == "sse"
+            if not sse and fmt not in ("pcm", "wav"):
+                self._send_json(400, {"error": {"message": "streaming audio: response_format pcm atau wav", "type": "invalid_request_error"}})
+                return
+            t0 = time.perf_counter()
+            try:
+                tts = pool.get_tts() if hasattr(pool, "get_tts") else None
+                if tts is None:
+                    self._send_json(400, {"error": {"message": "text-to-speech tidak aktif (jalankan server dengan --tts-model system)"}})
+                    return
+                gen = tts.stream(str(req.get("input") or ""), req.get("voice"), req.get("language"), float(req.get("speed") or 1.0))
+                first = next(gen, b"")             # kesalahan masukan muncul di sini → masih bisa dijawab JSON
+            except (TtsError, ValueError) as exc:
+                self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                return
+            except Exception as exc:
+                self._send_json(500, {"error": {"message": f"text-to-speech gagal: {type(exc).__name__}: {exc}"}})
+                return
+            sr = tts.backend.sample_rate
+            first_ms = round((time.perf_counter() - t0) * 1000, 1)
+            pool.total_requests += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream" if sse else ("audio/wav" if fmt == "wav" else "audio/pcm"))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Bihaba-Sample-Rate", str(sr))
+            self.send_header("X-Bihaba-First-Audio-Ms", str(first_ms))
+            self._send_cors()
+            self.end_headers()
+            self.close_connection = True
+            total = 0
+            try:
+                if not sse and fmt == "wav":
+                    import struct as _st
+                    self.wfile.write(b"RIFF" + _st.pack("<I", 0xFFFFFFFF) + b"WAVEfmt " +
+                                     _st.pack("<IHHIIHH", 16, 1, 1, sr, sr * 2, 2, 16) + b"data" + _st.pack("<I", 0xFFFFFFFF))
+                chunk = first
+                while chunk:
+                    total += len(chunk)
+                    if sse:
+                        ev = {"type": "speech.audio.delta", "audio": base64.b64encode(chunk).decode()}
+                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode())
+                    else:
+                        self.wfile.write(chunk)
+                    self.wfile.flush()
+                    chunk = next(gen, b"")
+                if sse:
+                    done = {"type": "speech.audio.done", "sample_rate": sr, "duration": round(total / 2 / sr, 3),
+                            "first_audio_ms": first_ms, "synth_ms": round((time.perf_counter() - t0) * 1000, 1)}
+                    self.wfile.write(f"data: {json.dumps(done)}\n\n".encode())
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as exc:               # header sudah terkirim: laporkan sebisanya lalu tutup
+                if sse:
+                    try:
+                        self.wfile.write(f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n".encode())
+                    except OSError:
+                        pass
+            finally:
+                gen.close()
+
         def do_POST(self):
             if not self._authorized():
                 return
@@ -287,6 +379,10 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 return
             req = self._read_json()
             if req is None:
+                return
+
+            if self.path == "/v1/audio/speech" and (req.get("stream") or req.get("stream_format") in ("sse", "audio")):
+                self._speech_stream(req)
                 return
 
             if self.path == "/v1/audio/speech":
@@ -455,7 +551,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
     if len(pool.catalog) > 1:
         print(f"   Catalog: {', '.join(pool.catalog.keys())} (hot-swap enabled)")
     print(f"   UI     : http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/  ← buka di browser")
-    print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WS) | /v1/audio/speech | /v1/audio/voices | /v1/services | /v1/models | /v1/state/bake | /v1/state/clear | /health")
+    print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WS) | /v1/audio/assistant (WS) | /v1/audio/speech | /v1/audio/voices | /v1/services | /v1/models | /v1/state/bake | /v1/state/clear | /health")
     if getattr(pool, "tts_spec", None):
         print(f"   TTS    : {pool.tts_spec} (dimuat saat sintesis pertama)")
     if getattr(pool, 'asr_catalog', {}):

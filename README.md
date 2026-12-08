@@ -125,7 +125,7 @@ Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in th
 - **Baked prefix state (`.tstate`).** Shared system prompts are snapshotted in GPU RAM, and can be baked to disk (`bihaba-serve bake`, `POST /v1/state/bake`). On the 35B-A3B MoE, multi-user TTFT drops from about 1.3 s to about 62 ms.
 - **Exact sampling.** GPU top-64 with CPU fallback, plus `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed` and `stop`, all compatible with speculation.
 - **Speech-to-text (Qwen3-ASR).** The audio encoder and decoder run in Metal. Files go through the OpenAI-compatible `/v1/audio/transcriptions` (any format macOS can read; long audio is cut at quiet points), and live audio through the WebSocket `/v1/audio/live`, with a final per pause and optional growing partial text. The Web Console has a 🎙 dictation button.
-- **OpenAI-compatible server and Web Console.** `/v1/chat/completions` (SSE streaming), `/v1/audio/transcriptions`, `/v1/audio/live` (WebSocket), `/v1/models`, `/v1/state/bake`, `/health`, multi-model hot-swap, and a built-in Web UI with live telemetry.
+- **OpenAI-compatible server and Web Console.** `/v1/chat/completions` (SSE streaming), `/v1/audio/transcriptions`, `/v1/audio/live` and `/v1/audio/assistant` (WebSocket), `/v1/audio/speech` (with streaming), `/v1/models`, `/v1/state/bake`, `/health`, multi-model hot-swap, and a built-in Web UI with live telemetry.
 - **Secure by default.** Binds `127.0.0.1`, Bearer `--api-key`, 16 MB request limit, CORS only with `--cors`, and HTTP baking confined to `--state-dir`.
 
 ## Supported models
@@ -251,6 +251,17 @@ curl -s http://127.0.0.1:8090/v1/audio/voices                      # voices of t
 bihaba-serve speak "Selamat pagi." --language id -o pagi.wav      # without a server
 ```
 `--tts-model system` uses the voices built into macOS (Indonesian included). `--tts-model ~/models/supertonic-3` uses Supertonic 3 (31 languages, Indonesian included; weights under BigScience Open RAIL-M, downloaded by the user) on the native engine `bihaba-supertonic`: the flow matching and the vocoder run on Metal, the text encoder and duration predictor on the CPU through Accelerate, with no Python packages at run time. It matches the official SDK (same character ids, same duration, every module checked against ONNX) at 23× real time on an M1 Max. Convert the weights once with `~/tts-env/bin/python scripts/supertonic_konversi.py ~/models/supertonic-3`, which needs the `onnx` package. Without the converted weights, or with `BIHABA_TTS_BACKEND=onnx`, the official ONNX SDK runs in a separate Python env (`python3 -m venv ~/tts-env && ~/tts-env/bin/pip install supertonic`).
+
+**Streaming speech.** Add `"stream": true` to `/v1/audio/speech` to receive audio as each sentence is synthesized (`response_format` `pcm` or `wav`; the sample rate is in `X-Bihaba-Sample-Rate`). `"stream_format": "sse"` sends OpenAI-style events: `speech.audio.delta` with base64 PCM16, then `speech.audio.done`.
+
+### Voice assistant
+`ws://127.0.0.1:8090/v1/audio/assistant` (needs `--asr-model` and `--tts-model`; `?key=` as for `/v1/audio/live`) turns a microphone stream into a spoken conversation. Speech is segmented and transcribed as in `/v1/audio/live`, each final goes to the chat model with the conversation so far, and the reply is cut into sentences while the model is still writing. Each sentence is synthesized and sent as soon as it is complete, so the first words are heard after the first sentence rather than after the whole answer. If the user starts speaking (300 ms or more) while a reply is playing, the reply stops: generation and synthesis are cancelled and the client is told to stop playback. Send `"barge_in": false` without echo cancellation. Messages:
+- `start` (optional): `language`, `voice`, `system`, `model`, `max_tokens`, `speed`, `silence_ms`, `history`.
+- Binary microphone frames (PCM16, 16 kHz).
+- `{"type":"text"}` for typed turns.
+- `stop`.
+
+The server answers with `final`/`partial` (transcript), `reply.start`, `reply.delta` (tokens), `audio` followed by a binary PCM16 frame for each piece of speech, and `reply.done` with timings or `reply.cancelled`. The Web Console has a 🗣 assistant button, and `scripts/cek_asisten_suara.py <file.wav | --teks "…">` measures the delays.
 
 **Slots and memory.** The chat model is always loaded; the speech-to-text model is loaded on first use and released after `--idle-unload-min` minutes idle (default 15; never while a live session is open). Before loading, the server checks the model sizes against `--mem-budget-gb` (default 75% of RAM). `GET /v1/services` shows each slot; `POST /v1/services` with `{"slot":"stt","action":"load"}` or `"unload"` controls it.
 
