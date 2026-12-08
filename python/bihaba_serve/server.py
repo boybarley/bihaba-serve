@@ -187,7 +187,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     "max_seq": act.max_seq if act else 0,
                     "baked_prefix_tokens": act.baked_toks if act else 0,
                     "asr_model": next(iter(getattr(pool, 'asr_catalog', {})), None),
-                    "tts_model": getattr(pool, "tts_spec", None),
+                    "tts_model": pool.tts_name() if hasattr(pool, "tts_name") else getattr(pool, "tts_spec", None),
                     "total_requests": pool.total_requests,
                     "uptime_sec": round(time.time() - pool.started_at, 1),
                 })
@@ -414,10 +414,12 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 return
 
             if self.path == "/v1/services":
-                slot, action = req.get("slot"), req.get("action")
+                slot, action, want = req.get("slot"), req.get("action"), req.get("model")
                 if slot == "tts" and action in ("load", "unload") and hasattr(pool, "get_tts"):
                     from .tts import TtsError
                     try:
+                        if want and action == "load":
+                            pool.select_tts(str(want))      # ganti model: yang lama dilepas, yang baru dimuat
                         ok = (pool.get_tts() is not None) if action == "load" else pool.unload_tts()
                         msg = None if ok else ("--tts-model tidak diatur" if action == "load" else "tidak dimuat")
                     except TtsError as exc:
@@ -431,6 +433,8 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 from .asr import AsrError
                 try:
                     if action == "load":
+                        if want:
+                            pool.select_asr(str(want))
                         ok = pool.get_asr() is not None
                         msg = None if ok else "tidak ada model speech-to-text (--asr-model / --models-dir)"
                     else:

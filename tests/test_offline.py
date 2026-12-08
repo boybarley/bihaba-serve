@@ -945,6 +945,65 @@ class TestServices(unittest.TestCase):
             with self.assertRaises(T.TtsError):
                 svc.speech(bad[0], None, None, bad[2], bad[1])
 
+    def test_tts_catalog_and_switch(self):
+        import threading as _t
+        p = self._pool(None)
+        p.tts_lock = _t.Lock()
+        with tempfile.TemporaryDirectory() as td:
+            st = Path(td, "supertonic-3", "onnx"); st.mkdir(parents=True)
+            for f in ("vector_estimator.onnx", "vocoder.onnx"):
+                (st / f).write_bytes(b"")
+            Path(td, "bukan-tts").mkdir()
+            p._init_tts_catalog(td, None)
+            self.assertEqual(p.tts_spec, str(Path(td, "supertonic-3")))       # folder TTS pertama jadi pilihan awal
+            self.assertEqual(p.tts_name(), "supertonic-3")
+            self.assertNotIn("bukan-tts", p.tts_catalog)
+            p.tts_catalog["system"] = "system"
+
+            class _Svc:
+                name, users, closed = "lama", 0, False
+                def __init__(self): self.lock = _t.Lock()
+                def close(self): self.closed = True
+            old = _Svc(); p.tts = old
+            p.select_tts("system")
+            self.assertTrue(old.closed)
+            self.assertIsNone(p.tts)
+            self.assertEqual((p.tts_spec, p.tts_name()), ("system", "system"))
+            busy = _Svc(); busy.users = 1; p.tts = busy
+            from bihaba_serve.tts import TtsError
+            with self.assertRaises(TtsError):
+                p.select_tts("supertonic-3")                                   # sedang dipakai: tidak dilepas
+            self.assertFalse(busy.closed)
+            with self.assertRaises(TtsError):
+                p.select_tts("tidak-ada")
+            p.tts = None
+            svc = {x["slot"]: x for x in p.services()}
+            self.assertEqual(svc["tts"]["choices"], ["supertonic-3", "system"])
+
+    def test_select_asr_switches_and_guards_live(self):
+        import threading as _t
+        from bihaba_serve.asr import AsrError
+        p = self._pool(None)
+        p.asr_catalog = {"a": types_ns(name="a", path="/x"), "b": types_ns(name="b", path="/y")}
+
+        class _Asr:
+            users, closed = 0, False
+            def __init__(self, n): self.info = types_ns(name=n); self.lock = _t.Lock()
+            def close(self): self.closed = True
+        cur = _Asr("a"); p.asr = cur
+        p.select_asr("b")
+        self.assertTrue(cur.closed)
+        self.assertIsNone(p.asr)
+        self.assertEqual(list(p.asr_catalog), ["b", "a"])
+        self.assertEqual(next(x for x in p.services() if x["slot"] == "stt")["choices"], ["b", "a"])
+        live = _Asr("b"); live.users = 1; p.asr = live
+        with self.assertRaises(AsrError):
+            p.select_asr("a")
+        self.assertFalse(live.closed)
+        p.select_asr("b")                                                      # model yang sama: tidak apa-apa
+        with self.assertRaises(AsrError):
+            p.select_asr("c")
+
     def test_model_bytes(self):
         from bihaba_serve.daemon import model_bytes
         with tempfile.TemporaryDirectory() as td:

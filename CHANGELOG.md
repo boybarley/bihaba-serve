@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Choosing the speech-to-text and text-to-speech models
+- The server now keeps a TTS catalog, in this order: `--tts-model`, then every folder in `--models-dir` that a TTS adapter recognizes (such as Supertonic 3), then `system` (the macOS voices, when `say` exists). Without `--tts-model`, the first TTS folder in `--models-dir` becomes the default, the same way speech-to-text models are found there.
+- `POST /v1/services` accepts `"model"` with `"action": "load"` for the `stt` and `tts` slots. The current model is released first, then the chosen one is loaded, with the same memory-budget check as before. The switch is refused, with a clear message, while the model is in use: an open live or assistant session, or a running transcription or synthesis. `GET /v1/services` lists `choices` for each slot. `/health` reports the TTS model by name.
+- In the Web Console's Services panel, a slot with more than one model shows a picker; choosing one switches the model, and the voice list is reloaded. The panel does not refresh while a picker is open.
+- Offline tests: catalog discovery and the default choice, switching that releases the old model, refusal while in use, and unknown names, for both slots.
+
 ### Web Console: answers read aloud (no microphone needed)
 - With `--tts-model`, every answer gets a **🔊 read** button. Pressing it again stops.
 - The **🔊 auto** switch in the composer reads each new answer sentence by sentence while it is still being written. A sentence is sent to `/v1/audio/speech` (streaming PCM) once it ends with punctuation followed by a space. Fragments under 12 characters wait for more text. Code blocks are skipped, and the text is stripped of markdown and `<think>`.

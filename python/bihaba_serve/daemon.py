@@ -11,6 +11,7 @@ import os
 import re
 import signal
 import subprocess
+import shutil
 import threading
 import time
 from contextlib import contextmanager
@@ -564,6 +565,7 @@ class ModelPool:
         self.asr_max_seq = 16384
         self.asr_last_used = 0.0
         self.tts_spec = tts_model           # "system" atau folder model TTS (adapter dari tts.make_backend)
+        self.tts_catalog: dict[str, str] = {}   # nama → spec: folder TTS di --models-dir, --tts-model, "system" (macOS)
         self.tts = None
         self.tts_lock = threading.Lock()
         self.idle_unload_s = 15 * 60          # 0 = tidak pernah dilepas otomatis
@@ -572,6 +574,7 @@ class ModelPool:
         if models_dir:
             for name, info in scan_models_dir(models_dir).items():
                 (self.asr_catalog if getattr(info, "asr", False) else self.catalog)[name] = info
+        self._init_tts_catalog(models_dir, tts_model)
         if asr_model:
             ai = detect_model(asr_model)
             if not getattr(ai, "asr", False):
@@ -588,6 +591,74 @@ class ModelPool:
             self.active = EngineDaemon(first_info, repo_root, **daemon_kwargs)
         else:
             raise ValueError("Provide either --model <path> or --models-dir <dir> with compatible models.")
+
+    def _init_tts_catalog(self, models_dir: str | None, tts_model: str | None) -> None:
+        """Katalog TTS: --tts-model lebih dulu, lalu folder TTS yang dikenali di --models-dir, lalu "system" (suara
+        macOS). Tanpa --tts-model, folder TTS pertama di --models-dir menjadi pilihan awal (seperti STT)."""
+        from .tts import detect_tts_family
+        cat: dict[str, str] = {}
+        if tts_model and tts_model not in ("system", "say", "macos"):
+            p = Path(tts_model).expanduser()
+            cat[p.name] = str(p)
+        if models_dir:
+            try:
+                subs = sorted(Path(models_dir).expanduser().iterdir())
+            except OSError:
+                subs = []
+            for sub in subs:
+                if sub.is_dir() and sub.name not in cat and detect_tts_family(sub):
+                    cat[sub.name] = str(sub)
+        if shutil.which("say") or tts_model in ("system", "say", "macos"):
+            cat["system"] = "system"
+        self.tts_catalog = cat
+        if not self.tts_spec:
+            self.tts_spec = next((v for v in cat.values() if v != "system"), None)
+
+    def tts_name(self) -> str | None:
+        spec = getattr(self, "tts_spec", None)
+        if not spec:
+            return None
+        for k, v in (getattr(self, "tts_catalog", None) or {}).items():
+            if v == spec:
+                return k
+        return "system" if spec in ("system", "say", "macos") else Path(spec).name
+
+    def select_tts(self, name: str) -> None:
+        """Pilih model TTS dari katalog. Model lain yang sedang dimuat dilepas dulu (tidak saat sedang dipakai)."""
+        from .tts import TtsError
+        cat = getattr(self, "tts_catalog", None) or {}
+        if name not in cat:
+            raise TtsError(f"model text-to-speech {name!r} tidak ada (tersedia: {', '.join(cat) or '-'})")
+        with self.tts_lock:
+            if cat[name] == self.tts_spec:
+                return
+            svc = self.tts
+            if svc is not None and (getattr(svc, "users", 0) or svc.lock.locked()):
+                raise TtsError("text-to-speech sedang dipakai (asisten suara / sintesis berjalan); coba lagi nanti")
+            self.tts, self.tts_spec = None, cat[name]
+        if svc is not None:
+            with svc.lock:
+                svc.close()
+            print(f"▸ Text-to-speech {svc.name} dilepas (ganti ke {name})", flush=True)
+
+    def select_asr(self, name: str) -> None:
+        """Pilih model STT dari katalog; yang sedang dimuat dilepas dulu (tidak selama ada sesi live)."""
+        from .asr import AsrError
+        if name not in self.asr_catalog:
+            raise AsrError(f"model speech-to-text {name!r} tidak ada (tersedia: {', '.join(self.asr_catalog) or '-'})")
+        with self.asr_lock:
+            svc = self.asr
+            if svc is not None and svc.info.name != name and (getattr(svc, "users", 0) or svc.lock.locked()):
+                raise AsrError("speech-to-text sedang dipakai (sesi live / transkripsi berjalan); coba lagi nanti")
+            if svc is not None and svc.info.name != name:
+                self.asr = None
+            else:
+                svc = None
+            self.asr_catalog = {name: self.asr_catalog[name], **{k: v for k, v in self.asr_catalog.items() if k != name}}
+        if svc is not None:
+            with svc.lock:
+                svc.close()
+            print(f"▸ Model speech-to-text {svc.info.name} dilepas (ganti ke {name})", flush=True)
 
     def get_asr(self):
         """AsrService untuk model ASR pertama di katalog; dibuat saat dipakai pertama kali. None bila tidak ada."""
@@ -644,16 +715,18 @@ class ModelPool:
         out = [{"slot": "chat", "loaded": act is not None, "model": act.model_name if act else None,
                 "bytes": model_bytes(act.info) if act else 0, "optional": False}]
         if self.asr_catalog:
-            info = next(iter(self.asr_catalog.values()))
+            info = self.asr.info if self.asr is not None else next(iter(self.asr_catalog.values()))
             loaded = self.asr is not None
             out.append({"slot": "stt", "loaded": loaded, "model": info.name, "bytes": model_bytes(info),
+                        "choices": list(self.asr_catalog),
                         "optional": True, "live_sessions": getattr(self.asr, "users", 0) if loaded else 0,
                 "idle_s": round(time.time() - max(self.asr_last_used, getattr(self.asr, "last_used", 0.0)), 1)
                 if loaded else None,
                         "idle_unload_s": self.idle_unload_s or None})
         if getattr(self, "tts_spec", None):
             t = self.tts
-            out.append({"slot": "tts", "loaded": t is not None, "model": t.name if t else str(self.tts_spec),
+            out.append({"slot": "tts", "loaded": t is not None, "model": self.tts_name() or (t.name if t else str(self.tts_spec)),
+                        "choices": list(getattr(self, "tts_catalog", None) or {}) or [self.tts_name()],
                         "family": t.backend.family if t else None, "optional": True,
                         "idle_s": round(time.time() - t.last_used, 1) if t else None,
                         "idle_unload_s": self.idle_unload_s or None})

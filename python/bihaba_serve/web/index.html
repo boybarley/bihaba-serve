@@ -155,6 +155,7 @@ canvas{width:100%;height:56px;display:block}
 .svc button{background:none;border:1px solid var(--line2);border-radius:6px;color:var(--dim);font:11px var(--mono);padding:2px 8px}
 .svc button:hover{border-color:var(--amber);color:var(--ink)}
 .svc button:disabled{opacity:.4;cursor:default}
+.svcsel{width:auto;max-width:150px;padding:2px 4px!important;font:11px var(--mono)!important}
 .memline{font:11px var(--mono);color:var(--mute);margin-top:6px}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--line2);padding:8px 14px;border-radius:8px;font:12px var(--mono);opacity:0;transition:opacity .2s;pointer-events:none}
 .toast.show{opacity:1}
@@ -339,6 +340,7 @@ const I18N = {
     "svc.idle": "menganggur {t}", "svc.autoOff": "dilepas otomatis setelah {t}", "svc.live": "{n} sesi live",
     "svc.budget": "anggaran memori {b}", "svc.none": "Hanya chat. Tambahkan --asr-model dan --tts-model untuk suara.",
     "svc.done": "{s}: {a}", "svc.fail": "{s}: {e}", "svc.working": "…",
+    "svc.pick": "Pilih model (lepas yang lama, muat yang baru)", "svc.switched": "{s}: memakai {m}",
     "up.h": "j", "up.m": "m", "up.s": "d",
     "tts.auto": "🔊 otomatis", "tts.autoT": "Bacakan setiap jawaban otomatis, per kalimat selagi ditulis (text-to-speech)",
     "tts.voice": "Suara text-to-speech", "tts.voiceDef": "suara bawaan", "msg.speak": "🔊 baca", "msg.speakStop": "■ diam",
@@ -392,6 +394,7 @@ const I18N = {
     "svc.idle": "idle {t}", "svc.autoOff": "auto-unloaded after {t}", "svc.live": "{n} live session(s)",
     "svc.budget": "memory budget {b}", "svc.none": "Chat only. Add --asr-model and --tts-model for voice.",
     "svc.done": "{s}: {a}", "svc.fail": "{s}: {e}", "svc.working": "…",
+    "svc.pick": "Choose a model (unloads the old one, loads the new one)", "svc.switched": "{s}: now using {m}",
     "up.h": "h", "up.m": "m", "up.s": "s",
     "tts.auto": "🔊 auto", "tts.autoT": "Read every answer aloud, sentence by sentence while it is written (text-to-speech)",
     "tts.voice": "Text-to-speech voice", "tts.voiceDef": "default voice", "msg.speak": "🔊 read", "msg.speakStop": "■ quiet",
@@ -1111,7 +1114,7 @@ const fmtGB = (b) => b ? (b / 2 ** 30).toFixed(1) + " GB" : "—";
 const fmtDur = (sec) => sec == null ? "—" : sec < 90 ? Math.round(sec) + t("up.s") : sec < 5400 ? Math.round(sec / 60) + t("up.m") : (sec / 3600).toFixed(1) + t("up.h");
 let svcBusy = false;
 async function refreshServices() {
-  if (svcBusy) return;
+  if (svcBusy || $("svcList").contains(document.activeElement)) return;   // jangan tutup pilihan yang sedang dibuka
   let j;
   try { j = await api("/v1/services"); } catch (_) { $("svcList").innerHTML = ""; $("svcNote").textContent = ""; $("svcMem").textContent = ""; return; }
   const box = $("svcList"); box.innerHTML = "";
@@ -1123,7 +1126,9 @@ async function refreshServices() {
     if (sv.live_sessions) sub.push(t("svc.live", { n: sv.live_sessions }));
     if (sv.family) sub.push(sv.family);
     row.innerHTML = `<span class="dot ${sv.loaded ? "ok" : ""}" title="${sv.loaded ? t("svc.loaded") : t("svc.unloaded")}"></span>
-      <span><span class="nm">${esc(t("svc." + sv.slot))}</span> <span class="md" title="${esc(sv.model || "")}">${esc(sv.model || "—")}</span></span>
+      <span><span class="nm">${esc(t("svc." + sv.slot))}</span> ${(sv.choices || []).length > 1
+        ? `<select class="svcsel" data-slot="${esc(sv.slot)}" title="${t("svc.pick")}" aria-label="${t("svc.pick")}">${sv.choices.map((c) => `<option value="${esc(c)}"${c === sv.model ? " selected" : ""}>${esc(c)}</option>`).join("")}</select>`
+        : `<span class="md" title="${esc(sv.model || "")}">${esc(sv.model || "—")}</span>`}</span>
       <span>${sv.bytes ? fmtGB(sv.bytes) + " " : ""}${sv.optional ? `<button data-slot="${esc(sv.slot)}" data-act="${sv.loaded ? "unload" : "load"}">${sv.loaded ? t("svc.unload") : t("svc.load")}</button>` : `<span class="md">${t("svc.always")}</span>`}</span>
       ${sub.length ? `<span class="sub">${esc(sub.join(" · "))}</span>` : ""}`;
     box.appendChild(row);
@@ -1132,6 +1137,15 @@ async function refreshServices() {
   $("svcMem").title = j.mem_budget_bytes ? t("svc.budget", { b: fmtGB(j.mem_budget_bytes) }) : "";
   $("svcNote").textContent = (j.data || []).length <= 1 ? t("svc.none") : "";
 }
+$("svcList").addEventListener("change", async (e) => {   // pilih model lain untuk slot STT / TTS → lepas lama, muat baru
+  const sel = e.target.closest("select[data-slot]"); if (!sel || svcBusy) return;
+  const slot = sel.dataset.slot, model = sel.value;
+  svcBusy = true; sel.disabled = true;
+  try { await api("/v1/services", { slot, action: "load", model }); toast(t("svc.switched", { s: t("svc." + slot), m: model })); tts.voices = false; resetVoices(); }
+  catch (err) { toast(t("svc.fail", { s: t("svc." + slot), e: err.message })); }
+  svcBusy = false; refreshHealth();
+});
+function resetVoices() { const sel = $("ttsVoice"); while (sel.options.length > 1) sel.remove(1); sel.value = ""; }
 $("svcList").addEventListener("click", async (e) => {
   const b = e.target.closest("button[data-slot]"); if (!b || svcBusy) return;
   const slot = b.dataset.slot, action = b.dataset.act;

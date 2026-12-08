@@ -188,7 +188,7 @@ bihaba-serve serve --model ~/models/Bihaba-bagus-pakai --top-k 4 --host 0.0.0.0 
 - local chat history with edit, regenerate, and Markdown/JSON export and import;
 - 🎙 dictation into the message box when the server has a speech-to-text model (`--asr-model`), and a 🗣 voice assistant when it also has text-to-speech (`--tts-model`);
 - reading answers aloud when the server has text-to-speech: a 🔊 read button on every answer, a 🔊 auto switch that reads each new answer sentence by sentence while it is being written (no microphone needed), and a voice picker;
-- a **Services** panel: each slot (chat, speech-to-text, text-to-speech) with its model, size, idle time and automatic unload time, and a load/unload button for the optional slots;
+- a **Services** panel: each slot (chat, speech-to-text, text-to-speech) with its model, size, idle time and automatic unload time, a load/unload button for the optional slots, and a model picker when more than one is available (`--models-dir` models and `--asr-model`/`--tts-model` for speech-to-text; for text-to-speech also `system`, the voices built into macOS);
 - Indonesian by default, with an **ID / EN** switch in the header (remembered by the browser). All interface text lives in one dictionary in `web/index.html`, so another language is one more block.
 
 When the server uses `--api-key`, enter the key in the Connection panel.
