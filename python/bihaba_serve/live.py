@@ -2,11 +2,12 @@
 
 Protokol (satu sesi = satu koneksi):
   klien → {"type":"start","language":"id","prompt":"…","strategy":"segment"|"stream","silence_ms":500,
-            "max_segment_s":12}   (opsional)
+            "max_segment_s":12,"final":"exact"|"fast","agree":true}   (opsional)
   klien → frame biner: PCM 16-bit little-endian mono 16 kHz, potongan berapa saja (disarankan 100–200 ms)
   klien → {"type":"stop"}   (sisa audio ditranskripsi, lalu "end")
   server → {"type":"ready","model":…,"sample_rate":16000}
-  server → {"type":"partial","segment":n,"text":…}          (strategy "stream": teks sementara segmen terbuka)
+  server → {"type":"partial","segment":n,"text":…,"stable":…,"ms":…}  (strategy "stream": teks sementara; "stable" =
+            awal teks yang sudah disepakati dua partial berturut-turut dan tidak akan berubah lagi di partial berikutnya)
   server → {"type":"final","segment":n,"text":…,"start":s,"end":s,"language":…}
   server → {"type":"end","text":<semua final>} | {"type":"error","message":…}
 
@@ -14,7 +15,9 @@ Segmentasi di server (semua klien berperilaku sama): energi per frame 20 ms terh
 dimulai setelah 60 ms di atas ambang (dengan 200 ms sebelum onset ikut disimpan) dan berakhir setelah `silence_ms`
 hening. Segmen lebih dari LIVE_MAX detik dipotong di titik paling hening (asr.quietest). Strategi "segment" = tingkat 1
 (final per jeda); "stream" = tingkat 2 di tingkat API: segmen terbuka ditranskripsi ulang tiap PARTIAL_EVERY detik selama
-pekerja sedang menganggur. Versi engine yang inkremental (encoder berjendela + KV dipakai ulang) memakai protokol yang sama.
+pekerja sedang menganggur. Streaming inkremental (kesepakatan lokal): kata awal yang sama pada dua partial berturut-turut
+disepakati dan dipaksakan sebagai awal transkrip partial berikutnya, sehingga decoder hanya menulis lanjutannya — decode
+(token demi token) adalah bagian termahal, prefill awalan murah. "final":"fast" memakai awalan itu juga untuk final.
 """
 from __future__ import annotations
 
@@ -130,6 +133,17 @@ class WsConn:
             self.closed = True
 
 
+def agreed_words(prev: list[str], cur: list[str]) -> int:
+    """Kesepakatan lokal (LocalAgreement-2): jumlah kata awal yang sama pada dua hipotesis berturut-turut. Kata
+    terakhir hipotesis terbaru tidak pernah disepakati (audio bisa terpotong di tengah kata)."""
+    k = 0
+    for a, b in zip(prev, cur):
+        if a != b:
+            break
+        k += 1
+    return min(k, max(0, len(cur) - 1))
+
+
 def _vad_energy(pcm: array.array, f0: int) -> float:
     s = 0
     for x in pcm[f0:f0 + FRAME:2]:
@@ -143,6 +157,11 @@ class LiveSession:
         self.language = opts.get("language") or None
         self.context = opts.get("prompt") or None
         self.strategy = "stream" if opts.get("strategy") == "stream" else "segment"
+        # "fast": final segmen memakai teks yang sudah disepakati partial sebagai awalan paksa (hanya sisanya di-decode);
+        # "exact" (bawaan): final di-decode ulang penuh, sama persis dengan jalur file.
+        self.final_mode = "fast" if opts.get("final") == "fast" else "exact"
+        self.agree = opts.get("agree", True) is not False      # false: partial selalu di-decode penuh (banding A/B)
+        self.agree_sid, self.committed, self.prev_words, self.seg_lang = -1, "", [], None
         self.silence_frames = max(5, int(int(opts.get("silence_ms", 500)) / 20))
         self.max_seg = min(30.0, max(4.0, float(opts.get("max_segment_s", LIVE_MAX))))
         self.buf = array.array("h")        # audio sejak `base` (indeks sampel absolut)
@@ -162,11 +181,21 @@ class LiveSession:
         self.worker.start()
 
     # ── pekerja transkripsi ──
-    def _transcribe(self, pcm: array.array) -> dict:
+    def _transcribe(self, pcm: array.array, prefix: str | None = None, language: str | None = None) -> dict:
         with tempfile.TemporaryDirectory(prefix="bihaba-live-") as td:
             wav = Path(td) / "seg.wav"
             write_pcm16(wav, pcm)
-            return self.asr.transcribe_wav16k(wav, language=self.language, context=self.context)
+            kw = {"prefix": prefix} if prefix else {}
+            return self.asr.transcribe_wav16k(wav, language=language or self.language, context=self.context, **kw)
+
+    def _prefix_for(self, sid: int, kind: str) -> tuple[str | None, str | None]:
+        """(awalan paksa, bahasa) untuk job ini; awalan hanya bila bahasa sudah diketahui dan segmennya sama."""
+        if sid != self.agree_sid:
+            self.agree_sid, self.committed, self.prev_words, self.seg_lang = sid, "", [], None
+        lang = self.language or self.seg_lang
+        use = (self.agree and self.strategy == "stream" and self.committed and lang
+               and (kind == "partial" or self.final_mode == "fast"))
+        return (self.committed if use else None), lang
 
     def _work(self) -> None:
         while True:
@@ -176,18 +205,29 @@ class LiveSession:
             kind, sid, pcm, t0, t1 = job
             self.busy.set()
             try:
-                r = self._transcribe(pcm)
+                prefix, lang = self._prefix_for(sid, kind)
+                ts = time.monotonic()
+                r = self._transcribe(pcm, prefix, lang if prefix else None)
+                ms = round((time.monotonic() - ts) * 1000)
                 if kind == "final":
                     if not self.language and r.get("language"):
                         self.language = r["language"]          # bahasa segmen pertama dipakai seterusnya
                     if r["text"]:
                         self.finals.append(r["text"])
                     self.ws.send_json({"type": "final", "segment": sid, "text": r["text"], "start": round(t0, 2),
-                                       "end": round(t1, 2), "language": r.get("language") or self.language})
+                                       "end": round(t1, 2), "language": r.get("language") or self.language,
+                                       "ms": ms, "forced": len(prefix or "")})
                     if self.on_final and r["text"]:
                         self.on_final(r["text"], r.get("language") or self.language)
                 elif sid == self.seg_id and self.speech_start is not None:   # partial basi dibuang
-                    self.ws.send_json({"type": "partial", "segment": sid, "text": r["text"]})
+                    self.seg_lang = self.seg_lang or r.get("language")
+                    words = r["text"].split()
+                    k = agreed_words(self.prev_words, words)
+                    if k > len(self.committed.split()):
+                        self.committed = " ".join(words[:k])
+                    self.prev_words = words
+                    self.ws.send_json({"type": "partial", "segment": sid, "text": r["text"], "stable": self.committed,
+                                       "ms": ms, "forced": len(prefix or "")})
             except AsrError as exc:
                 self.ws.send_json({"type": "error", "message": str(exc)})
             finally:

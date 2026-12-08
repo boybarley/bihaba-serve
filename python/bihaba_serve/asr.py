@@ -161,11 +161,13 @@ class AsrService:
         return self.d.tok.encode_raw(prompt_text(self.nama_bahasa(language), context))
 
     def transcribe_wav16k(self, wav: Path, language: str | None = None, context: str | None = None,
-                          max_tokens: int | None = None) -> dict:
-        """Audio > SEG_MAX detik dipotong di titik hening; bahasa segmen pertama dipakai untuk segmen berikutnya."""
+                          max_tokens: int | None = None, prefix: str | None = None) -> dict:
+        """Audio > SEG_MAX detik dipotong di titik hening; bahasa segmen pertama dipakai untuk segmen berikutnya.
+        prefix (STT live, butuh bahasa): teks yang sudah disepakati dipaksakan sebagai awal transkrip — hanya
+        lanjutannya yang di-decode (prefill murah, decode mahal)."""
         dur = wav_seconds(wav)
         if dur <= SEG_MAX:
-            return self._satu(wav, language, context, max_tokens)
+            return self._satu(wav, language, context, max_tokens, prefix)
         pcm = read_pcm16(wav)
         cuts = split_points(pcm)
         texts, lang, agg = [], language, {"audio_tok": 0, "audio_ms": 0.0, "prefill_ms": 0.0, "ms": 0.0, "tokens": 0}
@@ -184,10 +186,14 @@ class AsrService:
         return {"text": " ".join(texts), "language": self.nama_bahasa(lang) if lang else None,
                 "duration": round(dur, 3), "stats": agg}
 
-    def _satu(self, wav: Path, language: str | None, context: str | None, max_tokens: int | None) -> dict:
+    def _satu(self, wav: Path, language: str | None, context: str | None, max_tokens: int | None,
+              prefix: str | None = None) -> dict:
         self.last_used = time.time()
         dur = wav_seconds(wav)
         ids = self.prompt_ids(language, context)
+        prefix = prefix.strip() if prefix and language else ""
+        if prefix:
+            ids = ids + self.d.tok.encode_raw(prefix)
         audio_tok = 13 * math.ceil(dur) + 13   # 13 token encoder per detik audio (blok 100 frame mel)
         room = self.d.max_seq - len(ids) - audio_tok - 16
         if room < 16:
@@ -213,6 +219,8 @@ class AsrService:
             lang = head[len("language "):].strip() if head.startswith("language ") else (head or None)
         elif "<asr_text>" in raw:
             text = raw.split("<asr_text>", 1)[1]
+        if prefix:
+            text = prefix + text
         return {"text": text.strip(), "language": lang, "duration": round(dur, 3), "stats": st}
 
     def transcribe_file(self, src: Path, **kw) -> dict:

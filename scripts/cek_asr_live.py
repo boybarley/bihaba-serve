@@ -2,7 +2,7 @@
 """Uji STT live: alirkan WAV 16 kHz ke ws://…/v1/audio/live secepat mikrofon, catat event dan latensinya.
 
   python3 scripts/cek_asr_live.py ~/bihaba-acuan/asr/id_30s.wav [--url ws://127.0.0.1:8099/v1/audio/live]
-        [--strategy segment|stream] [--language id] [--kali 1.0] [--key KUNCI]
+        [--strategy segment|stream] [--final exact|fast] [--tanpa-awalan] [--language id] [--kali 1.0] [--key KUNCI]
 
 --kali: kecepatan aliran relatif waktu nyata (1.0 = seperti mikrofon; 4 = empat kali lebih cepat).
 Dilaporkan: tiap partial/final dengan waktu terima relatif awal aliran, latensi final = waktu terima − akhir segmen
@@ -58,6 +58,9 @@ def main() -> int:
     ap.add_argument("--url", default="ws://127.0.0.1:8099/v1/audio/live")
     ap.add_argument("--strategy", default="stream")
     ap.add_argument("--language", default=None)
+    ap.add_argument("--final", default="exact", choices=["exact", "fast"],
+                    help="exact: final di-decode ulang penuh; fast: final memakai awalan yang sudah disepakati partial")
+    ap.add_argument("--tanpa-awalan", action="store_true", help="partial di-decode penuh (perilaku lama), untuk banding")
     ap.add_argument("--kali", type=float, default=1.0)
     ap.add_argument("--key", default=os.environ.get("BIHABA_API_KEY"))
     a = ap.parse_args()
@@ -77,7 +80,7 @@ def main() -> int:
     if b" 101 " not in resp.split(b"\r\n", 1)[0] + b" ":
         print(resp.decode("latin-1", "replace"))
         return 1
-    start = {"type": "start", "strategy": a.strategy}
+    start = {"type": "start", "strategy": a.strategy, "final": a.final, "agree": not a.tanpa_awalan}
     if a.language:
         start["language"] = a.language
     sock.sendall(frame(1, json.dumps(start).encode()))
@@ -98,9 +101,10 @@ def main() -> int:
                 if ev["type"] == "final":
                     lat = ev["_t"] - ev["end"] / a.kali
                     print(f"  {ev['_t']:6.2f} s  FINAL  seg {ev['segment']:<3} [{ev['start']:6.2f}–{ev['end']:6.2f}] "
-                          f"latensi {lat:+.2f} s | {ev['text'][:90]!r}")
+                          f"latensi {lat:+.2f} s, {ev.get('ms', '?')} ms (awalan {ev.get('forced', 0)} kar) | {ev['text'][:80]!r}")
                 elif ev["type"] == "partial":
-                    print(f"  {ev['_t']:6.2f} s  partial seg {ev['segment']:<3} | {ev['text'][-70:]!r}")
+                    print(f"  {ev['_t']:6.2f} s  partial seg {ev['segment']:<3} {ev.get('ms', '?'):>4} ms "
+                          f"(awalan {ev.get('forced', 0):>3} kar) | {ev['text'][-60:]!r}")
                 elif ev["type"] in ("end", "error"):
                     print(f"  {ev['_t']:6.2f} s  {ev['type'].upper()}" + (f": {ev.get('message')}" if ev["type"] == "error" else ""))
         finally:
@@ -128,6 +132,12 @@ def main() -> int:
           f"{sorted(lats)[len(lats) // 2]:.2f} s, maks {max(lats):.2f} s" if lats else "")
     nama = Path(a.wav).stem
     ref = B.TEKS[nama][2] if nama in B.TEKS else (B.kalimat_panjang(nama[:2], 60) if nama in ("id_5m", "en_5m") else "")
+    med = lambda xs: sorted(xs)[len(xs) // 2] if xs else None   # noqa: E731
+    pm = [e["ms"] for e in events if e["type"] == "partial" and "ms" in e]
+    fm = [e["ms"] for e in finals if "ms" in e]
+    if pm or fm:
+        print(f"▸ waktu transkripsi: partial median {med(pm)} ms (maks {max(pm) if pm else None}), "
+              f"final median {med(fm)} ms (maks {max(fm) if fm else None}) | final={a.final}")
     if ref:
         print(f"▸ WER gabungan final: {B.wer(ref, text):.1f}%")
     print(f"▸ teks: {text[:300]!r}")

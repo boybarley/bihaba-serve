@@ -1516,5 +1516,101 @@ class TestAssistant(unittest.TestCase):
         self.assertEqual(cm.exception.code, 400)
 
 
+
+# ─── STT live: kesepakatan lokal (awalan paksa) ────────────────────────────────────────────────────────────────
+class _PrefixAsr:
+    class info:
+        name = "fake-asr"
+    WORDS = "satu dua tiga empat lima enam tujuh delapan sembilan sepuluh".split()
+
+    def __init__(self):
+        self.calls = []
+
+    def transcribe_wav16k(self, wav, language=None, context=None, max_tokens=None, prefix=None):
+        import wave as _w
+        with _w.open(str(wav), "rb") as w:
+            dur = w.getnframes() / 16000.0
+        n = max(1, int(dur * 2))
+        text = " ".join(self.WORDS[:n])
+        if prefix:
+            assert text.startswith(prefix), (prefix, text)
+        self.calls.append((n, prefix, language))
+        return {"text": text, "language": "Indonesian", "duration": dur, "stats": {}}
+
+
+class TestLiveAgreement(unittest.TestCase):
+    def test_agreed_words(self):
+        from bihaba_serve.live import agreed_words
+        self.assertEqual(agreed_words([], "a b".split()), 0)
+        self.assertEqual(agreed_words("a b".split(), "a b c".split()), 2)
+        self.assertEqual(agreed_words("a b c".split(), "a b c".split()), 2)    # kata terakhir tidak disepakati
+        self.assertEqual(agreed_words("a x c".split(), "a b c d".split()), 1)
+        self.assertEqual(agreed_words("a b".split(), ["a"]), 0)
+
+    def _run(self, final_mode):
+        import array
+        from bihaba_serve.live import LiveSession
+        ws, asr = _CaptureWs(), _PrefixAsr()
+        sess = LiveSession(ws, asr, {"strategy": "stream", "language": "id", "final": final_mode})
+        sess.seg_id, sess.speech_start = 0, 0
+        for secs in (1.0, 1.5, 2.0, 2.5):
+            sess.jobs.put(("partial", 0, array.array("h", [0] * int(secs * 16000)), 0.0, 0.0))
+        sess.jobs.put(("final", 0, array.array("h", [0] * 48000), 0.0, 3.0))
+        sess.jobs.put(None)
+        sess.worker.join(timeout=10)
+        return ws, asr
+
+    def test_partials_force_agreed_prefix(self):
+        ws, asr = self._run("exact")
+        prefixes = [p for _, p, _ in asr.calls]
+        self.assertEqual(prefixes, [None, None, "satu dua", "satu dua tiga", None])   # final exact: decode penuh
+        parts = [e for e in ws.ev if e["type"] == "partial"]
+        self.assertEqual([p["stable"] for p in parts], ["", "satu dua", "satu dua tiga", "satu dua tiga empat"])
+        for p in parts:                     # teks stabil selalu awal teks partial
+            self.assertTrue(p["text"].startswith(p["stable"]))
+        fin = next(e for e in ws.ev if e["type"] == "final")
+        self.assertEqual(fin["text"], "satu dua tiga empat lima enam")
+        self.assertEqual(fin["forced"], 0)
+
+    def test_final_fast_uses_prefix(self):
+        ws, asr = self._run("fast")
+        self.assertEqual(asr.calls[-1][1], "satu dua tiga empat")
+        fin = next(e for e in ws.ev if e["type"] == "final")
+        self.assertEqual(fin["text"], "satu dua tiga empat lima enam")
+        self.assertEqual(fin["forced"], len("satu dua tiga empat"))
+
+    def test_agree_false_disables_prefix(self):
+        import array
+        from bihaba_serve.live import LiveSession
+        ws, asr = _CaptureWs(), _PrefixAsr()
+        sess = LiveSession(ws, asr, {"strategy": "stream", "language": "id", "agree": False, "final": "fast"})
+        sess.seg_id, sess.speech_start = 0, 0
+        for secs in (1.0, 1.5, 2.0, 2.5):
+            sess.jobs.put(("partial", 0, array.array("h", [0] * int(secs * 16000)), 0.0, 0.0))
+        sess.jobs.put(("final", 0, array.array("h", [0] * 48000), 0.0, 3.0))
+        sess.jobs.put(None)
+        sess.worker.join(timeout=10)
+        self.assertTrue(all(p is None for _, p, _ in asr.calls))
+
+    def test_new_segment_resets_agreement(self):
+        import array
+        from bihaba_serve.live import LiveSession
+        ws, asr = _CaptureWs(), _PrefixAsr()
+        sess = LiveSession(ws, asr, {"strategy": "stream", "language": "id"})
+        sess.seg_id, sess.speech_start = 0, 0
+        for secs in (1.0, 1.5, 2.0):
+            sess.jobs.put(("partial", 0, array.array("h", [0] * int(secs * 16000)), 0.0, 0.0))
+        import time as _t
+        for _ in range(200):
+            if len(asr.calls) == 3:
+                break
+            _t.sleep(0.01)
+        sess.seg_id = 1                       # segmen baru dimulai
+        sess.jobs.put(("partial", 1, array.array("h", [0] * 32000), 0.0, 0.0))
+        sess.jobs.put(None)
+        sess.worker.join(timeout=10)
+        self.assertIsNone(asr.calls[-1][1])   # awalan segmen lama tidak terbawa
+
+
 if __name__ == "__main__":
     unittest.main()

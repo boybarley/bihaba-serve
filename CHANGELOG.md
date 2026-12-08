@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Live STT, streaming step 1: local agreement with a forced prefix (measurement build)
+- With `strategy: "stream"`, every partial used to transcribe the whole open segment again: for 10 s of speech that means about 130 audio tokens of prefill (cheap) and about 40 transcript tokens decoded one by one (expensive). Now, words at the start that two consecutive partials agree on (LocalAgreement-2; the last word of the newest hypothesis is never committed, since the audio may end mid-word) become a committed prefix. That prefix is appended to the prompt after `language X<asr_text>`, so the next partial prefills it and decodes only the continuation. It is used only once the language is known: the one given, or the one detected in the segment.
+- Partial events now carry `stable` (the committed text, which no later partial in the segment changes), `ms` (transcription time) and `forced` (prefix length). Final events carry `ms` and `forced`.
+- Finals stay **exact** by default: they are decoded in full, as on the file path, so accuracy is unchanged. `"final": "fast"` reuses the committed prefix for the final too; whether its accuracy holds is to be measured with `scripts/cek_asr_live.py --final fast` before it becomes the default. `"agree": false` restores the old full partials for A/B comparison (`--tanpa-awalan`).
+- This step changes only the server. Engine-level reuse (keeping the decoder's KV for the audio already prefilled, and windowed encoding of only the new audio) comes next if the measured prefill and encoder times justify it.
+
 ### Supertonic: float32 GEMM on simdgroup matrices
 - The vector estimator and the vocoder ran every float32 GEMM through a simple 16×16 tiled kernel (`st_gemm_f32`), which was most of the 230 ms for 8 flow steps. `st_gemm_f32_sg` computes 32×32 tiles with four simdgroups using `simdgroup_float8x8`, with K in steps of 32 through threadgroup memory (edges zero-filled) and vector loads when K is a multiple of 4. Inputs, accumulation and outputs stay float32, so the precision class is unchanged: only the order of summation differs. `BIHABA_ST_GEMM=naive` switches back to the old kernel for A/B comparison.
 - Measured on the M1 Max, still identical to ONNX (every step's SNR unchanged, vocoder SNR 87.5 dB, duration equal to the SDK):
