@@ -32,10 +32,15 @@ import time
 from .live import LiveSession, WsClosed, WsConn
 
 DEFAULT_SYSTEM = ("Kamu asisten suara. Jawab singkat dan alami seperti berbicara, dalam bahasa pengguna. "
-                  "Jangan memakai markdown, daftar berpoin, tabel, atau emoji.")
+                  "Jangan memakai markdown, daftar berpoin, tabel, atau emoji. "
+                  "Jawaban yang didengar lebih mudah dipercaya daripada yang dibaca, jadi jangan mengarang: bila tidak tahu "
+                  "pasti, katakan terus terang. Jangan menyebut angka, jadwal, harga, alamat, nama lembaga, atau nomor "
+                  "telepon yang tidak kamu ketahui dengan pasti; sarankan pengguna memeriksa sumber resmi.")
 MAX_HISTORY = 24            # pesan (user + assistant) yang dibawa ke giliran berikutnya
 MIN_SENTENCE = 12           # karakter; kalimat lebih pendek digabung ke kalimat berikutnya ("Ya." → "Ya. Tentu…")
 MAX_PENDING = 160           # karakter tanpa akhir kalimat: potong di koma/spasi agar suara tidak menunggu lama
+FIRST_COMMA = 32            # potongan PERTAMA boleh berakhir di ", " setelah ≥ 32 karakter: suara pertama lebih cepat
+                            # (kalimat pertama sering panjang); potongan berikutnya tetap per kalimat
 
 _THINK = re.compile(r"<think>.*?</think>", re.S)
 # Pembersih yang "stabil awalan": teks bersih dari teks mentah yang lebih panjang selalu diawali teks bersih sebelumnya,
@@ -58,9 +63,10 @@ class SentenceSplitter:
     """Kumpulkan delta LLM; keluarkan kalimat utuh begitu selesai (tanda akhir kalimat + spasi).
     feed() → kalimat siap; flush() → sisa di akhir balasan."""
 
-    def __init__(self):
+    def __init__(self, fast_first: bool = True):
         self.raw = ""
         self.done = 0        # panjang teks bersih yang sudah dikeluarkan
+        self.fast_first = fast_first
 
     def feed(self, delta: str) -> list[str]:
         self.raw += delta
@@ -74,6 +80,10 @@ class SentenceSplitter:
                 if len(rest[:m.end()].strip()) >= MIN_SENTENCE:
                     cut = m.end()
                     break
+            if cut is None and self.done == 0 and self.fast_first:
+                k = rest.find(", ", FIRST_COMMA - 1)
+                if k >= 0:
+                    cut = k + 2
             if cut is None and len(rest) > MAX_PENDING:   # kalimat sangat panjang: potong di koma / spasi
                 k = rest.rfind(", ", 0, MAX_PENDING)
                 k = k + 1 if k > MIN_SENTENCE else rest.rfind(" ", 0, MAX_PENDING)

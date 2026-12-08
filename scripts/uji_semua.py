@@ -71,8 +71,26 @@ def chat(model: Path, extra: list[str], mode: str, ref: Path) -> bool | None:
     return True if mode == "simpan" else ("LULUS" in r.stdout)
 
 
+def proses_bihaba_lain() -> list[str]:
+    """Engine/server bihaba yang sedang jalan (selain proses ini). Mereka berebut GPU & memori dengan uji: angka
+    kecepatan turun merata (pernah: decode MoE 107 → 43, ViT 186 → 438 ms) dan terbaca sebagai build GAGAL."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pola = re.compile(r"(/bihaba-(qwen35|transformer|supertonic)\b|bihaba_serve\.cli\s+serve|bihaba-serve\s+serve)")
+    me = {os.getpid(), os.getppid()}
+    hasil = []
+    for line in out.splitlines():
+        pid, _, cmd = line.strip().partition(" ")
+        if pid.isdigit() and int(pid) not in me and pola.search(cmd):
+            hasil.append(f"{pid} {cmd.strip()[:110]}")
+    return hasil
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--paksa", action="store_true", help="tetap jalan walau ada engine/server bihaba lain yang aktif")
     ap.add_argument("--simpan-acuan", action="store_true")
     ap.add_argument("--hanya", default="", help="uji/simpan hanya kelas yang namanya memuat teks ini, mis. 'besar'")
     ap.add_argument("--repo", default="", help="uji build repo lain (mis. ~/bihaba-serve = versi stabil) dengan skrip ini")
@@ -84,6 +102,15 @@ def main() -> int:
                    PYTHONPATH=str(REPO / "python"))
     mode = "simpan" if a.simpan_acuan else "banding"
     ACUAN.mkdir(exist_ok=True)
+    lain = proses_bihaba_lain()
+    if lain and not a.paksa:
+        print("✗ Ada engine/server bihaba lain yang sedang jalan — angka kecepatan tidak akan sahih (GPU & memori dipakai "
+              "bersama). Hentikan dulu (Ctrl-C di terminalnya, atau kill PID), lalu ulangi. Uji TIDAK dijalankan, versi "
+              "stabil tidak diubah:")
+        for x in lain:
+            print("   ", x)
+        print("  (--paksa untuk tetap menjalankan)")
+        return 2
 
     print(f"Repo: {REPO}  |  mode: {'SIMPAN ACUAN' if mode == 'simpan' else 'BANDINGKAN DENGAN ACUAN'}")
     r = sh([sys.executable, "-m", "unittest", "discover", "-s", str(REPO / "tests")])

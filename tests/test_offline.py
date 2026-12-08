@@ -1272,6 +1272,20 @@ class TestSpeechSplit(unittest.TestCase):
         self.assertEqual(out, ["Halo, saya asisten suara.", "Harganya 3.5 juta rupiah.", "Ya. Selesai tanpa titik"])
         self.assertEqual(" ".join(out), text)
 
+    def test_splitter_first_chunk_at_comma(self):
+        from bihaba_serve.voice import SentenceSplitter
+        text = ("Biasanya kapal cepat dari Banda Aceh ke Sabang, berangkat pagi sekitar pukul tujuh, "
+                "dan kembali siang hari. Harga 3,5 juta, tidak pasti.")
+        sp, out = SentenceSplitter(), []
+        for i in range(0, len(text), 3):
+            out += sp.feed(text[i:i + 3])
+        out += sp.flush()
+        self.assertEqual(out[0], "Biasanya kapal cepat dari Banda Aceh ke Sabang,")
+        self.assertEqual(out[1], "berangkat pagi sekitar pukul tujuh, dan kembali siang hari.")   # berikutnya: per kalimat
+        self.assertEqual(" ".join(out), text)
+        sp2 = SentenceSplitter(fast_first=False)
+        self.assertEqual(sp2.feed(text)[0], "Biasanya kapal cepat dari Banda Aceh ke Sabang, berangkat pagi sekitar pukul tujuh, dan kembali siang hari.")
+
     def test_splitter_long_without_period(self):
         from bihaba_serve.voice import MAX_PENDING, SentenceSplitter
         sp = SentenceSplitter()
@@ -1437,11 +1451,10 @@ class TestAssistant(unittest.TestCase):
         sock = self._ws("/v1/audio/assistant")
         sock.sendall(_ws_frame(1, json.dumps({"type": "start", "system": "Sistem uji."}).encode()))
         sock.sendall(_ws_frame(1, json.dumps({"type": "text", "text": "pertama"}).encode()))
-        import time as _t
-        for _ in range(200):             # tunggu giliran pertama selesai sebelum giliran kedua
-            if len(self.pool.active.seen) >= 1 and self.pool.tts.users == 1 and not self.pool.tts.lock.locked():
-                _t.sleep(0.2); break
-            _t.sleep(0.01)
+        while True:                       # giliran kedua baru dikirim setelah giliran pertama selesai (bukan barge-in)
+            op, data = _ws_read(sock)
+            if op == 1 and json.loads(data)["type"] == "reply.done":
+                break
         sock.sendall(_ws_frame(1, json.dumps({"type": "text", "text": "kedua"}).encode()))
         sock.sendall(_ws_frame(1, json.dumps({"type": "stop"}).encode()))
         ev, _ = self._collect(sock)
@@ -1450,8 +1463,8 @@ class TestAssistant(unittest.TestCase):
         self.assertEqual(seen[0], {"role": "system", "content": "Sistem uji."})
         self.assertIn({"role": "user", "content": "pertama"}, seen)
         self.assertIn({"role": "assistant", "content": self.REPLY}, seen)
-        self.assertEqual(seen[-1]["content"].split()[-1], "kedua")
-        self.assertGreaterEqual(sum(e["type"] == "reply.done" for e in ev), 1)
+        self.assertEqual(seen[-1], {"role": "user", "content": "kedua"})
+        self.assertEqual(sum(e["type"] == "reply.done" for e in ev), 1)
 
     def test_barge_in_cancels_reply(self):
         import time as _t

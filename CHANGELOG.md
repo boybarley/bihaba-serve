@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Voice assistant: measured, first sound sooner, honest default prompt; `uji_semua` refuses to run beside a server
+- **Measured on the M1 Max** (Qwen3.6 MoE chat, Qwen3-ASR-1.7B, Supertonic 3 native, spoken question streamed like a microphone): end of speech → final 222 ms, → first token +374 ms, → first audio +1171 ms. The 17 s spoken reply was fully synthesized 1.5 s after the turn began, so playback never waits after the first sound.
+- **First audio sooner.** Most of the wait was the first sentence, which the LLM often makes long. The first chunk may now end at `", "` after at least 32 characters; later chunks stay whole sentences. `"3,5"` is never split, because a space is required after the comma.
+- **Default assistant prompt asks for honesty.** In the test the model invented an operator, place names and a call-centre number, and a spoken answer is easier to believe than a written one. The default system prompt now asks it to say when it does not know, and not to state numbers, schedules, prices, addresses, organisations or phone numbers it is not sure of. A `system` sent in `start` still replaces it.
+- **`scripts/uji_semua.py` stops before testing if another bihaba engine or server is running** (exit code 2, with the PIDs listed; `--paksa` overrides). A server left running in another terminal had made every speed number drop at once (MoE decode 107 → 43, ViT 186 → 438 ms) while every answer stayed identical, and that read as a failed build.
+- The typed-history test now waits for the first reply to finish before sending the second turn; before, the second turn could cut off the first through barge-in.
+
 ### Voice assistant and streaming speech
 - **Voice assistant, `/v1/audio/assistant` (WebSocket).** The microphone stream is segmented and transcribed as in `/v1/audio/live`, and each final goes to the chat model with the conversation so far. The reply is cut into sentences while the model is still writing (`SentenceSplitter`: a sentence ends at punctuation followed by a space, so "3.5" is not split; very short sentences are joined to the next; text that runs past 160 characters without an ending is cut at a comma). Each sentence is synthesized and sent as a binary PCM16 frame, right behind its JSON header, while generation continues. The first words are therefore heard after the first sentence, not after the whole answer.
 - **What gets spoken.** `<think>` blocks and markdown marks are removed. The cleanup never rewrites text it has already emitted, so sentence positions stay valid as text keeps arriving.
