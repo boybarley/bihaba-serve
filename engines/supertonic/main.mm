@@ -84,7 +84,7 @@ static StCmp st_compare(const std::vector<float>& a, const std::vector<float>& b
 }
 
 // vector estimator: tiap langkah dari masukan acuan, lalu berantai 8 langkah dari derau awal (+ vocoder bila ada)
-static int ve_test(const std::string& dir, const std::string& wav_out) {
+static int ve_test(const std::string& dir, const std::string& wav_out, bool profil) {
     struct Ref { std::vector<float> x, temb, sty, lm, tm, cur, tot, out; std::vector<long> sx, st; };
     std::vector<Ref> refs;
     for (int k = 0;; ++k) {
@@ -125,6 +125,19 @@ static int ve_test(const std::string& dir, const std::string& wav_out) {
     }
     printf("   %s (perubahan per langkah, cos minimum %.6f) | rata-rata GPU %.1f ms/langkah\n",
            worst >= 0.9999 ? "✓ LULUS" : worst >= 0.999 ? "~ hampir" : "✗ GAGAL", worst, gsum / refs.size());
+    if (profil) {   // waktu GPU per jenis kernel, rata-rata 3 langkah (command buffer per kategori → total > jalur biasa)
+        std::map<std::string, double> pr; double tot = 0;
+        for (int r = 0; r < 3; ++r) {
+            double g = 0;
+            if (!ve.step(refs[0].x, refs[0].cur[0], refs[0].tot[0], y, &g, &pr)) { fprintf(stderr, "vector estimator: %s\n", ve.err.c_str()); return 1; }
+            tot += g;
+        }
+        std::vector<std::pair<double, std::string>> rows;
+        for (auto& kv : pr) rows.push_back({kv.second / 3, kv.first});
+        std::sort(rows.rbegin(), rows.rend());
+        printf("   profil per langkah (GPU, rata-rata 3×; total %.1f ms karena tiap kategori command buffer sendiri):\n", tot / 3);
+        for (auto& r : rows) printf("     %-32s %6.2f ms  %5.1f%%\n", r.second.c_str(), r.first, 100.0 * r.first / (tot / 3));
+    }
     // berantai: derau awal → semua langkah dengan keluaran kita sendiri
     std::vector<float> x = r0.x;
     auto tc = std::chrono::high_resolution_clock::now();
@@ -257,6 +270,7 @@ static int serve(const std::string& model_dir, const std::string& weights_dir) {
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::string vt, ve, tt, sv, wdir, wav, mode = "both";
+        bool profil = false;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--vocoder-test" && i + 1 < argc) vt = argv[++i];
@@ -266,6 +280,7 @@ int main(int argc, char** argv) {
             else if (a == "--weights" && i + 1 < argc) wdir = argv[++i];
             else if (a == "--wav" && i + 1 < argc) wav = argv[++i];
             else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
+            else if (a == "--profil") profil = true;
             else { fprintf(stderr, "argumen tidak dikenal: %s\n", a.c_str()); vt.clear(); ve.clear(); tt.clear(); sv.clear(); break; }
         }
         auto home = [](std::string& x) { if (!x.empty() && x[0] == '~') if (const char* h = getenv("HOME")) x = std::string(h) + x.substr(1); };
@@ -279,11 +294,11 @@ int main(int argc, char** argv) {
         }
         if (!ve.empty()) {
             if (ve[0] == '~') if (const char* h = getenv("HOME")) ve = std::string(h) + ve.substr(1);
-            return ve_test(ve, wav);
+            return ve_test(ve, wav, profil);
         }
         if (vt.empty()) {
             fprintf(stderr, "pakai: bihaba-supertonic --vocoder-test DIR_ACUAN [--mode half|f32|both] [--wav keluar.wav]\n"
-                            "       bihaba-supertonic --ve-test DIR_ACUAN [--wav keluar.wav]\n"
+                            "       bihaba-supertonic --ve-test DIR_ACUAN [--wav keluar.wav] [--profil]\n"
                             "       bihaba-supertonic --text-test DIR_ACUAN\n"
                             "       bihaba-supertonic --serve DIR_MODEL [--weights DIR_BOBOT]   (daemon NDJSON; bobot bawaan DIR_MODEL/bihaba)\n"
                             "  DIR_ACUAN = keluaran scripts/supertonic_ekstrak.py (vocoder.safetensors, ref/vocoder_0.npz)\n");

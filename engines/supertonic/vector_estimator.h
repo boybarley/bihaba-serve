@@ -18,6 +18,7 @@
 #pragma once
 #include "vocoder.h"
 #include <Accelerate/Accelerate.h>
+#include <map>
 
 struct StVectorEstimator {
     static constexpr int LD = 144, C = 512, F = 2048, TD = 256, NS = 50, KDW = 5, TE = 64, TH = 256;
@@ -271,7 +272,8 @@ struct StVectorEstimator {
     }
 
     // Satu langkah: x [144, L] → out [144, L]
-    bool step(const std::vector<float>& x, float cur, float total, std::vector<float>& out, double* gpu_ms = nullptr) {
+    bool step(const std::vector<float>& x, float cur, float total, std::vector<float>& out, double* gpu_ms = nullptr,
+              std::map<std::string, double>* prof = nullptr) {
         if (L <= 0) { err = "prepare() belum dipanggil"; return false; }
         if (int(x.size()) != LD * L) { err = "noisy_latent harus [144, L]"; return false; }
         const int R = 2 * L;
@@ -293,7 +295,19 @@ struct StVectorEstimator {
                 p[size_t(b * L + t) * LD + c] = x[size_t(c) * L + t]; }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        // profil (prof != nullptr): tiap pergantian kategori menutup command buffer dan mencatat waktu GPU-nya.
+        // Hanya untuk mengukur; jalur biasa satu command buffer per langkah.
+        std::string cat = "proj_in/out";
+        double prof_sum = 0;
+        auto mark = [&](const char* next) {
+            if (!prof || cat == next) return;
+            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            const double t = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            (*prof)[cat] += t; prof_sum += t;
+            cb = [queue commandBuffer]; e = [cb computeCommandEncoder]; cat = next;
+        };
         auto row_mask = [&](id<MTLBuffer> vec) {
+            mark("residu/mask");
             struct { int R, C, has_vec; } p{R, C, vec ? 1 : 0};
             [e setComputePipelineState:pso_row];
             [e setBuffer:b_h offset:0 atIndex:0]; [e setBuffer:(vec ? vec : b_h) offset:0 atIndex:1]; [e setBuffer:b_m offset:0 atIndex:2];
@@ -302,13 +316,16 @@ struct StVectorEstimator {
         };
         auto convnext = [&](const Cnx& k) {
             struct { int T, C, dil, K, padL; float eps; } dp{L, C, k.dil, KDW, k.padL, 1e-6f};
+            mark("dwconv+LN");
             [e setComputePipelineState:pso_dwln];
             [e setBuffer:b_h offset:0 atIndex:0]; [e setBuffer:k.dw_w offset:0 atIndex:1]; [e setBuffer:k.dw_b offset:0 atIndex:2];
             [e setBuffer:k.ln_w offset:0 atIndex:3]; [e setBuffer:k.ln_b offset:0 atIndex:4]; [e setBuffer:b_ln offset:0 atIndex:5];
             [e setBytes:&dp length:sizeof(dp) atIndex:6];
             [e dispatchThreadgroups:MTLSizeMake(NSUInteger(R), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            mark("GEMM ConvNeXt (pw1+GELU, pw2)");
             gemm(e, 2, b_ln, k.pw1_w, k.pw1_b, b_f, R, F, C);
             gemm(e, 0, b_f, k.pw2_w, k.pw2_b, b_y, R, C, F);
+            mark("residu/mask");
             struct { int R, C, use_mask; } rp{R, C, 1};
             [e setComputePipelineState:pso_resg];
             [e setBuffer:b_h offset:0 atIndex:0]; [e setBuffer:b_y offset:0 atIndex:1]; [e setBuffer:k.gamma offset:0 atIndex:2];
@@ -317,6 +334,7 @@ struct StVectorEstimator {
         };
         auto attend = [&](id<MTLBuffer> k, id<MTLBuffer> v, int Lk, int nh, int hd, int ld) {
             struct { int L, Lk, H, D, ld, kv_ld; float scale; } ap{L, Lk, nh, hd, ld, ld, c51};
+            mark("atensi (skor+softmax+V)");
             [e setComputePipelineState:pso_attn];
             [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:k offset:0 atIndex:1]; [e setBuffer:v offset:0 atIndex:2];
             [e setBuffer:b_o offset:0 atIndex:3]; [e setBytes:&ap length:sizeof(ap) atIndex:4];
@@ -324,6 +342,7 @@ struct StVectorEstimator {
         };
         auto add_ln = [&](id<MTLBuffer> w, id<MTLBuffer> b) {
             struct { int C; float eps; } lp{C, 1e-6f};
+            mark("residu+LN atensi");
             [e setComputePipelineState:pso_ln];
             [e setBuffer:b_h offset:0 atIndex:0]; [e setBuffer:b_y offset:0 atIndex:1]; [e setBuffer:b_m offset:0 atIndex:2];
             [e setBuffer:w offset:0 atIndex:3]; [e setBuffer:b offset:0 atIndex:4]; [e setBytes:&lp length:sizeof(lp) atIndex:5];
@@ -337,27 +356,34 @@ struct StVectorEstimator {
             row_mask(b_tvec[g]);
             convnext(cnx[ci++]);
             {   const TxtAttn& a = ta[g];   // atensi teks + RoPE kueri
+                mark("GEMM proyeksi atensi");
                 gemm(e, 0, b_h, a.wq, a.bq, b_q, R, C, C);
                 struct { int R, L, H, D, half, ld; } rp{R, L, H, D, half, C};
+                mark("RoPE");
                 [e setComputePipelineState:pso_rope];
                 [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:b_cs offset:0 atIndex:1]; [e setBuffer:b_sn offset:0 atIndex:2];
                 [e setBytes:&rp length:sizeof(rp) atIndex:3];
                 [e dispatchThreads:MTLSizeMake(NSUInteger(H * half), NSUInteger(R), 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
                 attend(b_tk[g], b_tv[g], Lt, H, D, C);
+                mark("GEMM proyeksi atensi");
                 gemm(e, 0, b_o, a.wo, a.bo, b_y, R, C, C);
                 add_ln(a.ln_w, a.ln_b); }
             convnext(cnx[ci++]);
             {   const StyAttn& a = sa[g];   // atensi gaya
+                mark("GEMM proyeksi atensi");
                 gemm(e, 0, b_h, a.wq, a.bq, b_q, R, TD, C);
                 attend(b_sk[g], b_sv[g], NS, sH, sD, TD);
+                mark("GEMM proyeksi atensi");
                 gemm(e, 0, b_o, a.wo, a.bo, b_y, R, C, TD);
                 add_ln(a.ln_w, a.ln_b); }
         }
         for (int i = 0; i < 4; ++i) convnext(cnx[ci++]);
+        mark("proj_in/out");
         gemm(e, 0, b_h, w_po, nil, b_v, R, LD, C);
         [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.error) { err = std::string("GPU: ") + [[cb.error localizedDescription] UTF8String]; return false; }
-        if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        if (prof) { const double t = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0; (*prof)[cat] += t; prof_sum += t; }
+        if (gpu_ms) *gpu_ms = prof ? prof_sum : (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         const float* vv = (const float*)[b_v contents];
         const float inv_total = 1.0f / total;
         out.assign(size_t(LD) * L, 0.0f);

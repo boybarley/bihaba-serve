@@ -3,6 +3,17 @@
 ## Unreleased (1.8.6.dev1)
 ### Supertonic: float32 GEMM on simdgroup matrices
 - The vector estimator and the vocoder ran every float32 GEMM through a simple 16×16 tiled kernel (`st_gemm_f32`), which was most of the 230 ms for 8 flow steps. `st_gemm_f32_sg` computes 32×32 tiles with four simdgroups using `simdgroup_float8x8`, with K in steps of 32 through threadgroup memory (edges zero-filled) and vector loads when K is a multiple of 4. Inputs, accumulation and outputs stay float32, so the precision class is unchanged: only the order of summation differs. `BIHABA_ST_GEMM=naive` switches back to the old kernel for A/B comparison.
+- Measured on the M1 Max, still identical to ONNX (every step's SNR unchanged, vocoder SNR 87.5 dB, duration equal to the SDK):
+
+  | | Before | After |
+  |---|---|---|
+  | Vector estimator, per step | 29 ms | 13.6 ms (2.1×) |
+  | Vocoder | 29 ms | 10.4 ms (2.8×) |
+  | 6.41 s of speech, end to end | 274 ms (23× real time) | 133 ms (48×) |
+  | Two paragraphs, 16.3 s | 668 ms | 326 ms (50×) |
+
+  The official ONNX path runs at 4.5× real time. Only Apple's Accelerate (`cblas_sgemm`, CPU) is outside code; every GPU kernel is ours.
+- `--ve-test … --profil` prints the GPU time per kernel type (ConvNeXt GEMM, dwconv+LN, attention, projection GEMM, RoPE, residual/mask, residual+LN). Each type gets its own command buffer, so the total is higher than a normal step; the numbers are for comparing parts.
 
 ### Voice assistant: measured, first sound sooner, honest default prompt; `uji_semua` refuses to run beside a server
 - **Measured on the M1 Max** (Qwen3.6 MoE chat, Qwen3-ASR-1.7B, Supertonic 3 native, spoken question streamed like a microphone): end of speech → final 222 ms, → first token +374 ms, → first audio +1171 ms. The 17 s spoken reply was fully synthesized 1.5 s after the turn began, so playback never waits after the first sound.
