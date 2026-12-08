@@ -146,6 +146,15 @@ input[type=range]{accent-color:var(--amber);width:100%}
 .gauge .unit{font:12px var(--mono);color:var(--dim)}
 canvas{width:100%;height:56px;display:block}
 .toggle{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dim);margin-top:8px}
+.svc{display:grid;grid-template-columns:auto 1fr auto;gap:4px 10px;align-items:center;font:12px var(--mono);padding:6px 0;border-bottom:1px solid var(--line)}
+.svc:last-child{border-bottom:0}
+.svc .nm{color:var(--ink);font-weight:600;text-transform:uppercase;letter-spacing:.06em}
+.svc .md{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.svc .sub{grid-column:2/4;color:var(--mute);font-size:11px}
+.svc button{background:none;border:1px solid var(--line2);border-radius:6px;color:var(--dim);font:11px var(--mono);padding:2px 8px}
+.svc button:hover{border-color:var(--amber);color:var(--ink)}
+.svc button:disabled{opacity:.4;cursor:default}
+.memline{font:11px var(--mono);color:var(--mute);margin-top:6px}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--line2);padding:8px 14px;border-radius:8px;font:12px var(--mono);opacity:0;transition:opacity .2s;pointer-events:none}
 .toast.show{opacity:1}
 @media (max-width:1100px){.app{grid-template-columns:220px 1fr}.panel{position:fixed;right:0;top:52px;bottom:0;width:320px;transform:translateX(100%);transition:transform .2s;z-index:5}.panel.open{transform:none}.mobile-only.pbtn{display:inline-block}}
@@ -156,21 +165,22 @@ canvas{width:100%;height:56px;display:block}
 <body>
 <div class="app">
   <header class="top">
-    <button class="iconbtn mobile-only" id="sideBtn" aria-label="Daftar percakapan">☰</button>
+    <button class="iconbtn mobile-only" id="sideBtn" data-i18n-aria="nav.chats" aria-label="Daftar percakapan">☰</button>
     <div class="brand"><i></i>BIHABA<small>console</small></div>
-    <div class="pill"><span class="dot" id="dot"></span><span id="status">menghubungkan…</span></div>
+    <div class="pill"><span class="dot" id="dot"></span><span id="status" data-i18n="st.connecting">menghubungkan…</span></div>
     <div class="pill hide-sm" id="activePill">—</div>
     <div class="spacer"></div>
-    <button class="iconbtn mobile-only pbtn" id="panelBtn" aria-label="Pengaturan">⚙</button>
+    <button class="iconbtn" id="langBtn" title="Bahasa antarmuka / Interface language" aria-label="Bahasa antarmuka / Interface language">EN</button>
+    <button class="iconbtn mobile-only pbtn" id="panelBtn" data-i18n-aria="nav.settings" aria-label="Pengaturan">⚙</button>
   </header>
 
   <aside class="side" id="side">
-    <button class="new" id="newChat">＋ Percakapan baru</button>
+    <button class="new" id="newChat" data-i18n="chat.newBtn">＋ Percakapan baru</button>
     <div class="chats" id="chats"></div>
     <div class="foot">
-      <button class="iconbtn" id="exportMd" title="Ekspor percakapan ini sebagai Markdown">⇩ .md</button>
-      <button class="iconbtn" id="exportJson" title="Ekspor semua percakapan (JSON)">⇩ .json</button>
-      <button class="iconbtn" id="importJson" title="Impor JSON">⇧</button>
+      <button class="iconbtn" id="exportMd" data-i18n-title="side.exportMd" title="Ekspor percakapan ini sebagai Markdown">⇩ .md</button>
+      <button class="iconbtn" id="exportJson" data-i18n-title="side.exportJson" title="Ekspor semua percakapan (JSON)">⇩ .json</button>
+      <button class="iconbtn" id="importJson" data-i18n-title="side.importJson" title="Impor JSON">⇧</button>
       <input type="file" id="importFile" accept=".json,application/json" hidden>
     </div>
   </aside>
@@ -180,16 +190,16 @@ canvas{width:100%;height:56px;display:block}
     <div class="composer">
       <div class="box" id="box">
         <div class="thumbs" id="thumbs"></div>
-        <textarea id="input" rows="1" placeholder="Tulis pesan… (Enter kirim, Shift+Enter baris baru)" aria-label="Pesan"></textarea>
+        <textarea id="input" rows="1" data-i18n-ph="in.ph" data-i18n-aria="in.aria" placeholder="Tulis pesan… (Enter kirim, Shift+Enter baris baru)" aria-label="Pesan"></textarea>
         <div class="row">
-          <button class="attach" id="attach" title="Lampirkan gambar (atau tempel / seret ke sini)" aria-label="Lampirkan gambar" hidden>＋ gambar</button>
+          <button class="attach" id="attach" data-i18n="in.attach" data-i18n-title="in.attachT" data-i18n-aria="in.attachA" title="Lampirkan gambar (atau tempel / seret ke sini)" aria-label="Lampirkan gambar" hidden>＋ gambar</button>
           <input type="file" id="imgFile" accept="image/*" multiple hidden>
-          <button class="attach mic" id="mic" title="Dikte suara (speech-to-text live)" aria-label="Dikte suara" hidden>🎙 suara</button>
-          <select class="miclang" id="micLang" title="Bahasa dikte" aria-label="Bahasa dikte" hidden>
-            <option value="">otomatis</option><option value="id">Indonesia</option><option value="en">English</option>
+          <button class="attach mic" id="mic" data-i18n-title="mic.t" data-i18n-aria="mic.a" title="Dikte suara (speech-to-text live)" aria-label="Dikte suara" hidden>🎙 suara</button>
+          <select class="miclang" id="micLang" data-i18n-title="mic.lang" data-i18n-aria="mic.lang" title="Bahasa dikte" aria-label="Bahasa dikte" hidden>
+            <option value="" data-i18n="mic.auto">otomatis</option><option value="id">Indonesia</option><option value="en">English</option>
           </select>
-          <button class="attach mic" id="asst" title="Asisten suara: bicara, dijawab dengan suara (STT → LLM → TTS)" aria-label="Asisten suara" hidden>🗣 asisten</button>
-          <span class="hint" id="hint">⌘K percakapan baru · Esc hentikan</span>
+          <button class="attach mic" id="asst" data-i18n-title="asst.t" data-i18n-aria="asst.a" title="Asisten suara: bicara, dijawab dengan suara (STT → LLM → TTS)" aria-label="Asisten suara" hidden>🗣 asisten</button>
+          <span class="hint" id="hint" data-i18n="in.hint">⌘K percakapan baru · Esc hentikan</span>
           <button class="send" id="send" disabled>Kirim</button>
         </div>
       </div>
@@ -198,15 +208,15 @@ canvas{width:100%;height:56px;display:block}
 
   <aside class="panel" id="panel">
     <section class="sec">
-      <h3>TELEMETRI <span id="lastFinish"></span></h3>
+      <h3><span data-i18n="sec.tele">TELEMETRI</span> <span id="lastFinish"></span></h3>
       <div class="in">
         <div class="gauge"><span class="big" id="gTps">—</span><span class="unit">tok/s decode</span></div>
-        <canvas id="spark" width="600" height="112" aria-label="Grafik tok/s per balasan"></canvas>
+        <canvas id="spark" width="600" height="112" data-i18n-aria="tele.chart" aria-label="Grafik tok/s per balasan"></canvas>
         <dl class="kv" style="margin-top:8px">
           <dt>TTFT</dt><dd id="kTtft">—</dd>
           <dt>prefill</dt><dd id="kPre">—</dd>
-          <dt>token/langkah</dt><dd id="kTps">—</dd>
-          <dt>prefix dipakai ulang</dt><dd id="kReuse">—</dd>
+          <dt data-i18n="tele.tps">token/langkah</dt><dd id="kTps">—</dd>
+          <dt data-i18n="tele.reuse">prefix dipakai ulang</dt><dd id="kReuse">—</dd>
         </dl>
       </div>
     </section>
@@ -214,13 +224,13 @@ canvas{width:100%;height:56px;display:block}
     <section class="sec">
       <h3>MODEL</h3>
       <div class="in">
-        <label for="model">Model aktif (ganti = hot-swap)</label>
+        <label for="model" data-i18n="model.label">Model aktif (ganti = hot-swap)</label>
         <select id="model"></select>
         <dl class="kv" style="margin-top:10px">
-          <dt>arsitektur</dt><dd id="kArch">—</dd>
+          <dt data-i18n="model.arch">arsitektur</dt><dd id="kArch">—</dd>
           <dt>MoE top-k</dt><dd id="kTopk">—</dd>
-          <dt>konteks maks</dt><dd id="kSeq">—</dd>
-          <dt>prefix di-bake</dt><dd id="kBaked">—</dd>
+          <dt data-i18n="model.ctx">konteks maks</dt><dd id="kSeq">—</dd>
+          <dt data-i18n="model.baked">prefix di-bake</dt><dd id="kBaked">—</dd>
           <dt>request</dt><dd id="kReq">—</dd>
           <dt>uptime</dt><dd id="kUp">—</dd>
         </dl>
@@ -230,12 +240,17 @@ canvas{width:100%;height:56px;display:block}
     <section class="sec">
       <h3>SYSTEM PROMPT</h3>
       <div class="in">
-        <textarea id="system" placeholder="Kamu adalah asisten yang ringkas dan akurat."></textarea>
+        <textarea id="system" data-i18n-ph="sys.ph" placeholder="Kamu adalah asisten yang ringkas dan akurat."></textarea>
         <div class="btnrow">
-          <button class="btn primary" id="bake" title="Prefill system prompt sekali ke RAM GPU → TTFT berikutnya jauh lebih cepat">⚡ Bake ke GPU</button>
-          <button class="btn" id="unbake" title="Hapus snapshot system prompt dari RAM GPU">✕ Hapus bake</button>
+          <button class="btn primary" id="bake" data-i18n="sys.bake" data-i18n-title="sys.bakeT" title="Prefill system prompt sekali ke RAM GPU → TTFT berikutnya jauh lebih cepat">⚡ Bake ke GPU</button>
+          <button class="btn" id="unbake" data-i18n="sys.unbake" data-i18n-title="sys.unbakeT" title="Hapus snapshot system prompt dari RAM GPU">✕ Hapus bake</button>
         </div>
       </div>
+    </section>
+
+    <section class="sec" id="svcSec">
+      <h3><span data-i18n="sec.svc">LAYANAN</span> <span id="svcMem"></span></h3>
+      <div class="in"><div id="svcList"></div><div class="memline" id="svcNote"></div></div>
     </section>
 
     <section class="sec">
@@ -244,13 +259,13 @@ canvas{width:100%;height:56px;display:block}
     </section>
 
     <section class="sec">
-      <h3>KONEKSI</h3>
+      <h3 data-i18n="sec.conn">KONEKSI</h3>
       <div class="in">
-        <label for="base">URL server</label>
-        <input type="text" id="base" placeholder="(sama dengan halaman ini)">
-        <label for="key">API key (jika server memakai --api-key)</label>
+        <label for="base" data-i18n="conn.url">URL server</label>
+        <input type="text" id="base" data-i18n-ph="conn.urlPh" placeholder="(sama dengan halaman ini)">
+        <label for="key" data-i18n="conn.key">API key (jika server memakai --api-key)</label>
         <input type="password" id="key" autocomplete="off">
-        <div class="btnrow"><button class="btn" id="reconnect">Sambungkan ulang</button></div>
+        <div class="btnrow"><button class="btn" id="reconnect" data-i18n="conn.re">Sambungkan ulang</button></div>
       </div>
     </section>
   </aside>
@@ -267,9 +282,131 @@ const store = {
 };
 const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-function toast(t) { const el = $("toast"); el.textContent = t; el.classList.add("show"); clearTimeout(toast._t); toast._t = setTimeout(() => el.classList.remove("show"), 1800); }
+function toast(msg) { const el = $("toast"); el.textContent = msg; el.classList.add("show"); clearTimeout(toast._t); toast._t = setTimeout(() => el.classList.remove("show"), 1800); }
 function fmtMs(ms) { return ms == null ? "—" : ms < 1000 ? ms.toFixed(0) + " ms" : (ms / 1000).toFixed(2) + " s"; }
-function fmtUp(s) { if (!s) return "—"; const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h}j ${m}m` : `${m}m ${Math.floor(s % 60)}d`; }
+function fmtUp(s) { if (!s) return "—"; const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h}${t("up.h")} ${m}${t("up.m")}` : `${m}${t("up.m")} ${Math.floor(s % 60)}${t("up.s")}`; }
+// ───────────────────────── bahasa antarmuka (i18n) ─────────────────────────
+// Bawaan Bahasa Indonesia; tombol ID/EN di header, pilihan disimpan di browser. Menambah bahasa = menambah satu blok.
+const I18N = {
+  id: {
+    "nav.chats": "Daftar percakapan", "nav.settings": "Pengaturan",
+    "st.connecting": "menghubungkan…", "st.ok": "terhubung", "st.busy": "menghasilkan…", "st.down": "server tidak terjangkau",
+    "st.loading": "memuat {m}…", "st.bake": "bake…", "st.listen": "asisten mendengarkan…", "st.answer": "asisten menjawab…",
+    "chat.newBtn": "＋ Percakapan baru", "chat.new": "Percakapan baru", "chat.del": "Hapus", "chat.delA": "Hapus percakapan",
+    "side.exportMd": "Ekspor percakapan ini sebagai Markdown", "side.exportJson": "Ekspor semua percakapan (JSON)", "side.importJson": "Impor JSON",
+    "in.ph": "Tulis pesan… (Enter kirim, Shift+Enter baris baru)", "in.aria": "Pesan",
+    "in.attach": "＋ gambar", "in.attachT": "Lampirkan gambar (atau tempel / seret ke sini)", "in.attachA": "Lampirkan gambar",
+    "in.hint": "⌘K percakapan baru · Esc hentikan", "in.send": "Kirim", "in.stop": "Stop",
+    "mic.t": "Dikte suara (speech-to-text live)", "mic.a": "Dikte suara", "mic.lang": "Bahasa dikte", "mic.auto": "otomatis",
+    "mic.btn": "🎙 suara", "mic.stop": "■ berhenti", "mic.finishing": "… menyelesaikan",
+    "mic.denied": "Mikrofon tidak bisa dipakai: {e}", "mic.fail": "Koneksi STT gagal (jalankan server dengan --asr-model)",
+    "asst.t": "Asisten suara: bicara, dijawab dengan suara (STT → LLM → TTS)", "asst.a": "Asisten suara",
+    "asst.btn": "🗣 asisten", "asst.stop": "■ selesai bicara", "asst.fail": "Koneksi asisten gagal (server butuh --asr-model dan --tts-model)",
+    "asst.err": "Asisten: {e}",
+    "sec.tele": "TELEMETRI", "tele.chart": "Grafik tok/s per balasan", "tele.tps": "token/langkah", "tele.reuse": "prefix dipakai ulang",
+    "tele.nodata": "belum ada data",
+    "model.label": "Model aktif (ganti = hot-swap)", "model.arch": "arsitektur", "model.ctx": "konteks maks", "model.baked": "prefix di-bake",
+    "model.many": "Jalankan server dengan --models-dir ~/models untuk memilih banyak model", "model.listFail": "(tidak bisa memuat daftar)",
+    "model.needKey": "Server meminta API key — isi di panel Koneksi", "model.active": "Model aktif: {m}", "model.swapFail": "Gagal ganti model: {e}",
+    "sys.ph": "Kamu adalah asisten yang ringkas dan akurat.", "sys.bake": "⚡ Bake ke GPU",
+    "sys.bakeT": "Prefill system prompt sekali ke RAM GPU → TTFT berikutnya jauh lebih cepat",
+    "sys.unbake": "✕ Hapus bake", "sys.unbakeT": "Hapus snapshot system prompt dari RAM GPU", "sys.empty": "Isi system prompt dulu",
+    "sys.baked": "⚡ {n} token di-bake ke GPU", "sys.bakeFail": "Bake gagal: {e}", "sys.cleared": "Snapshot dihapus ({mb} MB dibebaskan)",
+    "sys.clearFail": "Gagal menghapus: {e}",
+    "sec.conn": "KONEKSI", "conn.url": "URL server", "conn.urlPh": "(sama dengan halaman ini)", "conn.key": "API key (jika server memakai --api-key)",
+    "conn.re": "Sambungkan ulang", "conn.ok": "Terhubung", "conn.fail": "Masih gagal terhubung",
+    "p.temperature": "Temperature", "p.top_p": "Top-p", "p.top_k": "Top-k", "p.min_p": "Min-p",
+    "p.repetition_penalty": "Repetition penalty (1 = mati)", "p.max_tokens": "Maks token balasan",
+    "p.seed": "seed tetap (hasil bisa diulang)", "p.reset": "Reset default", "p.greedy": "Greedy (paling cepat)",
+    "p.greedyT": "Temperature 0: output deterministik, spekulasi maksimal",
+    "msg.you": "KAU", "msg.edit": "sunting", "msg.copy": "salin", "msg.regen": "ulang", "msg.copied": "Disalin", "msg.codeCopied": "Kode disalin",
+    "msg.code": "kode", "msg.think": "penalaran", "msg.thinking": "berpikir…", "msg.img": "gambar", "msg.attach": "lampiran",
+    "msg.imgGone": "[{n} gambar — tidak disimpan setelah halaman dimuat ulang]", "msg.imgDel": "hapus gambar",
+    "msg.stopped": "dihentikan", "msg.noServer": "Tidak bisa menghubungi server. Cek panel Koneksi (URL / API key / --cors).",
+    "chip.tok": "token", "chip.step": "tok/langkah",
+    "img.noVision": "Model aktif tidak mendukung gambar", "img.bad": "Gambar tidak bisa dibaca",
+    "empty.tag": "Inference Metal native di Mac-mu. Tanpa cloud, tanpa data keluar.",
+    "s1.t": "Belajar konsep", "s1.s": "prefill vs decode", "s1.p": "Jelaskan perbedaan prefill dan decode pada LLM, dengan analogi sederhana.",
+    "s2.t": "Tulis kode", "s2.s": "CSV streaming", "s2.p": "Tulis fungsi Python yang membaca CSV besar secara streaming dan menghitung rata-rata per kolom.",
+    "s3.t": "Ringkas", "s3.s": "tempel teks panjang", "s3.p": "Ringkas teks berikut menjadi 5 poin penting:\n\n",
+    "s4.t": "JSON terstruktur", "s4.s": "spekulasi paling kencang", "s4.p": "Buat output JSON valid berisi 5 ide nama produk kopi lokal Aceh dengan field name, tagline, target.",
+    "exp.you": "Kamu", "imp.bad": "format salah", "imp.title": "Impor", "imp.ok": "{n} percakapan diimpor", "imp.fail": "Impor gagal: {e}",
+    "sec.svc": "LAYANAN", "svc.chat": "chat", "svc.stt": "suara→teks", "svc.tts": "teks→suara",
+    "svc.loaded": "dimuat", "svc.unloaded": "tidak dimuat", "svc.load": "muat", "svc.unload": "lepas", "svc.always": "selalu dimuat",
+    "svc.idle": "menganggur {t}", "svc.autoOff": "dilepas otomatis setelah {t}", "svc.live": "{n} sesi live",
+    "svc.budget": "anggaran memori {b}", "svc.none": "Hanya chat. Tambahkan --asr-model dan --tts-model untuk suara.",
+    "svc.done": "{s}: {a}", "svc.fail": "{s}: {e}", "svc.working": "…",
+    "up.h": "j", "up.m": "m", "up.s": "d",
+  },
+  en: {
+    "nav.chats": "Conversations", "nav.settings": "Settings",
+    "st.connecting": "connecting…", "st.ok": "connected", "st.busy": "generating…", "st.down": "server unreachable",
+    "st.loading": "loading {m}…", "st.bake": "baking…", "st.listen": "assistant listening…", "st.answer": "assistant answering…",
+    "chat.newBtn": "＋ New chat", "chat.new": "New chat", "chat.del": "Delete", "chat.delA": "Delete conversation",
+    "side.exportMd": "Export this conversation as Markdown", "side.exportJson": "Export all conversations (JSON)", "side.importJson": "Import JSON",
+    "in.ph": "Write a message… (Enter to send, Shift+Enter for a new line)", "in.aria": "Message",
+    "in.attach": "＋ image", "in.attachT": "Attach an image (or paste / drop it here)", "in.attachA": "Attach an image",
+    "in.hint": "⌘K new chat · Esc stop", "in.send": "Send", "in.stop": "Stop",
+    "mic.t": "Dictation (live speech-to-text)", "mic.a": "Dictation", "mic.lang": "Dictation language", "mic.auto": "auto",
+    "mic.btn": "🎙 voice", "mic.stop": "■ stop", "mic.finishing": "… finishing",
+    "mic.denied": "Microphone unavailable: {e}", "mic.fail": "STT connection failed (start the server with --asr-model)",
+    "asst.t": "Voice assistant: speak and hear the answer (STT → LLM → TTS)", "asst.a": "Voice assistant",
+    "asst.btn": "🗣 assistant", "asst.stop": "■ done talking", "asst.fail": "Assistant connection failed (the server needs --asr-model and --tts-model)",
+    "asst.err": "Assistant: {e}",
+    "sec.tele": "TELEMETRY", "tele.chart": "tok/s per reply", "tele.tps": "tokens/step", "tele.reuse": "prefix reused",
+    "tele.nodata": "no data yet",
+    "model.label": "Active model (change = hot-swap)", "model.arch": "architecture", "model.ctx": "max context", "model.baked": "baked prefix",
+    "model.many": "Start the server with --models-dir ~/models to choose among several models", "model.listFail": "(could not load the list)",
+    "model.needKey": "The server requires an API key — enter it in the Connection panel", "model.active": "Active model: {m}", "model.swapFail": "Could not switch model: {e}",
+    "sys.ph": "You are a concise and accurate assistant.", "sys.bake": "⚡ Bake to GPU",
+    "sys.bakeT": "Prefill the system prompt once into GPU RAM → much faster time to first token afterwards",
+    "sys.unbake": "✕ Clear bake", "sys.unbakeT": "Remove the system prompt snapshot from GPU RAM", "sys.empty": "Write a system prompt first",
+    "sys.baked": "⚡ {n} tokens baked to GPU", "sys.bakeFail": "Bake failed: {e}", "sys.cleared": "Snapshot removed ({mb} MB freed)",
+    "sys.clearFail": "Could not remove: {e}",
+    "sec.conn": "CONNECTION", "conn.url": "Server URL", "conn.urlPh": "(same as this page)", "conn.key": "API key (if the server uses --api-key)",
+    "conn.re": "Reconnect", "conn.ok": "Connected", "conn.fail": "Still cannot connect",
+    "p.temperature": "Temperature", "p.top_p": "Top-p", "p.top_k": "Top-k", "p.min_p": "Min-p",
+    "p.repetition_penalty": "Repetition penalty (1 = off)", "p.max_tokens": "Max reply tokens",
+    "p.seed": "fixed seed (repeatable output)", "p.reset": "Reset defaults", "p.greedy": "Greedy (fastest)",
+    "p.greedyT": "Temperature 0: deterministic output, maximum speculation",
+    "msg.you": "YOU", "msg.edit": "edit", "msg.copy": "copy", "msg.regen": "retry", "msg.copied": "Copied", "msg.codeCopied": "Code copied",
+    "msg.code": "code", "msg.think": "reasoning", "msg.thinking": "thinking…", "msg.img": "image", "msg.attach": "attachment",
+    "msg.imgGone": "[{n} image(s) — not kept after the page reloads]", "msg.imgDel": "remove image",
+    "msg.stopped": "stopped", "msg.noServer": "Cannot reach the server. Check the Connection panel (URL / API key / --cors).",
+    "chip.tok": "tokens", "chip.step": "tok/step",
+    "img.noVision": "The active model does not support images", "img.bad": "The image could not be read",
+    "empty.tag": "Native Metal inference on your Mac. No cloud, no data leaves it.",
+    "s1.t": "Learn a concept", "s1.s": "prefill vs decode", "s1.p": "Explain the difference between prefill and decode in an LLM, with a simple analogy.",
+    "s2.t": "Write code", "s2.s": "streaming CSV", "s2.p": "Write a Python function that reads a large CSV file in a streaming way and computes the mean of each column.",
+    "s3.t": "Summarize", "s3.s": "paste a long text", "s3.p": "Summarize the following text into 5 key points:\n\n",
+    "s4.t": "Structured JSON", "s4.s": "fastest speculation", "s4.p": "Produce valid JSON with 5 product name ideas for a local Acehnese coffee brand, with the fields name, tagline, target.",
+    "exp.you": "You", "imp.bad": "wrong format", "imp.title": "Imported", "imp.ok": "{n} conversation(s) imported", "imp.fail": "Import failed: {e}",
+    "sec.svc": "SERVICES", "svc.chat": "chat", "svc.stt": "speech→text", "svc.tts": "text→speech",
+    "svc.loaded": "loaded", "svc.unloaded": "not loaded", "svc.load": "load", "svc.unload": "unload", "svc.always": "always loaded",
+    "svc.idle": "idle {t}", "svc.autoOff": "auto-unloaded after {t}", "svc.live": "{n} live session(s)",
+    "svc.budget": "memory budget {b}", "svc.none": "Chat only. Add --asr-model and --tts-model for voice.",
+    "svc.done": "{s}: {a}", "svc.fail": "{s}: {e}", "svc.working": "…",
+    "up.h": "h", "up.m": "m", "up.s": "s",
+  },
+};
+let lang = store.get("lang", "id");
+if (!I18N[lang]) lang = "id";
+function t(k, vars) {
+  let s = (I18N[lang] && I18N[lang][k]) ?? I18N.id[k] ?? k;
+  if (vars) for (const [a, b] of Object.entries(vars)) s = s.split("{" + a + "}").join(String(b));
+  return s;
+}
+function applyI18n() {
+  document.documentElement.lang = lang;
+  document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
+  document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.title = t(el.dataset.i18nTitle); });
+  document.querySelectorAll("[data-i18n-aria]").forEach((el) => { el.setAttribute("aria-label", t(el.dataset.i18nAria)); });
+  document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
+  $("langBtn").textContent = lang === "id" ? "EN" : "ID";
+}
+const isUntitled = (c) => c.untitled || c.title === I18N.id["chat.new"] || c.title === I18N.en["chat.new"];
+const chatTitle = (c) => isUntitled(c) ? t("chat.new") : c.title;
+
 
 // ───────────────────────── markdown (aman: escape dulu) ─────────────────────────
 function inlineMd(s) {
@@ -287,7 +424,7 @@ function renderMd(src) {
       const nl = part.indexOf("\n");
       const lang = nl > -1 ? part.slice(0, nl).trim() : "";
       const code = nl > -1 ? part.slice(nl + 1) : part;
-      html += `<div class="code"><header><span>${esc(lang || "kode")}</span><button data-copy>salin</button></header><pre><code>${esc(code.replace(/\n$/, ""))}</code></pre></div>`;
+      html += `<div class="code"><header><span>${esc(lang || t("msg.code"))}</span><button data-copy>${t("msg.copy")}</button></header><pre><code>${esc(code.replace(/\n$/, ""))}</code></pre></div>`;
       return;
     }
     const lines = esc(part).split("\n");
@@ -320,12 +457,12 @@ function splitThink(text) {
 
 // ───────────────────────── state ─────────────────────────
 const PARAMS = [
-  { k: "temperature", label: "Temperature", min: 0, max: 1.5, step: 0.05, def: 0.6 },
-  { k: "top_p", label: "Top-p", min: 0.05, max: 1, step: 0.01, def: 0.95 },
-  { k: "top_k", label: "Top-k", min: 1, max: 64, step: 1, def: 40 },
-  { k: "min_p", label: "Min-p", min: 0, max: 0.5, step: 0.01, def: 0.05 },
-  { k: "repetition_penalty", label: "Repetition penalty (1 = mati)", min: 1, max: 1.5, step: 0.01, def: 1.0 },
-  { k: "max_tokens", label: "Maks token balasan", min: 16, max: 8192, step: 16, def: 1024 },
+  { k: "temperature", min: 0, max: 1.5, step: 0.05, def: 0.6 },
+  { k: "top_p", min: 0.05, max: 1, step: 0.01, def: 0.95 },
+  { k: "top_k", min: 1, max: 64, step: 1, def: 40 },
+  { k: "min_p", min: 0, max: 0.5, step: 0.01, def: 0.05 },
+  { k: "repetition_penalty", min: 1, max: 1.5, step: 0.01, def: 1.0 },
+  { k: "max_tokens", min: 16, max: 8192, step: 16, def: 1024 },
 ];
 let params = Object.assign(Object.fromEntries(PARAMS.map((p) => [p.k, p.def])), store.get("params", {}));
 let chats = store.get("chats", []);
@@ -341,7 +478,7 @@ function saveChats() {
   store.set("chats", slim); store.set("current", currentId);
 }
 function newChat() {
-  const c = { id: uid(), title: "Percakapan baru", messages: [], created: Date.now() };
+  const c = { id: uid(), title: t("chat.new"), untitled: true, messages: [], created: Date.now() };
   chats.unshift(c); currentId = c.id; saveChats(); renderSide(); renderLog(); $("input").focus();
 }
 
@@ -363,7 +500,7 @@ function setStatus(kind, text) { $("dot").className = "dot " + kind; $("status")
 async function refreshHealth() {
   try {
     health = await api("/health");
-    setStatus(busy ? "busy" : "ok", busy ? "menghasilkan…" : "terhubung");
+    setStatus(busy ? "busy" : "ok", busy ? t("st.busy") : t("st.ok"));
     $("activePill").textContent = health.active_model || "—";
     $("kArch").textContent = health.arch || "—";
     $("kTopk").textContent = health.top_k || "—";
@@ -379,8 +516,9 @@ async function refreshHealth() {
       sel.value = health.active_model;
     }
   } catch (e) {
-    setStatus("err", "server tidak terjangkau");
+    setStatus("err", t("st.down"));
   }
+  refreshServices();
 }
 async function loadModels() {
   const sel = $("model");
@@ -391,11 +529,11 @@ async function loadModels() {
     for (const m of j.data || []) { if (m.task === "transcription") continue; modelVision[m.id] = !!m.vision; sel.add(new Option(`${m.id}  · ${m.arch || m.engine || ""}${m.vision ? " · 👁" : ""}`, m.id)); }
     if (!sel.options.length && health?.active_model) sel.add(new Option(health.active_model, health.active_model));
     if (health?.active_model) sel.value = health.active_model;
-    if ((j.data || []).length <= 1) sel.title = "Jalankan server dengan --models-dir ~/models untuk memilih banyak model";
+    if ((j.data || []).length <= 1) sel.title = t("model.many");
     updateAttach();
   } catch (e) {
-    sel.innerHTML = ""; sel.add(new Option(health?.active_model || "(tidak bisa memuat daftar)", health?.active_model || ""));
-    if (/401/.test(e.message) || /API key/i.test(e.message)) toast("Server meminta API key — isi di panel Koneksi");
+    sel.innerHTML = ""; sel.add(new Option(health?.active_model || t("model.listFail"), health?.active_model || ""));
+    if (/401/.test(e.message) || /API key/i.test(e.message)) toast(t("model.needKey"));
   }
 }
 
@@ -405,7 +543,7 @@ function renderSide() {
   for (const c of chats) {
     const el = document.createElement("div");
     el.className = "chat-item" + (c.id === currentId ? " active" : "");
-    el.innerHTML = `<span>${esc(c.title)}</span><button title="Hapus" aria-label="Hapus percakapan">✕</button>`;
+    el.innerHTML = `<span>${esc(chatTitle(c))}</span><button title="${t("chat.del")}" aria-label="${t("chat.delA")}">✕</button>`;
     el.onclick = (ev) => {
       if (ev.target.tagName === "BUTTON") {
         chats = chats.filter((x) => x.id !== c.id);
@@ -422,10 +560,10 @@ function statChips(st, ttft) {
   if (!st) return "";
   const c = [];
   if (st.tps) c.push(`<span class="chip"><b>${st.tps}</b> tok/s</span>`);
-  if (st.tokens != null) c.push(`<span class="chip">${st.tokens} token</span>`);
+  if (st.tokens != null) c.push(`<span class="chip">${st.tokens} ${t("chip.tok")}</span>`);
   if (ttft != null) c.push(`<span class="chip c">TTFT <b>${fmtMs(ttft)}</b></span>`);
   if (st.prefill_ms != null) c.push(`<span class="chip">prefill ${fmtMs(st.prefill_ms)}</span>`);
-  if (st.tok_per_step) c.push(`<span class="chip c"><b>${st.tok_per_step}</b> tok/langkah</span>`);
+  if (st.tok_per_step) c.push(`<span class="chip c"><b>${st.tok_per_step}</b> ${t("chip.step")}</span>`);
   if (st.reused) c.push(`<span class="chip">reuse ${st.reused} tok</span>`);
   if (st.model) c.push(`<span class="chip">${esc(st.model)}</span>`);
   return `<div class="meta">${c.join("")}</div>`;
@@ -434,7 +572,7 @@ function botHtml(m, streaming) {
   if (m.error) return `<div class="err">✗ ${esc(m.error)}</div>`;
   const { think, answer, thinking } = splitThink(m.content || "");
   let h = "";
-  if (think || thinking) h += `<details class="think"${thinking ? " open" : ""}><summary>${thinking ? "berpikir…" : "penalaran"}</summary><div class="tb">${esc(think)}</div></details>`;
+  if (think || thinking) h += `<details class="think"${thinking ? " open" : ""}><summary>${thinking ? t("msg.thinking") : t("msg.think")}</summary><div class="tb">${esc(think)}</div></details>`;
   h += renderMd(answer);
   if (streaming) h += '<span class="caret"></span>';
   return h;
@@ -444,19 +582,19 @@ function msgEl(m, idx) {
   el.className = "msg " + (m.role === "user" ? "user" : "bot");
   el.dataset.idx = idx;
   if (m.role === "user") {
-    el.innerHTML = `<div class="av">KAU</div><div class="body"><div class="bubble"></div><div class="actions"><button data-act="edit">sunting</button><button data-act="copy">salin</button></div></div>`;
+    el.innerHTML = `<div class="av">${t("msg.you")}</div><div class="body"><div class="bubble"></div><div class="actions"><button data-act="edit">${t("msg.edit")}</button><button data-act="copy">${t("msg.copy")}</button></div></div>`;
     const bub = el.querySelector(".bubble");
     if (m.images?.length) {
       const g = document.createElement("div"); g.className = "msg-imgs";
-      for (const u of m.images) { const im = document.createElement("img"); im.src = u; im.alt = "gambar"; g.appendChild(im); }
+      for (const u of m.images) { const im = document.createElement("img"); im.src = u; im.alt = t("msg.img"); g.appendChild(im); }
       bub.appendChild(g);
     } else if (m.nimg) {
-      const g = document.createElement("div"); g.className = "img-gone"; g.textContent = `[${m.nimg} gambar — tidak disimpan setelah halaman dimuat ulang]`;
+      const g = document.createElement("div"); g.className = "img-gone"; g.textContent = t("msg.imgGone", { n: m.nimg });
       bub.appendChild(g);
     }
     bub.appendChild(document.createTextNode(m.content));
   } else {
-    el.innerHTML = `<div class="av">AI</div><div class="body"><div class="bubble">${botHtml(m, false)}</div>${statChips(m.stats, m.ttft)}<div class="actions"><button data-act="copy">salin</button><button data-act="regen">ulang</button></div></div>`;
+    el.innerHTML = `<div class="av">AI</div><div class="body"><div class="bubble">${botHtml(m, false)}</div>${statChips(m.stats, m.ttft)}<div class="actions"><button data-act="copy">${t("msg.copy")}</button><button data-act="regen">${t("msg.regen")}</button></div></div>`;
   }
   return el;
 }
@@ -464,13 +602,9 @@ function renderLog() {
   const log = $("log"); log.innerHTML = "";
   const c = current();
   if (!c || !c.messages.length) {
-    log.innerHTML = `<div class="empty"><h1>BIHABA<span>_</span></h1><div>Inference Metal native di Mac-mu. Tanpa cloud, tanpa data keluar.</div>
-      <div class="starters">
-        <button data-s="Jelaskan perbedaan prefill dan decode pada LLM, dengan analogi sederhana."><b>Belajar konsep</b>prefill vs decode</button>
-        <button data-s="Tulis fungsi Python yang membaca CSV besar secara streaming dan menghitung rata-rata per kolom."><b>Tulis kode</b>CSV streaming</button>
-        <button data-s="Ringkas teks berikut menjadi 5 poin penting:\n\n"><b>Ringkas</b>tempel teks panjang</button>
-        <button data-s="Buat output JSON valid berisi 5 ide nama produk kopi lokal Aceh dengan field name, tagline, target."><b>JSON terstruktur</b>spekulasi paling kencang</button>
-      </div></div>`;
+    const st = (n) => `<button data-s="${esc(t(n + ".p"))}"><b>${t(n + ".t")}</b>${t(n + ".s")}</button>`;
+    log.innerHTML = `<div class="empty"><h1>BIHABA<span>_</span></h1><div>${t("empty.tag")}</div>
+      <div class="starters">${st("s1")}${st("s2")}${st("s3")}${st("s4")}</div></div>`;
     return;
   }
   c.messages.forEach((m, i) => log.appendChild(msgEl(m, i)));
@@ -480,29 +614,29 @@ function renderParams() {
   const box = $("params"); box.innerHTML = "";
   for (const p of PARAMS) {
     const wrap = document.createElement("div");
-    wrap.innerHTML = `<label for="p_${p.k}">${p.label}</label><div class="slider"><input type="range" id="p_${p.k}" min="${p.min}" max="${p.max}" step="${p.step}"><input type="number" min="${p.min}" max="${p.max}" step="${p.step}" aria-label="${p.label}"></div>`;
+    wrap.innerHTML = `<label for="p_${p.k}">${t("p." + p.k)}</label><div class="slider"><input type="range" id="p_${p.k}" min="${p.min}" max="${p.max}" step="${p.step}"><input type="number" min="${p.min}" max="${p.max}" step="${p.step}" aria-label="${t("p." + p.k)}"></div>`;
     const [r, n] = wrap.querySelectorAll("input");
     r.value = n.value = params[p.k];
     const upd = (v) => { v = Math.min(p.max, Math.max(p.min, Number(v))); if (Number.isNaN(v)) return; params[p.k] = v; r.value = n.value = v; store.set("params", params); };
     r.oninput = () => upd(r.value); n.onchange = () => upd(n.value);
     box.appendChild(wrap);
   }
-  const t = document.createElement("label"); t.className = "toggle";
-  t.innerHTML = `<input type="checkbox" id="pSeed"> seed tetap (hasil bisa diulang)`;
-  box.appendChild(t);
+  const tg = document.createElement("label"); tg.className = "toggle";
+  tg.innerHTML = `<input type="checkbox" id="pSeed"> ${t("p.seed")}`;
+  box.appendChild(tg);
   $("pSeed").checked = !!params.fixed_seed;
   $("pSeed").onchange = (e) => { params.fixed_seed = e.target.checked; store.set("params", params); };
   const rst = document.createElement("div"); rst.className = "btnrow";
-  rst.innerHTML = `<button class="btn" id="pReset">Reset default</button><button class="btn" id="pGreedy">Greedy (paling cepat)</button>`;
+  rst.innerHTML = `<button class="btn" id="pReset">${t("p.reset")}</button><button class="btn" id="pGreedy">${t("p.greedy")}</button>`;
   box.appendChild(rst);
   $("pReset").onclick = () => { params = Object.fromEntries(PARAMS.map((p) => [p.k, p.def])); store.set("params", params); renderParams(); };
-  $("pGreedy").onclick = () => { params.temperature = 0; store.set("params", params); renderParams(); toast("Temperature 0: output deterministik, spekulasi maksimal"); };
+  $("pGreedy").onclick = () => { params.temperature = 0; store.set("params", params); renderParams(); toast(t("p.greedyT")); };
 }
 function drawSpark() {
   const cv = $("spark"), g = cv.getContext("2d"), W = cv.width, H = cv.height;
   g.clearRect(0, 0, W, H);
   const d = tpsHistory.slice(-40);
-  if (!d.length) { g.fillStyle = "#5b6878"; g.font = "22px ui-monospace,monospace"; g.fillText("belum ada data", 12, H / 2 + 8); return; }
+  if (!d.length) { g.fillStyle = "#5b6878"; g.font = "22px ui-monospace,monospace"; g.fillText(t("tele.nodata"), 12, H / 2 + 8); return; }
   const mx = Math.max(...d) * 1.15 || 1, step = W / Math.max(1, d.length - 1);
   g.strokeStyle = "#1e2733"; g.lineWidth = 1;
   for (let i = 1; i < 4; i++) { g.beginPath(); g.moveTo(0, H * i / 4); g.lineTo(W, H * i / 4); g.stroke(); }
@@ -528,9 +662,9 @@ function updateTelemetry(st, ttft) {
 function setBusy(b) {
   busy = b;
   const s = $("send");
-  s.textContent = b ? "Stop" : "Kirim"; s.classList.toggle("stop", b);
+  s.textContent = b ? t("in.stop") : t("in.send"); s.classList.toggle("stop", b);
   s.disabled = !b && !$("input").value.trim() && !pendingImgs.length;
-  setStatus(b ? "busy" : (health ? "ok" : "err"), b ? "menghasilkan…" : (health ? "terhubung" : "server tidak terjangkau"));
+  setStatus(b ? "busy" : (health ? "ok" : "err"), b ? t("st.busy") : (health ? t("st.ok") : t("st.down")));
 }
 function buildMessages(c) {
   const out = [];
@@ -587,12 +721,12 @@ async function generate() {
       }
     }
   } catch (e) {
-    if (e.name === "AbortError") { if (!bot.content) bot.error = "dihentikan"; }
-    else { bot.error = e.message.includes("Failed to fetch") ? "Tidak bisa menghubungi server. Cek panel Koneksi (URL / API key / --cors)." : e.message; }
+    if (e.name === "AbortError") { if (!bot.content) bot.error = t("msg.stopped"); }
+    else { bot.error = e.message.includes("Failed to fetch") ? t("msg.noServer") : e.message; }
   } finally {
     if (raf) cancelAnimationFrame(raf);
     bot.stats = stats; bot.ttft = ttft;
-    if (c.title === "Percakapan baru") { const u = c.messages.find((m) => m.role === "user"); if (u) c.title = (u.content || "🖼 gambar").slice(0, 48); }
+    if (isUntitled(c)) { const u = c.messages.find((m) => m.role === "user"); if (u) { c.title = (u.content || "🖼 " + t("msg.img")).slice(0, 48); c.untitled = false; } }
     saveChats(); setBusy(false); controller = null;
     el.replaceWith(msgEl(bot, c.messages.length - 1));
     log.scrollTop = log.scrollHeight;
@@ -602,19 +736,19 @@ async function generate() {
 let pendingImgs = [];   // data URL gambar yang akan dikirim bersama pesan berikutnya
 let modelVision = {};  // id model → mendukung gambar
 function renderThumbs() {
-  const t = $("thumbs"); t.innerHTML = "";
+  const th = $("thumbs"); th.innerHTML = "";
   pendingImgs.forEach((u, i) => {
     const d = document.createElement("div"); d.className = "thumb";
-    d.innerHTML = `<img alt="lampiran"><button title="hapus" aria-label="hapus gambar">×</button>`;
+    d.innerHTML = `<img alt="${t("msg.attach")}"><button title="${t("msg.imgDel")}" aria-label="${t("msg.imgDel")}">×</button>`;
     d.querySelector("img").src = u;
     d.querySelector("button").onclick = () => { pendingImgs.splice(i, 1); renderThumbs(); autosize(); };
-    t.appendChild(d);
+    th.appendChild(d);
   });
 }
 // Perkecil di browser (sisi terpanjang ≤ 1024 px, JPEG) → token gambar & waktu ViT terkendali, unggahan kecil.
 function addImageFile(f) {
   if (!f || !f.type.startsWith("image/")) return;
-  if ($("attach").hidden) { toast("Model aktif tidak mendukung gambar"); return; }
+  if ($("attach").hidden) { toast(t("img.noVision")); return; }
   const rd = new FileReader();
   rd.onload = () => {
     const img = new Image();
@@ -625,7 +759,7 @@ function addImageFile(f) {
       cv.getContext("2d").drawImage(img, 0, 0, cv.width, cv.height);
       pendingImgs.push(cv.toDataURL("image/jpeg", 0.92)); renderThumbs(); autosize();
     };
-    img.onerror = () => toast("Gambar tidak bisa dibaca");
+    img.onerror = () => toast(t("img.bad"));
     img.src = rd.result;
   };
   rd.readAsDataURL(f);
@@ -650,8 +784,7 @@ function send() {
 // Audio mikrofon → PCM16 16 kHz → server; teks final per jeda + teks sementara (strategy "stream") masuk ke kotak pesan.
 const live = { ws: null, stream: null, ctx: null, proc: null, base: "", fin: "", part: "" };
 function liveRender() {
-  const t = [live.base, live.fin, live.part].filter(Boolean).join(" ");
-  $("input").value = t; autosize();
+  $("input").value = [live.base, live.fin, live.part].filter(Boolean).join(" "); autosize();
 }
 function to16k(f, sr) {
   const n = sr === 16000 ? f.length : Math.floor(f.length * 16000 / sr), out = new Int16Array(n);
@@ -663,10 +796,10 @@ function to16k(f, sr) {
 }
 function liveCleanup() {
   try { live.proc && live.proc.disconnect(); } catch (_) {}
-  try { live.stream && live.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+  try { live.stream && live.stream.getTracks().forEach((tr) => tr.stop()); } catch (_) {}
   try { live.ctx && live.ctx.close(); } catch (_) {}
   live.proc = live.stream = live.ctx = null;
-  $("mic").classList.remove("rec"); $("mic").textContent = "🎙 suara";
+  $("mic").classList.remove("rec"); $("mic").textContent = t("mic.btn");
 }
 async function micStart() {
   const { base, key } = conn();
@@ -675,7 +808,7 @@ async function micStart() {
   if (key) u.searchParams.set("key", key);
   try {
     live.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-  } catch (e) { toast("Mikrofon tidak bisa dipakai: " + e.message); return; }
+  } catch (e) { toast(t("mic.denied", { e: e.message })); return; }
   try { live.ctx = new AudioContext({ sampleRate: 16000 }); } catch (_) { live.ctx = new AudioContext(); }
   live.base = $("input").value.trim(); live.fin = ""; live.part = "";
   const ws = new WebSocket(u.toString()); ws.binaryType = "arraybuffer"; live.ws = ws;
@@ -685,7 +818,7 @@ async function micStart() {
     live.proc = live.ctx.createScriptProcessor(4096, 1, 1);
     live.proc.onaudioprocess = (e) => { if (ws.readyState === 1) ws.send(to16k(e.inputBuffer.getChannelData(0), live.ctx.sampleRate).buffer); };
     src.connect(live.proc); live.proc.connect(live.ctx.destination);
-    $("mic").classList.add("rec"); $("mic").textContent = "■ berhenti";
+    $("mic").classList.add("rec"); $("mic").textContent = t("mic.stop");
   };
   ws.onmessage = (ev) => {
     let m; try { m = JSON.parse(ev.data); } catch (_) { return; }
@@ -694,14 +827,14 @@ async function micStart() {
     else if (m.type === "error") toast("STT: " + m.message);
     else if (m.type === "end") { live.part = ""; liveRender(); }
   };
-  ws.onerror = () => toast("Koneksi STT gagal (jalankan server dengan --asr-model)");
+  ws.onerror = () => toast(t("mic.fail"));
   ws.onclose = () => { liveCleanup(); live.ws = null; $("input").focus(); };
 }
 function micStop() {
   if (live.ws && live.ws.readyState === 1) live.ws.send(JSON.stringify({ type: "stop" }));   // sisa audio diproses, lalu "end"
   try { live.proc && live.proc.disconnect(); } catch (_) {}
-  try { live.stream && live.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
-  $("mic").textContent = "… menyelesaikan";
+  try { live.stream && live.stream.getTracks().forEach((tr) => tr.stop()); } catch (_) {}
+  $("mic").textContent = t("mic.finishing");
 }
 $("mic").onclick = () => { if (live.ws) micStop(); else micStart(); };
 
@@ -724,10 +857,10 @@ function asstPlay(buf, sr) {
 }
 function asstCleanup() {
   try { asst.proc && asst.proc.disconnect(); } catch (_) {}
-  try { asst.stream && asst.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+  try { asst.stream && asst.stream.getTracks().forEach((tr) => tr.stop()); } catch (_) {}
   try { asst.ctx && asst.ctx.close(); } catch (_) {}
   asst.proc = asst.stream = asst.ctx = null;
-  $("asst").classList.remove("rec"); $("asst").textContent = "🗣 asisten";
+  $("asst").classList.remove("rec"); $("asst").textContent = t("asst.btn");
 }
 async function asstStart() {
   if (!current()) newChat();
@@ -738,7 +871,7 @@ async function asstStart() {
   if (key) u.searchParams.set("key", key);
   try {
     asst.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-  } catch (e) { toast("Mikrofon tidak bisa dipakai: " + e.message); return; }
+  } catch (e) { toast(t("mic.denied", { e: e.message })); return; }
   try { asst.ctx = new AudioContext({ sampleRate: 16000 }); } catch (_) { asst.ctx = new AudioContext(); }
   if (!asst.play) asst.play = new AudioContext();
   asst.play.resume && asst.play.resume();
@@ -752,8 +885,8 @@ async function asstStart() {
     asst.proc = asst.ctx.createScriptProcessor(4096, 1, 1);
     asst.proc.onaudioprocess = (e) => { if (ws.readyState === 1) ws.send(to16k(e.inputBuffer.getChannelData(0), asst.ctx.sampleRate).buffer); };
     src.connect(asst.proc); asst.proc.connect(asst.ctx.destination);
-    $("asst").classList.add("rec"); $("asst").textContent = "■ selesai bicara";
-    setStatus("ok", "asisten mendengarkan…");
+    $("asst").classList.add("rec"); $("asst").textContent = t("asst.stop");
+    setStatus("ok", t("st.listen"));
   };
   ws.onmessage = (ev) => {
     if (typeof ev.data !== "string") { if (asst.hdr) asstPlay(ev.data, asst.hdr.sample_rate); asst.hdr = null; return; }
@@ -765,8 +898,8 @@ async function asstStart() {
       asstStopAudio();
       cc.messages.push({ role: "user", content: m.user });
       asst.bot = { role: "assistant", content: "" }; cc.messages.push(asst.bot);
-      if (cc.title === "Percakapan baru") cc.title = m.user.slice(0, 48);
-      renderLog(); renderSide(); setStatus("busy", "asisten menjawab…");
+      if (isUntitled(cc)) { cc.title = m.user.slice(0, 48); cc.untitled = false; }
+      renderLog(); renderSide(); setStatus("busy", t("st.answer"));
     }
     else if (m.type === "reply.delta" && asst.bot) {
       asst.bot.content += m.text;
@@ -777,23 +910,23 @@ async function asstStart() {
     else if (m.type === "reply.done" || m.type === "reply.cancelled") {
       if (m.type === "reply.cancelled") { asstStopAudio(); if (asst.bot) asst.bot.content += " …"; }
       if (asst.bot && m.stats) asst.bot.ttft = m.stats.first_audio_ms;
-      asst.bot = null; saveChats(); renderLog(); setStatus("ok", "asisten mendengarkan…");
+      asst.bot = null; saveChats(); renderLog(); setStatus("ok", t("st.listen"));
     }
-    else if (m.type === "error") toast("Asisten: " + m.message);
+    else if (m.type === "error") toast(t("asst.err", { e: m.message }));
   };
-  ws.onerror = () => toast("Koneksi asisten gagal (server butuh --asr-model dan --tts-model)");
+  ws.onerror = () => toast(t("asst.fail"));
   ws.onclose = () => { asstCleanup(); asst.ws = null; asst.bot = null; saveChats(); refreshHealth(); };
 }
 function asstStop() {
   if (asst.ws && asst.ws.readyState === 1) asst.ws.send(JSON.stringify({ type: "stop" }));   // ucapan terakhir tetap dijawab
   try { asst.proc && asst.proc.disconnect(); } catch (_) {}
-  try { asst.stream && asst.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
-  $("asst").textContent = "… menyelesaikan";
+  try { asst.stream && asst.stream.getTracks().forEach((tr) => tr.stop()); } catch (_) {}
+  $("asst").textContent = t("mic.finishing");
 }
 $("asst").onclick = () => { if (asst.ws) asstStop(); else asstStart(); };
 
 // ───────────────────────── events ─────────────────────────
-function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = Math.min(240, t.scrollHeight) + "px"; $("send").disabled = !busy && !t.value.trim() && !pendingImgs.length; }
+function autosize() { const ta = $("input"); ta.style.height = "auto"; ta.style.height = Math.min(240, ta.scrollHeight) + "px"; $("send").disabled = !busy && !ta.value.trim() && !pendingImgs.length; }
 $("input").addEventListener("input", autosize);
 $("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
 $("send").onclick = send;
@@ -818,47 +951,47 @@ document.addEventListener("keydown", (e) => {
 $("log").addEventListener("click", async (e) => {
   const b = e.target.closest("button"); if (!b) return;
   if (b.dataset.s !== undefined) { $("input").value = b.dataset.s; autosize(); $("input").focus(); return; }
-  if (b.hasAttribute("data-copy")) { await navigator.clipboard.writeText(b.closest(".code").querySelector("code").textContent); toast("Kode disalin"); return; }
+  if (b.hasAttribute("data-copy")) { await navigator.clipboard.writeText(b.closest(".code").querySelector("code").textContent); toast(t("msg.codeCopied")); return; }
   const msg = b.closest(".msg"); if (!msg || busy) return;
   const c = current(), idx = Number(msg.dataset.idx), m = c.messages[idx];
-  if (b.dataset.act === "copy") { await navigator.clipboard.writeText(m.role === "assistant" ? splitThink(m.content).answer.trim() : m.content); toast("Disalin"); }
+  if (b.dataset.act === "copy") { await navigator.clipboard.writeText(m.role === "assistant" ? splitThink(m.content).answer.trim() : m.content); toast(t("msg.copied")); }
   if (b.dataset.act === "regen") { c.messages = c.messages.slice(0, idx); saveChats(); generate(); }
   if (b.dataset.act === "edit") { $("input").value = m.content; pendingImgs = m.images ? [...m.images] : []; renderThumbs(); c.messages = c.messages.slice(0, idx); saveChats(); renderLog(); autosize(); $("input").focus(); }
 });
 $("model").onchange = async () => {
   const v = $("model").value; if (!v || busy) return;
-  setStatus("busy", "memuat " + v + "…");
+  setStatus("busy", t("st.loading", { m: v }));
   try {
     // Hot-swap terjadi di request berikutnya; picu sekarang dengan permintaan 1 token agar model siap.
     await api("/v1/chat/completions", { model: v, messages: [{ role: "user", content: "hi" }], max_tokens: 1, temperature: 0 });
-    toast("Model aktif: " + v);
-  } catch (e) { toast("Gagal ganti model: " + e.message); }
+    toast(t("model.active", { m: v }));
+  } catch (e) { toast(t("model.swapFail", { e: e.message })); }
   updateAttach();
   refreshHealth();
 };
 $("bake").onclick = async () => {
-  const sys = $("system").value.trim(); if (!sys) { toast("Isi system prompt dulu"); return; }
-  setStatus("busy", "bake…");
-  try { const r = await api("/v1/state/bake", { system: sys, model: $("model").value || undefined }); toast(`⚡ ${r.tokens ?? "?"} token di-bake ke GPU`); }
-  catch (e) { toast("Bake gagal: " + e.message); }
+  const sys = $("system").value.trim(); if (!sys) { toast(t("sys.empty")); return; }
+  setStatus("busy", t("st.bake"));
+  try { const r = await api("/v1/state/bake", { system: sys, model: $("model").value || undefined }); toast(t("sys.baked", { n: r.tokens ?? "?" })); }
+  catch (e) { toast(t("sys.bakeFail", { e: e.message })); }
   refreshHealth();
 };
 $("unbake").onclick = async () => {
   if (busy) return;
-  try { const r = await api("/v1/state/clear", {}); toast(`Snapshot dihapus (${r.mb ?? 0} MB dibebaskan)`); }
-  catch (e) { toast("Gagal menghapus: " + e.message); }
+  try { const r = await api("/v1/state/clear", {}); toast(t("sys.cleared", { mb: r.mb ?? 0 })); }
+  catch (e) { toast(t("sys.clearFail", { e: e.message })); }
   refreshHealth();
 };
 $("system").value = store.get("system", "");
 $("system").addEventListener("input", () => store.set("system", $("system").value));
 $("base").value = store.get("base", ""); $("key").value = store.get("key", "");
-$("reconnect").onclick = async () => { store.set("base", $("base").value.trim()); store.set("key", $("key").value); await refreshHealth(); await loadModels(); toast(health ? "Terhubung" : "Masih gagal terhubung"); };
+$("reconnect").onclick = async () => { store.set("base", $("base").value.trim()); store.set("key", $("key").value); await refreshHealth(); await loadModels(); toast(health ? t("conn.ok") : t("conn.fail")); };
 $("sideBtn").onclick = () => $("side").classList.toggle("open");
 $("panelBtn").onclick = () => $("panel").classList.toggle("open");
 function download(name, text, type) { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); }
 $("exportMd").onclick = () => {
   const c = current(); if (!c) return;
-  const md = `# ${c.title}\n\n` + c.messages.map((m) => `**${m.role === "user" ? "Kamu" : "AI"}:**\n\n${m.role === "assistant" ? splitThink(m.content || "").answer.trim() : m.content}\n`).join("\n");
+  const md = `# ${chatTitle(c)}\n\n` + c.messages.map((m) => `**${m.role === "user" ? t("exp.you") : "AI"}:**\n\n${m.role === "assistant" ? splitThink(m.content || "").answer.trim() : m.content}\n`).join("\n");
   download((c.title || "chat").replace(/[^\w-]+/g, "_").slice(0, 40) + ".md", md, "text/markdown");
 };
 $("exportJson").onclick = () => download("bihaba-chats.json", JSON.stringify(chats, null, 2), "application/json");
@@ -867,18 +1000,66 @@ $("importFile").onchange = async (e) => {
   const f = e.target.files[0]; if (!f) return;
   try {
     const data = JSON.parse(await f.text());
-    if (!Array.isArray(data)) throw new Error("format salah");
+    if (!Array.isArray(data)) throw new Error(t("imp.bad"));
     const ok = data.filter((c) => c && typeof c.id === "string" && Array.isArray(c.messages))
-      .map((c) => ({ id: c.id, title: String(c.title || "Impor"), created: c.created || Date.now(),
+      .map((c) => ({ id: c.id, title: String(c.title || t("imp.title")), created: c.created || Date.now(),
         messages: c.messages.filter((m) => m && (m.role === "user" || m.role === "assistant")).map((m) => ({ role: m.role, content: String(m.content || ""), ...(m.nimg ? { nimg: Number(m.nimg) || 0 } : {}) })) }));
     const ids = new Set(chats.map((c) => c.id));
-    chats = [...ok.filter((c) => !ids.has(c.id)), ...chats]; saveChats(); renderSide(); toast(`${ok.length} percakapan diimpor`);
-  } catch (err) { toast("Impor gagal: " + err.message); }
+    chats = [...ok.filter((c) => !ids.has(c.id)), ...chats]; saveChats(); renderSide(); toast(t("imp.ok", { n: ok.length }));
+  } catch (err) { toast(t("imp.fail", { e: err.message })); }
   e.target.value = "";
+};
+
+// ───────────────────────── layanan (GET/POST /v1/services) ─────────────────────────
+// Slot chat (selalu dimuat), stt, tts: status, model, ukuran, waktu menganggur, dan tombol muat / lepas.
+const fmtGB = (b) => b ? (b / 2 ** 30).toFixed(1) + " GB" : "—";
+const fmtDur = (sec) => sec == null ? "—" : sec < 90 ? Math.round(sec) + t("up.s") : sec < 5400 ? Math.round(sec / 60) + t("up.m") : (sec / 3600).toFixed(1) + t("up.h");
+let svcBusy = false;
+async function refreshServices() {
+  if (svcBusy) return;
+  let j;
+  try { j = await api("/v1/services"); } catch (_) { $("svcList").innerHTML = ""; $("svcNote").textContent = ""; $("svcMem").textContent = ""; return; }
+  const box = $("svcList"); box.innerHTML = "";
+  for (const sv of j.data || []) {
+    const row = document.createElement("div"); row.className = "svc";
+    const sub = [];
+    if (sv.loaded && sv.idle_s != null) sub.push(t("svc.idle", { t: fmtDur(sv.idle_s) }));
+    if (sv.idle_unload_s) sub.push(t("svc.autoOff", { t: fmtDur(sv.idle_unload_s) }));
+    if (sv.live_sessions) sub.push(t("svc.live", { n: sv.live_sessions }));
+    if (sv.family) sub.push(sv.family);
+    row.innerHTML = `<span class="dot ${sv.loaded ? "ok" : ""}" title="${sv.loaded ? t("svc.loaded") : t("svc.unloaded")}"></span>
+      <span><span class="nm">${esc(t("svc." + sv.slot))}</span> <span class="md" title="${esc(sv.model || "")}">${esc(sv.model || "—")}</span></span>
+      <span>${sv.bytes ? fmtGB(sv.bytes) + " " : ""}${sv.optional ? `<button data-slot="${esc(sv.slot)}" data-act="${sv.loaded ? "unload" : "load"}">${sv.loaded ? t("svc.unload") : t("svc.load")}</button>` : `<span class="md">${t("svc.always")}</span>`}</span>
+      ${sub.length ? `<span class="sub">${esc(sub.join(" · "))}</span>` : ""}`;
+    box.appendChild(row);
+  }
+  $("svcMem").textContent = j.mem_budget_bytes ? fmtGB(j.mem_budget_bytes) : "";
+  $("svcMem").title = j.mem_budget_bytes ? t("svc.budget", { b: fmtGB(j.mem_budget_bytes) }) : "";
+  $("svcNote").textContent = (j.data || []).length <= 1 ? t("svc.none") : "";
+}
+$("svcList").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-slot]"); if (!b || svcBusy) return;
+  const slot = b.dataset.slot, action = b.dataset.act;
+  svcBusy = true; b.disabled = true; b.textContent = t("svc.working");
+  try { await api("/v1/services", { slot, action }); toast(t("svc.done", { s: t("svc." + slot), a: action === "load" ? t("svc.loaded") : t("svc.unloaded") })); }
+  catch (err) { toast(t("svc.fail", { s: t("svc." + slot), e: err.message })); }
+  svcBusy = false; refreshHealth();
+});
+
+// ───────────────────────── bahasa ─────────────────────────
+function relabelButtons() {
+  if (!live.ws) $("mic").textContent = t("mic.btn");
+  if (!asst.ws) $("asst").textContent = t("asst.btn");
+  setBusy(busy);
+}
+$("langBtn").onclick = () => {
+  lang = lang === "id" ? "en" : "id"; store.set("lang", lang);
+  applyI18n(); relabelButtons(); renderParams(); renderSide(); renderLog(); drawSpark(); refreshHealth();
 };
 
 // ───────────────────────── boot ─────────────────────────
 (async function boot() {
+  applyI18n(); relabelButtons();
   renderParams(); drawSpark();
   if (!chats.length) newChat(); else { if (!current()) currentId = chats[0].id; renderSide(); renderLog(); }
   await refreshHealth(); await loadModels();

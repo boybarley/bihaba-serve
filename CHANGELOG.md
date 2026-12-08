@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Web Console: Services panel and English interface
+- **Services panel.** Shows each slot from `GET /v1/services`: chat, speech-to-text and text-to-speech, with its model, a loaded/unloaded dot, size, idle time, automatic-unload time, open live sessions and the TTS family. The optional slots have a load/unload button (`POST /v1/services`); the memory budget is shown in the header. It refreshes with the health check every 5 s. With chat only, it explains how to add voice.
+- **Indonesian by default, English on request.** An ID / EN button in the header switches every interface string: buttons, labels, placeholders, tooltips, ARIA labels, status, toasts, the starter prompts, the sampling labels and the export header. The choice is stored in the browser. All strings live in one `I18N` dictionary (138 keys, the same set in both languages, checked), so adding a language means adding one block. Conversations still titled "Percakapan baru" are treated as untitled and shown in the current language. Error messages that come from the server stay in the server's language.
+
 ### Live STT, streaming step 1: local agreement with a forced prefix (measurement build)
 - With `strategy: "stream"`, every partial used to transcribe the whole open segment again: for 10 s of speech that means about 130 audio tokens of prefill (cheap) and about 40 transcript tokens decoded one by one (expensive). Now, words at the start that two consecutive partials agree on (LocalAgreement-2; the last word of the newest hypothesis is never committed, since the audio may end mid-word) become a committed prefix. That prefix is appended to the prompt after `language X<asr_text>`, so the next partial prefills it and decodes only the continuation. It is used only once the language is known: the one given, or the one detected in the segment.
 - Partial events now carry `stable` (the committed text, which no later partial in the segment changes), `ms` (transcription time) and `forced` (prefix length). Final events carry `ms` and `forced`.
