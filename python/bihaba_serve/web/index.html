@@ -107,6 +107,7 @@ details.think .tb{white-space:pre-wrap;font-size:13px;margin-top:6px}
 .attach:hover{border-color:var(--amber);color:var(--ink)}
 .attach[hidden]{display:none}
 .mic.rec{border-color:var(--red);color:var(--red);animation:pulse 1s infinite}
+.attach.on{border-color:var(--cyan);color:var(--cyan)}
 .miclang{background:none;border:1px solid var(--line2);border-radius:9px;padding:5px 6px;color:var(--dim)}
 .miclang[hidden]{display:none}
 .thumbs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
@@ -199,6 +200,8 @@ canvas{width:100%;height:56px;display:block}
             <option value="" data-i18n="mic.auto">otomatis</option><option value="id">Indonesia</option><option value="en">English</option>
           </select>
           <button class="attach mic" id="asst" data-i18n-title="asst.t" data-i18n-aria="asst.a" title="Asisten suara: bicara, dijawab dengan suara (STT → LLM → TTS)" aria-label="Asisten suara" hidden>🗣 asisten</button>
+          <button class="attach" id="ttsAuto" data-i18n-title="tts.autoT" aria-pressed="false" hidden>🔊</button>
+          <select class="miclang" id="ttsVoice" data-i18n-title="tts.voice" data-i18n-aria="tts.voice" hidden><option value="" data-i18n="tts.voiceDef">suara bawaan</option></select>
           <span class="hint" id="hint" data-i18n="in.hint">⌘K percakapan baru · Esc hentikan</span>
           <button class="send" id="send" disabled>Kirim</button>
         </div>
@@ -337,6 +340,9 @@ const I18N = {
     "svc.budget": "anggaran memori {b}", "svc.none": "Hanya chat. Tambahkan --asr-model dan --tts-model untuk suara.",
     "svc.done": "{s}: {a}", "svc.fail": "{s}: {e}", "svc.working": "…",
     "up.h": "j", "up.m": "m", "up.s": "d",
+    "tts.auto": "🔊 otomatis", "tts.autoT": "Bacakan setiap jawaban otomatis, per kalimat selagi ditulis (text-to-speech)",
+    "tts.voice": "Suara text-to-speech", "tts.voiceDef": "suara bawaan", "msg.speak": "🔊 baca", "msg.speakStop": "■ diam",
+    "tts.fail": "Text-to-speech: {e}", "tts.onT": "Jawaban akan dibacakan", "tts.offT": "Pembacaan otomatis mati",
   },
   en: {
     "nav.chats": "Conversations", "nav.settings": "Settings",
@@ -387,6 +393,9 @@ const I18N = {
     "svc.budget": "memory budget {b}", "svc.none": "Chat only. Add --asr-model and --tts-model for voice.",
     "svc.done": "{s}: {a}", "svc.fail": "{s}: {e}", "svc.working": "…",
     "up.h": "h", "up.m": "m", "up.s": "s",
+    "tts.auto": "🔊 auto", "tts.autoT": "Read every answer aloud, sentence by sentence while it is written (text-to-speech)",
+    "tts.voice": "Text-to-speech voice", "tts.voiceDef": "default voice", "msg.speak": "🔊 read", "msg.speakStop": "■ quiet",
+    "tts.fail": "Text-to-speech: {e}", "tts.onT": "Answers will be read aloud", "tts.offT": "Reading aloud is off",
   },
 };
 let lang = store.get("lang", "id");
@@ -510,6 +519,7 @@ async function refreshHealth() {
     $("kUp").textContent = fmtUp(health.uptime_sec);
     $("mic").hidden = $("micLang").hidden = !health.asr_model;
     $("asst").hidden = !(health.asr_model && health.tts_model);
+    $("ttsAuto").hidden = $("ttsVoice").hidden = !health.tts_model;
     const sel = $("model");
     if (health.active_model && sel.value !== health.active_model && !busy && document.activeElement !== sel) {
       if (![...sel.options].some((o) => o.value === health.active_model)) sel.add(new Option(health.active_model, health.active_model));
@@ -594,7 +604,7 @@ function msgEl(m, idx) {
     }
     bub.appendChild(document.createTextNode(m.content));
   } else {
-    el.innerHTML = `<div class="av">AI</div><div class="body"><div class="bubble">${botHtml(m, false)}</div>${statChips(m.stats, m.ttft)}<div class="actions"><button data-act="copy">${t("msg.copy")}</button><button data-act="regen">${t("msg.regen")}</button></div></div>`;
+    el.innerHTML = `<div class="av">AI</div><div class="body"><div class="bubble">${botHtml(m, false)}</div>${statChips(m.stats, m.ttft)}<div class="actions"><button data-act="copy">${t("msg.copy")}</button><button data-act="regen">${t("msg.regen")}</button>${health?.tts_model && m.content ? `<button data-act="speak">${t("msg.speak")}</button>` : ""}</div></div>`;
   }
   return el;
 }
@@ -690,6 +700,20 @@ async function generate() {
   setBusy(true);
   controller = new AbortController();
   const t0 = performance.now(); let ttft = null, stats = null, raf = 0;
+  const speak = tts.on && !!health?.tts_model; let spoken = 0;
+  if (speak) ttsStop();
+  const speakReady = (final) => {   // kalimat utuh yang sudah ditulis → antrean TTS (blok kode tidak dibacakan)
+    if (!speak) return;
+    const ans = splitThink(bot.content).answer;
+    if (final) { ttsSay(ans.slice(spoken)); spoken = ans.length; return; }
+    const re = /[.!?…]+["')\]»”’]*\s/g; re.lastIndex = spoken; let m;
+    while ((m = re.exec(ans))) {
+      const end = m.index + m[0].length;
+      if (end - spoken < 12) continue;
+      if (((ans.slice(0, end).match(/```/g) || []).length) % 2) continue;   // masih di dalam blok kode
+      ttsSay(ans.slice(spoken, end)); spoken = end;
+    }
+  };
   const paint = () => { raf = 0; bubble.innerHTML = botHtml(bot, true); const near = log.scrollHeight - log.scrollTop - log.clientHeight < 140; if (near) log.scrollTop = log.scrollHeight; };
   try {
     const body = {
@@ -716,15 +740,16 @@ async function generate() {
         let obj; try { obj = JSON.parse(data); } catch { continue; }
         if (obj.error) throw new Error(obj.error.message || String(obj.error));
         const ch = obj.choices?.[0];
-        if (ch?.delta?.content) { if (ttft === null) ttft = performance.now() - t0; bot.content += ch.delta.content; if (!raf) raf = requestAnimationFrame(paint); }
+        if (ch?.delta?.content) { if (ttft === null) ttft = performance.now() - t0; bot.content += ch.delta.content; if (!raf) raf = requestAnimationFrame(paint); speakReady(false); }
         if (obj.bihaba_stats) stats = Object.assign({}, obj.bihaba_stats, { model: obj.model });
       }
     }
   } catch (e) {
-    if (e.name === "AbortError") { if (!bot.content) bot.error = t("msg.stopped"); }
+    if (e.name === "AbortError") { if (!bot.content) bot.error = t("msg.stopped"); if (speak) ttsStop(); }
     else { bot.error = e.message.includes("Failed to fetch") ? t("msg.noServer") : e.message; }
   } finally {
     if (raf) cancelAnimationFrame(raf);
+    if (speak && !bot.error && controller && !controller.signal.aborted) speakReady(true);
     bot.stats = stats; bot.ttft = ttft;
     if (isUntitled(c)) { const u = c.messages.find((m) => m.role === "user"); if (u) { c.title = (u.content || "🖼 " + t("msg.img")).slice(0, 48); c.untitled = false; } }
     saveChats(); setBusy(false); controller = null;
@@ -772,6 +797,7 @@ function updateAttach() {
 }
 function send() {
   if (busy) { controller?.abort(); return; }
+  if (tts.on) ttsCtx();   // AudioContext harus dibuat dari gestur pengguna
   const text = $("input").value.trim(); if (!text && !pendingImgs.length) return;
   if (!current()) newChat();
   const m = { role: "user", content: text };
@@ -947,6 +973,7 @@ $("newChat").onclick = () => { if (!busy) newChat(); };
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); if (!busy) newChat(); }
   if (e.key === "Escape" && busy) controller?.abort();
+  if (e.key === "Escape") ttsStop();
 });
 $("log").addEventListener("click", async (e) => {
   const b = e.target.closest("button"); if (!b) return;
@@ -956,6 +983,7 @@ $("log").addEventListener("click", async (e) => {
   const c = current(), idx = Number(msg.dataset.idx), m = c.messages[idx];
   if (b.dataset.act === "copy") { await navigator.clipboard.writeText(m.role === "assistant" ? splitThink(m.content).answer.trim() : m.content); toast(t("msg.copied")); }
   if (b.dataset.act === "regen") { c.messages = c.messages.slice(0, idx); saveChats(); generate(); }
+  if (b.dataset.act === "speak") { const was = tts.playing; ttsStop(); if (!was) { ttsCtx(); ttsSay(splitThink(m.content || "").answer); } }
   if (b.dataset.act === "edit") { $("input").value = m.content; pendingImgs = m.images ? [...m.images] : []; renderThumbs(); c.messages = c.messages.slice(0, idx); saveChats(); renderLog(); autosize(); $("input").focus(); }
 });
 $("model").onchange = async () => {
@@ -1010,6 +1038,73 @@ $("importFile").onchange = async (e) => {
   e.target.value = "";
 };
 
+// ───────────────────────── bacakan jawaban (POST /v1/audio/speech, streaming PCM) ─────────────────────────
+// Antrean kalimat → satu permintaan streaming per kalimat; potongan PCM diputar bersambung tanpa jeda. Permintaan
+// berikutnya diunduh sementara kalimat sebelumnya masih diputar. ttsStop() membatalkan unduhan dan audio.
+const tts = { on: store.get("ttsAuto", false), q: [], playing: false, ctx: null, t: 0, srcs: [], abort: null, gen: 0, voices: false };
+function ttsCtx() { if (!tts.ctx) tts.ctx = new AudioContext(); if (tts.ctx.state === "suspended") tts.ctx.resume(); return tts.ctx; }
+function ttsLang() { return $("micLang").value || (lang === "en" ? "en" : "id"); }
+function ttsClean(x) {
+  return x.replace(/```[\s\S]*?```/g, " ").replace(/<think>[\s\S]*?<\/think>/g, " ").replace(/^\s{0,3}#{1,6}\s*/gm, "")
+    .replace(/^\s*[-*•]\s+/gm, "").replace(/[*`|]/g, "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/\s+/g, " ").trim();
+}
+function ttsStop() {
+  tts.gen++; tts.q = [];
+  if (tts.abort) { try { tts.abort.abort(); } catch (_) {} tts.abort = null; }
+  tts.srcs.forEach((x) => { try { x.stop(); } catch (_) {} }); tts.srcs = [];
+  if (tts.ctx) tts.t = tts.ctx.currentTime;
+  tts.playing = false;
+}
+function ttsPlayPcm(buf, sr) {
+  const ctx = ttsCtx(), pcm = new Int16Array(buf), f = new Float32Array(pcm.length);
+  for (let i = 0; i < pcm.length; i++) f[i] = pcm[i] / 32768;
+  const b = ctx.createBuffer(1, f.length, sr); b.copyToChannel(f, 0);
+  const src = ctx.createBufferSource(); src.buffer = b; src.connect(ctx.destination);
+  const at = Math.max(ctx.currentTime + 0.03, tts.t); src.start(at); tts.t = at + b.duration;
+  tts.srcs.push(src); src.onended = () => { tts.srcs = tts.srcs.filter((x) => x !== src); };
+}
+async function ttsFetch(text, g) {
+  const ctrl = new AbortController(); tts.abort = ctrl;
+  try {
+    const { base } = conn();
+    const r = await fetch(base + "/v1/audio/speech", { method: "POST", headers: headers(true), signal: ctrl.signal,
+      body: JSON.stringify({ input: text, voice: $("ttsVoice").value || undefined, language: ttsLang(), stream: true, response_format: "pcm" }) });
+    if (!r.ok || !r.body) { const j = await r.json().catch(() => ({})); throw new Error(j?.error?.message || `HTTP ${r.status}`); }
+    const sr = Number(r.headers.get("X-Bihaba-Sample-Rate")) || 24000;
+    const rd = r.body.getReader(); let rest = new Uint8Array(0);
+    while (true) {
+      const { value, done } = await rd.read();
+      if (done || g !== tts.gen) break;
+      const buf = new Uint8Array(rest.length + value.length); buf.set(rest); buf.set(value, rest.length);
+      const n = buf.length & ~1;
+      if (n) ttsPlayPcm(buf.slice(0, n).buffer, sr);
+      rest = buf.slice(n);
+    }
+  } catch (e) { if (e.name !== "AbortError") toast(t("tts.fail", { e: e.message })); }
+  if (tts.abort === ctrl) tts.abort = null;
+}
+async function ttsPump() {
+  if (tts.playing) return;
+  tts.playing = true; const g = tts.gen;
+  while (tts.q.length && g === tts.gen) await ttsFetch(tts.q.shift(), g);
+  if (g === tts.gen) tts.playing = false;
+}
+function ttsSay(text) { const c = ttsClean(text || ""); if (!c) return; tts.q.push(c); ttsPump(); }
+async function ttsLoadVoices() {
+  if (tts.voices) return;
+  try {
+    const j = await api("/v1/audio/voices"); tts.voices = true;
+    const sel = $("ttsVoice"), cur = store.get("ttsVoice", "");
+    for (const v of j.data || []) sel.add(new Option(v.id + (v.locale && v.locale !== "multi" ? " · " + v.locale : ""), v.id));
+    sel.value = [...sel.options].some((o) => o.value === cur) ? cur : "";
+  } catch (e) { toast(t("tts.fail", { e: e.message })); }
+}
+function ttsAutoRender() { const b = $("ttsAuto"); b.textContent = t("tts.auto"); b.classList.toggle("on", tts.on); b.setAttribute("aria-pressed", String(tts.on)); }
+$("ttsAuto").onclick = () => { tts.on = !tts.on; store.set("ttsAuto", tts.on); ttsAutoRender(); if (tts.on) { ttsCtx(); ttsLoadVoices(); } else ttsStop(); toast(tts.on ? t("tts.onT") : t("tts.offT")); };
+$("ttsVoice").addEventListener("mousedown", ttsLoadVoices);
+$("ttsVoice").addEventListener("focus", ttsLoadVoices);
+$("ttsVoice").onchange = () => store.set("ttsVoice", $("ttsVoice").value);
+
 // ───────────────────────── layanan (GET/POST /v1/services) ─────────────────────────
 // Slot chat (selalu dimuat), stt, tts: status, model, ukuran, waktu menganggur, dan tombol muat / lepas.
 const fmtGB = (b) => b ? (b / 2 ** 30).toFixed(1) + " GB" : "—";
@@ -1048,6 +1143,7 @@ $("svcList").addEventListener("click", async (e) => {
 
 // ───────────────────────── bahasa ─────────────────────────
 function relabelButtons() {
+  ttsAutoRender();
   if (!live.ws) $("mic").textContent = t("mic.btn");
   if (!asst.ws) $("asst").textContent = t("asst.btn");
   setBusy(busy);

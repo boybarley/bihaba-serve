@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Web Console: answers read aloud (no microphone needed)
+- With `--tts-model`, every answer gets a **🔊 read** button. Pressing it again stops.
+- The **🔊 auto** switch in the composer reads each new answer sentence by sentence while it is still being written. A sentence is sent to `/v1/audio/speech` (streaming PCM) once it ends with punctuation followed by a space. Fragments under 12 characters wait for more text. Code blocks are skipped, and the text is stripped of markdown and `<think>`.
+- Each sentence's audio is fetched while the previous one plays, and the PCM pieces are scheduled back to back on one AudioContext, so there are no gaps. Stop, Esc or a new question cancels the downloads and the audio.
+- A voice picker lists `/v1/audio/voices`. It is loaded only when opened, so the TTS slot is not loaded just by opening the page. The language is the dictation language if one is chosen, otherwise the interface language. The switch and the voice are remembered.
+
 ### Web Console: Services panel and English interface
 - **Services panel.** Shows each slot from `GET /v1/services`: chat, speech-to-text and text-to-speech, with its model, a loaded/unloaded dot, size, idle time, automatic-unload time, open live sessions and the TTS family. The optional slots have a load/unload button (`POST /v1/services`); the memory budget is shown in the header. It refreshes with the health check every 5 s. With chat only, it explains how to add voice.
 - **Indonesian by default, English on request.** An ID / EN button in the header switches every interface string: buttons, labels, placeholders, tooltips, ARIA labels, status, toasts, the starter prompts, the sampling labels and the export header. The choice is stored in the browser. All strings live in one `I18N` dictionary (138 keys, the same set in both languages, checked), so adding a language means adding one block. Conversations still titled "Percakapan baru" are treated as untitled and shown in the current language. Error messages that come from the server stay in the server's language.
