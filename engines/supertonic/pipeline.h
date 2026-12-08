@@ -83,7 +83,7 @@ struct StPipeline {
         if (L < 1) L = 1;
         const long long wli = (long long)(d * float(SR));
         const long long lv = (wli + CHUNK - 1) / CHUNK;
-        std::vector<float> mask(size_t(L));
+        std::vector<float> mask(static_cast<size_t>(L));
         for (int t = 0; t < L; ++t) mask[size_t(t)] = t < lv ? 1.0f : 0.0f;
         if (lv < 1) mask[0] = 1.0f;
         std::mt19937_64 rng(seed);
