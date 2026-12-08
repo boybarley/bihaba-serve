@@ -170,9 +170,94 @@ class SupertonicOnnxBackend(TtsBackend):
                 p.kill()
 
 
+class SupertonicMetalBackend(TtsBackend):
+    """Supertonic 3 native: engine `bihaba-supertonic --serve` (Metal + Accelerate, tanpa Python/onnxruntime).
+    Praproses & pemotongan teks di sini (supertonic_text, port kode SDK); engine menerima id karakter dan mengembalikan
+    PCM16 per potongan; potongan disambung dengan jeda 0.3 s seperti SDK."""
+    name = "supertonic"
+    family = "flow-matching (Metal native)"
+    sample_rate = 44100
+
+    def __init__(self, model_dir: Path, cmd: list[str] | None = None, env: dict | None = None, steps: int | None = None):
+        from .supertonic_text import Indexer, LANGUAGES
+        self.model_dir = model_dir
+        self.indexer = Indexer(model_dir / "onnx" / "unicode_indexer.json")
+        self.languages = [x for x in LANGUAGES if x != "na"]
+        self.steps = int(steps or os.environ.get("BIHABA_TTS_STEPS") or 8)
+        if cmd is None:
+            from .daemon import engine_env, find_engine_binary
+            try:
+                bin_path = find_engine_binary("supertonic", Path(__file__).resolve().parents[2])
+            except FileNotFoundError as e:
+                raise TtsError(f"{e} (`make supertonic`)")
+            cmd, env = [str(bin_path), "--serve", str(model_dir)], engine_env(bin_path)
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     text=True, bufsize=1, env=env)
+        first = self.proc.stdout.readline()
+        try:
+            meta = json.loads(first)
+        except ValueError:
+            meta = {}
+        if not meta.get("ready"):
+            err = meta.get("error") or (self.proc.stderr.read()[-800:] if self.proc.poll() is not None else first)
+            self.close()
+            raise TtsError(f"engine Supertonic gagal start: {str(err).strip()}")
+        self.sample_rate = int(meta.get("sample_rate") or 44100)
+        self._voices = [{"id": v, "language": "multi", "locale": "multi"} for v in meta.get("voices", [])]
+        self.load_ms = meta.get("load_ms")
+
+    def voices(self) -> list[dict]:
+        return self._voices
+
+    def synthesize(self, text, voice=None, language=None, speed=1.0):
+        from .supertonic_text import SILENCE_S, text_to_chunks
+        if self.proc.poll() is not None:
+            raise TtsError("engine Supertonic berhenti")
+        lang = (language or "na").lower()[:2]
+        if lang not in self.languages and lang != "na":
+            raise TtsError(f"bahasa {lang!r} tidak didukung Supertonic 3")
+        if not 0.7 <= float(speed) <= 2.0:
+            raise TtsError("speed Supertonic harus 0.7–2.0")
+        try:
+            chunks = text_to_chunks(text, lang, self.indexer)
+        except ValueError as e:
+            raise TtsError(str(e))
+        silence = b"\x00\x00" * int(SILENCE_S * self.sample_rate)
+        parts = []
+        with tempfile.TemporaryDirectory(prefix="bihaba-tts-") as td:
+            out = Path(td) / "out.pcm"
+            for i, ids in enumerate(chunks):
+                self.proc.stdin.write(json.dumps({"ids": ids, "voice": voice, "speed": float(speed), "steps": self.steps,
+                                                  "out": str(out)}) + "\n")
+                self.proc.stdin.flush()
+                line = self.proc.stdout.readline()
+                if not line:
+                    raise TtsError("engine Supertonic berhenti di tengah sintesis")
+                r = json.loads(line)
+                if not r.get("ok"):
+                    raise TtsError(r.get("error") or "sintesis gagal")
+                if i:
+                    parts.append(silence)
+                parts.append(out.read_bytes())
+        return b"".join(parts)
+
+    def close(self) -> None:
+        p = getattr(self, "proc", None)
+        if p and p.poll() is None:
+            try:
+                p.stdin.close(); p.terminate(); p.wait(timeout=3)
+            except Exception:
+                p.kill()
+
+
 def detect_tts_family(p: Path) -> str | None:
     """Keluarga model TTS dari isi folder (adapter dipilih otomatis)."""
     if (p / "onnx" / "vector_estimator.onnx").exists() and (p / "onnx" / "vocoder.onnx").exists():
+        # bobot hasil scripts/supertonic_konversi.py → engine Metal native; BIHABA_TTS_BACKEND=onnx memaksa jalur lama
+        native = all((p / "bihaba" / f"{m}.safetensors").exists()
+                     for m in ("text_encoder", "duration_predictor", "vector_estimator", "vocoder"))
+        if native and os.environ.get("BIHABA_TTS_BACKEND", "").lower() != "onnx":
+            return "supertonic-metal"
         return "supertonic-onnx"
     return None
 
@@ -184,6 +269,8 @@ def make_backend(spec: str, python: str | None = None) -> TtsBackend:
     p = Path(spec).expanduser()
     if p.is_dir():
         fam = detect_tts_family(p)
+        if fam == "supertonic-metal":
+            return SupertonicMetalBackend(p)
         if fam == "supertonic-onnx":
             return SupertonicOnnxBackend(p, python)
         raise TtsError(f"{p.name}: keluarga model TTS ini belum punya adapter (tersedia: system, Supertonic 3)")

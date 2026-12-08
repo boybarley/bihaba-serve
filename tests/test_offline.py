@@ -1030,3 +1030,109 @@ class TestSupertonicWorker(unittest.TestCase):
             p.stdin.flush()
             self.assertFalse(json.loads(p.stdout.readline())["ok"])
             p.stdin.close(); p.wait(timeout=5)
+
+
+# ─── Supertonic native: praproses teks (port SDK) & adapter engine (engine palsu, protokol NDJSON) ─────────────
+class TestSupertonicText(unittest.TestCase):
+    def test_preprocess(self):
+        from bihaba_serve.supertonic_text import preprocess
+        self.assertEqual(preprocess("Halo   dunia", "id"), "<id>Halo dunia.</id>")
+        self.assertEqual(preprocess("Hello , world !", "en"), "<en>Hello, world!</en>")
+        self.assertEqual(preprocess("“kutip”", "id"), '<id>"kutip"</id>')
+        self.assertEqual(preprocess("Hai \U0001f600", "id"), "<id>Hai.</id>")
+        self.assertEqual(preprocess("café a—b", None), "café a-b.")
+        self.assertEqual(preprocess("kirim @ kantor", "en"), "<en>kirim at kantor.</en>")
+        with self.assertRaises(ValueError):
+            preprocess("x", "xx")
+
+    def test_chunk(self):
+        from bihaba_serve.supertonic_text import chunk_text
+        self.assertEqual(chunk_text("Kalimat satu. Kalimat dua.", 15), ["Kalimat satu.", "Kalimat dua."])
+        self.assertEqual(chunk_text("Dr. Budi datang. Ya.", 300), ["Dr. Budi datang. Ya."])
+        self.assertEqual(chunk_text("Dr. Budi datang. Ya.", 12), ["Dr. Budi datang.", "Ya."])
+        self.assertEqual(chunk_text("Satu.\n\n  Dua.", 300), ["Satu.", "Dua."])
+
+    def test_indexer(self):
+        from bihaba_serve.supertonic_text import Indexer, text_to_chunks
+        with tempfile.TemporaryDirectory() as td:
+            idx = [-1] * 128
+            for i, ch in enumerate("<>/aidhol. "):
+                idx[ord(ch)] = i + 1
+            p = Path(td, "u.json"); p.write_text(json.dumps(idx))
+            ix = Indexer(p)
+            self.assertEqual(text_to_chunks("halo", "id", ix), [[ix.idx[ord(c)] for c in "<id>halo.</id>"]])
+            with self.assertRaises(ValueError):
+                ix.ids("halo!")
+            with self.assertRaises(ValueError):
+                text_to_chunks("  ", "id", ix)
+
+
+FAKE_ST_ENGINE = r'''
+import json, sys
+print(json.dumps({"ready": True, "voices": ["F1", "M1"], "sample_rate": 44100, "load_ms": 5}), flush=True)
+for line in sys.stdin:
+    r = json.loads(line)
+    if r.get("voice") not in (None, "F1", "M1"):
+        print(json.dumps({"ok": False, "error": "suara tidak ada"}), flush=True); continue
+    n = len(r["ids"]) * 10
+    open(r["out"], "wb").write(b"\x01\x00" * n)
+    print(json.dumps({"ok": True, "samples": n, "sample_rate": 44100, "dur": n / 44100, "ms": 1.0}), flush=True)
+'''
+
+
+class TestSupertonicMetalAdapter(unittest.TestCase):
+    def _model(self, td):
+        m = Path(td, "m"); (m / "onnx").mkdir(parents=True)
+        idx = [-1] * 128
+        for i, ch in enumerate("<>/aidhoklsmt.,! "):
+            idx[ord(ch)] = i + 1
+        (m / "onnx" / "unicode_indexer.json").write_text(json.dumps(idx))
+        eng = Path(td, "eng.py"); eng.write_text(FAKE_ST_ENGINE)
+        return m, [sys.executable, str(eng)]
+
+    def test_protocol_chunks_silence(self):
+        from bihaba_serve.tts import SupertonicMetalBackend, TtsError
+        with tempfile.TemporaryDirectory() as td:
+            m, cmd = self._model(td)
+            be = SupertonicMetalBackend(m, cmd=cmd)
+            try:
+                self.assertEqual([v["id"] for v in be.voices()], ["F1", "M1"])
+                pcm = be.synthesize("halo", "M1", "id", 1.0)
+                self.assertEqual(len(pcm), len("<id>halo.</id>") * 10 * 2)
+                pcm2 = be.synthesize("halo.\n\nkamis.", None, "id", 1.0)   # 2 potongan + jeda 0.3 s
+                n = (len("<id>halo.</id>") + len("<id>kamis.</id>")) * 10 + int(0.3 * 44100)
+                self.assertEqual(len(pcm2), n * 2)
+                with self.assertRaises(TtsError):
+                    be.synthesize("halo", "ZZ", "id", 1.0)
+                with self.assertRaises(TtsError):
+                    be.synthesize("halo", None, "id", 3.0)
+                with self.assertRaises(TtsError):
+                    be.synthesize("halo?", None, "id", 1.0)   # '?' tidak ada di indexer palsu
+            finally:
+                be.close()
+
+    def test_detect_family(self):
+        from bihaba_serve.tts import detect_tts_family
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "onnx").mkdir()
+            for f in ("vector_estimator.onnx", "vocoder.onnx"):
+                (p / "onnx" / f).write_bytes(b"")
+            self.assertEqual(detect_tts_family(p), "supertonic-onnx")
+            (p / "bihaba").mkdir()
+            for f in ("text_encoder", "duration_predictor", "vector_estimator", "vocoder"):
+                (p / "bihaba" / f"{f}.safetensors").write_bytes(b"")
+            self.assertEqual(detect_tts_family(p), "supertonic-metal")
+            old = os.environ.get("BIHABA_TTS_BACKEND")
+            os.environ["BIHABA_TTS_BACKEND"] = "onnx"
+            try:
+                self.assertEqual(detect_tts_family(p), "supertonic-onnx")
+            finally:
+                if old is None:
+                    os.environ.pop("BIHABA_TTS_BACKEND", None)
+                else:
+                    os.environ["BIHABA_TTS_BACKEND"] = old
+
+
+if __name__ == "__main__":
+    unittest.main()

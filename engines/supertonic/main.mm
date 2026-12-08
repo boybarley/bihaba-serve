@@ -12,6 +12,8 @@
 #include "vocoder.h"
 #include "vector_estimator.h"
 #include "text_modules.h"
+#include "pipeline.h"
+#include <iostream>
 
 static bool write_wav16(const std::string& path, const std::vector<float>& x, int sr) {
     FILE* f = fopen(path.c_str(), "wb");
@@ -195,17 +197,81 @@ static int text_test(const std::string& dir) {
     return 0;
 }
 
+
+// ─── daemon: NDJSON lewat stdin/stdout (dipakai adapter supertonic-metal di python/bihaba_serve/tts.py) ─────────
+//   ← {"ready": true, "voices": [...], "sample_rate": 44100, "load_ms": …}
+//   → {"ids": [..], "voice": "F1", "speed": 1.05, "steps": 8, "seed": 123 (opsional), "out": "/tmp/x.pcm"}
+//   ← {"ok": true, "samples": N, "dur": s, "ms": …}  (PCM16 mono 44.1 kHz mentah ditulis ke "out")
+//   ← {"ok": false, "error": "…"}
+static void emit_json(NSDictionary* d) {
+    NSData* j = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+    if (!j) j = [@"{\"ok\":false,\"error\":\"json\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    fwrite([j bytes], 1, [j length], stdout); fputc('\n', stdout); fflush(stdout);
+}
+
+static int serve(const std::string& model_dir, const std::string& weights_dir) {
+    StPipeline p;
+    if (!p.load(model_dir, weights_dir)) {
+        emit_json(@{@"ready": @NO, @"error": [NSString stringWithUTF8String:p.err.c_str()]});
+        return 1;
+    }
+    NSMutableArray* vs = [NSMutableArray new];
+    for (auto& kv : p.voices) [vs addObject:[NSString stringWithUTF8String:kv.first.c_str()]];
+    emit_json(@{@"ready": @YES, @"voices": vs, @"sample_rate": @(StPipeline::SR), @"load_ms": @(std::round(p.load_ms))});
+    std::random_device rd;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        @autoreleasepool {
+            if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+            NSData* d = [NSData dataWithBytes:line.data() length:line.size()];
+            NSDictionary* r = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+            auto fail = [&](const std::string& m) { emit_json(@{@"ok": @NO, @"error": [NSString stringWithUTF8String:m.c_str()]}); };
+            if (![r isKindOfClass:[NSDictionary class]] || ![r[@"ids"] isKindOfClass:[NSArray class]] || ![r[@"out"] isKindOfClass:[NSString class]]) {
+                fail("permintaan harus berisi ids (array) dan out (path)"); continue;
+            }
+            std::vector<int> ids;
+            for (id x in (NSArray*)r[@"ids"]) ids.push_back([x intValue]);
+            std::string voice = [r[@"voice"] isKindOfClass:[NSString class]] ? [r[@"voice"] UTF8String] : "";
+            if (voice.empty()) voice = p.voices.count("F1") ? "F1" : p.voices.begin()->first;
+            auto it = p.voices.find(voice);
+            if (it == p.voices.end()) { fail("suara '" + voice + "' tidak ada"); continue; }
+            const float speed = [r[@"speed"] isKindOfClass:[NSNumber class]] ? [r[@"speed"] floatValue] : 1.05f;
+            const int steps = [r[@"steps"] isKindOfClass:[NSNumber class]] ? [r[@"steps"] intValue] : 8;
+            const uint64_t seed = [r[@"seed"] isKindOfClass:[NSNumber class]] ? uint64_t([r[@"seed"] unsignedLongLongValue])
+                                                                              : (uint64_t(rd()) << 32) ^ uint64_t(rd());
+            std::vector<float> wav; StPipeline::Stats st;
+            if (!p.synth(ids, it->second, speed, steps, seed, wav, st)) { fail(p.err); continue; }
+            std::vector<int16_t> pcm(wav.size());
+            for (size_t i = 0; i < wav.size(); ++i) pcm[i] = int16_t(std::max(-1.0f, std::min(1.0f, wav[i])) * 32767.0f);
+            FILE* f = fopen([r[@"out"] UTF8String], "wb");
+            if (!f || fwrite(pcm.data(), 2, pcm.size(), f) != pcm.size()) { if (f) fclose(f); fail("gagal menulis keluaran"); continue; }
+            fclose(f);
+            emit_json(@{@"ok": @YES, @"samples": @(pcm.size()), @"sample_rate": @(StPipeline::SR), @"dur": @(st.dur), @"latent": @(st.L),
+                        @"ms": @(std::round(st.ms * 10) / 10), @"te_ms": @(std::round(st.te_ms * 10) / 10),
+                        @"ve_ms": @(std::round(st.ve_ms * 10) / 10), @"voc_ms": @(std::round(st.voc_ms * 10) / 10)});
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
-        std::string vt, ve, tt, wav, mode = "both";
+        std::string vt, ve, tt, sv, wdir, wav, mode = "both";
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--vocoder-test" && i + 1 < argc) vt = argv[++i];
             else if (a == "--ve-test" && i + 1 < argc) ve = argv[++i];
             else if (a == "--text-test" && i + 1 < argc) tt = argv[++i];
+            else if (a == "--serve" && i + 1 < argc) sv = argv[++i];
+            else if (a == "--weights" && i + 1 < argc) wdir = argv[++i];
             else if (a == "--wav" && i + 1 < argc) wav = argv[++i];
             else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
-            else { fprintf(stderr, "argumen tidak dikenal: %s\n", a.c_str()); vt.clear(); ve.clear(); tt.clear(); break; }
+            else { fprintf(stderr, "argumen tidak dikenal: %s\n", a.c_str()); vt.clear(); ve.clear(); tt.clear(); sv.clear(); break; }
+        }
+        auto home = [](std::string& x) { if (!x.empty() && x[0] == '~') if (const char* h = getenv("HOME")) x = std::string(h) + x.substr(1); };
+        if (!sv.empty()) {
+            home(sv); home(wdir);
+            return serve(sv, wdir.empty() ? sv + "/bihaba" : wdir);
         }
         if (!tt.empty()) {
             if (tt[0] == '~') if (const char* h = getenv("HOME")) tt = std::string(h) + tt.substr(1);
@@ -219,6 +285,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "pakai: bihaba-supertonic --vocoder-test DIR_ACUAN [--mode half|f32|both] [--wav keluar.wav]\n"
                             "       bihaba-supertonic --ve-test DIR_ACUAN [--wav keluar.wav]\n"
                             "       bihaba-supertonic --text-test DIR_ACUAN\n"
+                            "       bihaba-supertonic --serve DIR_MODEL [--weights DIR_BOBOT]   (daemon NDJSON; bobot bawaan DIR_MODEL/bihaba)\n"
                             "  DIR_ACUAN = keluaran scripts/supertonic_ekstrak.py (vocoder.safetensors, ref/vocoder_0.npz)\n");
             return 2;
         }
