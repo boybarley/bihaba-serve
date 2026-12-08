@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import __version__
-from .daemon import ModelPool
+from .daemon import ModelPool, system_ram_bytes
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_AUDIO_BYTES = 200 * 1024 * 1024   # /v1/audio/transcriptions (multipart)
@@ -62,12 +62,42 @@ def _state_file(state_dir: str | None, name: str | None) -> tuple[str | None, st
 
 def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None,
                cors_origin: str | None = None, state_dir: str | None = None) -> None:
+    from .metrics import Metrics, engine_processes
+    metrics = Metrics()
+    pool.metrics = metrics
+    MX_SKIP = {"/v1/metrics", "/v1/services", "/v1/models", "/v1/audio/voices"}   # polling UI: tidak dihitung
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True   # SSE berisi tulisan kecil: tanpa ini token tertahan & stream tersendat
 
         def log_message(self, fmt, *args):
             pass
+
+        def send_response(self, code, message=None):
+            self._mx_status = code
+            super().send_response(code, message)
+
+        def _mx_run(self, fn):
+            """Catat request /v1/* (kecuali polling UI) ke metrik: status, durasi, + info model dari handler."""
+            path = self.path.split("?", 1)[0]
+            if not path.startswith("/v1/") or path in MX_SKIP:
+                return fn()
+            tok = metrics.begin(self.command, path)
+            self._mx_status, self._mx = 0, {}
+            try:
+                return fn()
+            except Exception:
+                self._mx_status = self._mx_status or 500
+                raise
+            finally:
+                metrics.end(tok, self._mx_status, **self._mx)
+
+        def do_GET(self):
+            self._mx_run(self._do_GET)
+
+        def do_POST(self):
+            self._mx_run(self._do_POST)
 
         def _send_cors(self):
             if cors_origin:
@@ -152,7 +182,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             else:
                 serve_live(WsConn(self.rfile, self.wfile), asr)
 
-        def do_GET(self):
+        def _do_GET(self):
             if self.path.split("?", 1)[0] == "/v1/audio/live":
                 self._live()
                 return
@@ -206,6 +236,17 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     return
                 self._send_json(200, {"object": "list", "model": tts.name, "family": tts.backend.family,
                                       "sample_rate": tts.backend.sample_rate, "data": tts.backend.voices()})
+                return
+            if self.path == "/v1/metrics":
+                out = metrics.summary()
+                out["version"] = __version__
+                out["system"] = {"ram_total_bytes": system_ram_bytes(), "mem_budget_bytes": getattr(pool, "mem_budget", 0),
+                                 "processes": engine_processes(pool)}
+                out["access"] = {"host": host, "port": port, "api_key": bool(api_key), "cors": cors_origin or None,
+                                 "exposed": host not in ("127.0.0.1", "localhost", "::1")}
+                out["models"] = {"chat": pool.active.model_name if getattr(pool, "active", None) else None,
+                                 "catalog": list(getattr(pool, "catalog", {}) or {})}
+                self._send_json(200, out)
                 return
             if self.path == "/v1/services":
                 svc = pool.services() if hasattr(pool, "services") else []
@@ -329,6 +370,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 return
             sr = tts.backend.sample_rate
             first_ms = round((time.perf_counter() - t0) * 1000, 1)
+            self._mx = {"model": tts.name, "ttft_ms": first_ms}
             pool.total_requests += 1
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream" if sse else ("audio/wav" if fmt == "wav" else "audio/pcm"))
@@ -371,7 +413,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             finally:
                 gen.close()
 
-        def do_POST(self):
+        def _do_POST(self):
             if not self._authorized():
                 return
             if self.path == "/v1/audio/transcriptions":
@@ -501,8 +543,15 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     self.end_headers()
                     self.close_connection = True
                     gen = daemon.stream_tokens(messages, **gen_kw)
+                    t_req = time.monotonic()
+                    self._mx = {"model": daemon.model_name}
                     try:
                         for ev in gen:
+                            if "delta" in ev and "ttft_ms" not in self._mx:
+                                self._mx["ttft_ms"] = (time.monotonic() - t_req) * 1000.0
+                            if "stats" in ev:
+                                st_ = ev["stats"]
+                                self._mx.update(tokens_in=st_.get("prompt_tokens"), tokens_out=st_.get("tokens"), tps=st_.get("tps"))
                             if "delta" in ev:
                                 chunk = {"id": cid, "object": "chat.completion.chunk", "created": created,
                                          "model": daemon.model_name,
@@ -528,8 +577,12 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                         gen.close()
                 else:
                     parts, st, err = [], {}, None
+                    t_req = time.monotonic()
+                    self._mx = {"model": daemon.model_name}
                     for ev in daemon.stream_tokens(messages, **gen_kw):
                         if "delta" in ev:
+                            if "ttft_ms" not in self._mx:
+                                self._mx["ttft_ms"] = (time.monotonic() - t_req) * 1000.0
                             parts.append(ev["delta"])
                         elif "error" in ev:
                             err = ev["error"]
@@ -538,6 +591,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     if err:
                         self._send_json(400, {"error": {"message": err, "type": "invalid_request_error"}})
                         return
+                    self._mx.update(tokens_in=st.get("prompt_tokens"), tokens_out=st.get("tokens"), tps=st.get("tps"))
                     self._send_json(200, {
                         "id": cid, "object": "chat.completion", "created": created, "model": daemon.model_name,
                         "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(parts)},

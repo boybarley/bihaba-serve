@@ -189,6 +189,7 @@ bihaba-serve serve --model ~/models/Bihaba-bagus-pakai --top-k 4 --host 0.0.0.0 
 - 🎙 dictation into the message box when the server has a speech-to-text model (`--asr-model`), and a 🗣 voice assistant when it also has text-to-speech (`--tts-model`);
 - reading answers aloud when the server has text-to-speech: a 🔊 read button on every answer, a 🔊 auto switch that reads each new answer sentence by sentence while it is being written (no microphone needed), and a voice picker;
 - a **Services** panel: each slot (chat, speech-to-text, text-to-speech) with its model, size, idle time and automatic unload time, a load/unload button for the optional slots, and a model picker when more than one is available (`--models-dir` models and `--asr-model`/`--tts-model` for speech-to-text; for text-to-speech also `system`, the voices built into macOS);
+- a **🖥 server** mode that replaces the chat with a monitoring dashboard: status, uptime, requests per minute, requests in flight, errors, tokens in and out, chat TTFT p50/p95 and tok/s; a per-endpoint table (count, errors, p50/p95 duration, TTFT, tok/s); the last 50 requests; engine processes with their memory; and access details (URL, bind, API key, CORS, with a warning when the server is open to the network without a key) with ready-to-copy `curl` examples. It polls `GET /v1/metrics` every 3 s only while it is open;
 - Indonesian by default, with an **ID / EN** switch in the header (remembered by the browser). All interface text lives in one dictionary in `web/index.html`, so another language is one more block.
 
 When the server uses `--api-key`, enter the key in the Connection panel.
@@ -265,6 +266,14 @@ bihaba-serve speak "Selamat pagi." --language id -o pagi.wav      # without a se
 - `stop`.
 
 The server answers with `final`/`partial` (transcript), `reply.start`, `reply.delta` (tokens), `audio` followed by a binary PCM16 frame for each piece of speech, and `reply.done` with timings or `reply.cancelled`. The Web Console has a 🗣 assistant button, and `scripts/cek_asisten_suara.py <file.wav | --teks "…">` measures the delays.
+
+**Metrics.** `GET /v1/metrics` (needs the API key when one is set) returns JSON:
+- totals, requests in flight, requests per minute, and tokens in and out;
+- per endpoint: count, errors, p50/p95 duration, TTFT p50/p95 and average tok/s;
+- the most recent requests (status, duration, model, tokens, TTFT);
+- engine processes with their resident memory, and the access settings.
+
+Every `/v1/*` request is recorded once it finishes, apart from the UI's own polling (`/v1/metrics`, `/v1/services`, `/v1/models`, `/v1/audio/voices`). Recording costs a few microseconds and keeps only bounded buffers (the last 200 requests, the last 500 durations per endpoint).
 
 **Slots and memory.** The chat model is always loaded; the speech-to-text model is loaded on first use and released after `--idle-unload-min` minutes idle (default 15; never while a live session is open). Before loading, the server checks the model sizes against `--mem-budget-gb` (default 75% of RAM). `GET /v1/services` shows each slot; `POST /v1/services` with `{"slot":"stt","action":"load"}` or `"unload"` controls it.
 

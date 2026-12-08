@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Server mode (simple) and `/v1/metrics`
+- **Request recorder** (`metrics.py`, standard library only). Every `/v1/*` request is recorded once it finishes, apart from the UI's own polling: method, endpoint, status, duration, and for chat and speech the model, tokens in and out, time to the first token or first audio, and tok/s. It keeps bounded buffers (the last 200 requests, the last 500 durations per endpoint) and costs a few microseconds per request; summaries are computed only when asked for. Status is taken from `send_response`, so errors and refusals are counted as well. Exceptions are recorded as 500.
+- **`GET /v1/metrics`** (API key when set): totals, requests in flight, requests per minute (last minute and 15-minute average), tokens in and out, per-endpoint p50/p95 duration with TTFT p50/p95 and average tok/s, the 50 most recent requests, engine processes per slot with their resident memory (one `ps` call), RAM and the model memory budget, access settings, and the chat model and catalog.
+- **🖥 server mode in the Web Console.** It hides the chat and shows a dashboard:
+  - summary cards;
+  - an endpoint table;
+  - the most recent requests;
+  - processes and memory;
+  - access details, with a warning when the server is open to the network without an API key, and copyable `curl` examples for chat, speech and transcription.
+
+  The Services, Model and Connection panels stay on the right. The dashboard polls every 3 s only while server mode is open; the choice is remembered, and every label is in both ID and EN.
+- **Deferred on purpose.** Time-series charts, a Prometheus `/metrics` endpoint and GPU utilization from `ioreg` can be built on the same recorder when needed.
+- **Offline tests.** Percentiles, counters and ordering of the recorder. `/v1/metrics` over HTTP: 401 without a key; a successful and a failed chat request counted with model, tokens and TTFT; UI polling not counted; process list present.
+
 ### Choosing the speech-to-text and text-to-speech models
 - The server now keeps a TTS catalog, in this order: `--tts-model`, then every folder in `--models-dir` that a TTS adapter recognizes (such as Supertonic 3), then `system` (the macOS voices, when `say` exists). Without `--tts-model`, the first TTS folder in `--models-dir` becomes the default, the same way speech-to-text models are found there.
 - `POST /v1/services` accepts `"model"` with `"action": "load"` for the `stt` and `tts` slots. The current model is released first, then the chosen one is loaded, with the same memory-budget check as before. The switch is refused, with a clear message, while the model is in use: an open live or assistant session, or a running transcription or synthesis. `GET /v1/services` lists `choices` for each slot. `/health` reports the TTS model by name.

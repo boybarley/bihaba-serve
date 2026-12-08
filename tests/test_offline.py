@@ -265,6 +265,28 @@ class TestHTTP(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
 
+    def test_metrics_endpoint(self):
+        code, _ = self.req("/v1/metrics", key=None)
+        self.assertEqual(code, 401)
+        code0, m0 = self.req("/v1/metrics")
+        self.assertEqual(code0, 200)
+        n0 = m0["endpoints"].get("/v1/chat/completions", {}).get("count", 0)
+        code, _ = self.req("/v1/chat/completions", {"messages": [{"role": "user", "content": "hai"}]})
+        self.assertEqual(code, 200)
+        code, _ = self.req("/v1/chat/completions", {"messages": [{"role": "user", "content": "boom"}]})
+        self.assertEqual(code, 400)
+        code, m = self.req("/v1/metrics")
+        ep = m["endpoints"]["/v1/chat/completions"]
+        self.assertEqual(ep["count"], n0 + 2)
+        self.assertGreaterEqual(ep["errors"], 1)
+        ok = next(r for r in m["recent"] if r["path"] == "/v1/chat/completions" and r["status"] == 200)
+        self.assertEqual((ok["model"], ok["tokens_in"], ok["tokens_out"]), ("fake", 2, 1))
+        self.assertIsNotNone(ok["ttft_ms"])
+        self.assertNotIn("/v1/metrics", m["endpoints"])            # polling UI tidak dihitung
+        self.assertTrue(m["access"]["api_key"])
+        self.assertIn("processes", m["system"])
+        self.assertTrue(any(p["slot"] == "server" for p in m["system"]["processes"]))
+
     def test_web_ui_served_same_origin(self):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=5) as r:
             body = r.read().decode()
@@ -1669,6 +1691,31 @@ class TestLiveAgreement(unittest.TestCase):
         sess.jobs.put(None)
         sess.worker.join(timeout=10)
         self.assertIsNone(asr.calls[-1][1])   # awalan segmen lama tidak terbawa
+
+
+
+class TestMetrics(unittest.TestCase):
+    def test_percentiles_and_counters(self):
+        from bihaba_serve.metrics import Metrics, _pct
+        self.assertEqual(_pct([5, 1, 3, 2, 4], 0.5), 3)
+        self.assertEqual(_pct(list(range(1, 101)), 0.95), 95)
+        self.assertIsNone(_pct([], 0.5))
+        m = Metrics()
+        for i in range(10):
+            tok = m.begin("POST", "/v1/x")
+            m.end(tok, 200 if i < 9 else 500, model="a", tokens_in=3, tokens_out=5, ttft_ms=10.0 * i, tps=50.0)
+        tok = m.begin("POST", "/v1/y")
+        self.assertEqual(m.summary()["active"], 1)
+        m.end(tok, 204)
+        s = m.summary(n_recent=5)
+        self.assertEqual((s["requests_total"], s["errors_total"], s["active"]), (11, 1, 0))
+        self.assertEqual((s["tokens_in_total"], s["tokens_out_total"]), (30, 50))
+        self.assertEqual(s["endpoints"]["/v1/x"]["count"], 10)
+        self.assertEqual(s["endpoints"]["/v1/x"]["errors"], 1)
+        self.assertEqual(s["endpoints"]["/v1/x"]["tps_avg"], 50.0)
+        self.assertEqual(len(s["recent"]), 5)
+        self.assertEqual(s["recent"][0]["path"], "/v1/y")          # terbaru dulu
+        self.assertEqual(s["rpm_1m"], 11)
 
 
 if __name__ == "__main__":

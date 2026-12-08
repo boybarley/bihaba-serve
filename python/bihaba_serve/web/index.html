@@ -157,6 +157,34 @@ canvas{width:100%;height:56px;display:block}
 .svc button:disabled{opacity:.4;cursor:default}
 .svcsel{width:auto;max-width:150px;padding:2px 4px!important;font:11px var(--mono)!important}
 .memline{font:11px var(--mono);color:var(--mute);margin-top:6px}
+/* ── mode server ──────────────────────── */
+#dash{display:none;flex:1;overflow:auto;padding:20px 24px}
+body.srv #dash{display:block}
+body.srv .side,body.srv #log,body.srv .composer{display:none}
+body.srv .app{grid-template-columns:1fr 320px}
+#srvBtn.on{border-color:var(--cyan);color:var(--cyan)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-bottom:16px}
+.card{border:1px solid var(--line);border-radius:var(--r);background:var(--panel);padding:10px 12px}
+.card .k{font:11px var(--mono);color:var(--mute);letter-spacing:.08em;text-transform:uppercase}
+.card .v{font:700 22px var(--mono);color:var(--ink);margin-top:2px}
+.card .v.warn{color:var(--red)}
+.card .s{font:11px var(--mono);color:var(--dim)}
+.dsec{border:1px solid var(--line);border-radius:var(--r);background:var(--panel);margin-bottom:14px;overflow:hidden}
+.dsec h3{margin:0;padding:9px 12px;font:600 11px var(--mono);letter-spacing:.12em;color:var(--dim);border-bottom:1px solid var(--line)}
+.tbl{width:100%;border-collapse:collapse;font:12px var(--mono)}
+.tbl th{color:var(--mute);font-weight:400;text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+.tbl td{padding:5px 10px;border-bottom:1px solid #141b25;white-space:nowrap;color:var(--ink)}
+.tbl td.n,.tbl th.n{text-align:right}
+.tbl tr:last-child td{border-bottom:0}
+.tbl .bad{color:var(--red)}
+.tblwrap{overflow:auto;max-height:340px}
+.curl{position:relative;margin:8px 12px;border:1px solid var(--line2);border-radius:8px;background:#05070a}
+.curl pre{margin:0;padding:10px 12px;overflow:auto;font:12px/1.5 var(--mono);color:var(--dim)}
+.curl button{position:absolute;top:6px;right:6px;background:var(--panel2);border:1px solid var(--line2);border-radius:6px;color:var(--dim);font:11px var(--mono);padding:2px 8px}
+.acc{padding:10px 12px;font:12px var(--mono);color:var(--dim);display:grid;grid-template-columns:auto 1fr;gap:3px 14px}
+.acc b{color:var(--ink);font-weight:400}
+.acc .warn{color:var(--red)}
+@media (max-width:1100px){body.srv .app{grid-template-columns:1fr}}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--line2);padding:8px 14px;border-radius:8px;font:12px var(--mono);opacity:0;transition:opacity .2s;pointer-events:none}
 .toast.show{opacity:1}
 @media (max-width:1100px){.app{grid-template-columns:220px 1fr}.panel{position:fixed;right:0;top:52px;bottom:0;width:320px;transform:translateX(100%);transition:transform .2s;z-index:5}.panel.open{transform:none}.mobile-only.pbtn{display:inline-block}}
@@ -172,6 +200,7 @@ canvas{width:100%;height:56px;display:block}
     <div class="pill"><span class="dot" id="dot"></span><span id="status" data-i18n="st.connecting">menghubungkan…</span></div>
     <div class="pill hide-sm" id="activePill">—</div>
     <div class="spacer"></div>
+    <button class="iconbtn" id="srvBtn" data-i18n="srv.btn" data-i18n-title="srv.btnT" aria-pressed="false">🖥 server</button>
     <button class="iconbtn" id="langBtn" title="Bahasa antarmuka / Interface language" aria-label="Bahasa antarmuka / Interface language">EN</button>
     <button class="iconbtn mobile-only pbtn" id="panelBtn" data-i18n-aria="nav.settings" aria-label="Pengaturan">⚙</button>
   </header>
@@ -189,6 +218,13 @@ canvas{width:100%;height:56px;display:block}
 
   <main class="main">
     <div class="log" id="log" aria-live="polite"></div>
+    <div id="dash" aria-live="off">
+      <div class="cards" id="dCards"></div>
+      <section class="dsec"><h3 data-i18n="srv.eps">ENDPOINT</h3><div class="tblwrap"><table class="tbl" id="dEps"></table></div></section>
+      <section class="dsec"><h3 data-i18n="srv.recent">REQUEST TERAKHIR</h3><div class="tblwrap"><table class="tbl" id="dRecent"></table></div></section>
+      <section class="dsec"><h3 data-i18n="srv.procs">PROSES &amp; MEMORI</h3><div class="tblwrap"><table class="tbl" id="dProcs"></table></div></section>
+      <section class="dsec"><h3 data-i18n="srv.access">AKSES &amp; CONTOH</h3><div class="acc" id="dAccess"></div><div id="dCurl"></div></section>
+    </div>
     <div class="composer">
       <div class="box" id="box">
         <div class="thumbs" id="thumbs"></div>
@@ -345,6 +381,19 @@ const I18N = {
     "tts.auto": "🔊 otomatis", "tts.autoT": "Bacakan setiap jawaban otomatis, per kalimat selagi ditulis (text-to-speech)",
     "tts.voice": "Suara text-to-speech", "tts.voiceDef": "suara bawaan", "msg.speak": "🔊 baca", "msg.speakStop": "■ diam",
     "tts.fail": "Text-to-speech: {e}", "tts.onT": "Jawaban akan dibacakan", "tts.offT": "Pembacaan otomatis mati",
+    "srv.btn": "🖥 server", "srv.btnT": "Mode server: pantau request, latensi, proses, dan akses (bukan chat)",
+    "srv.status": "status", "srv.uptime": "uptime", "srv.req": "request", "srv.rpm": "{n}/menit", "srv.active": "berjalan",
+    "srv.errors": "error", "srv.tokens": "token keluar", "srv.tokIn": "{n} masuk", "srv.ttft": "TTFT chat p50",
+    "srv.p95": "p95 {v}", "srv.tps": "tok/s chat", "srv.model": "model chat", "srv.models": "{n} di katalog",
+    "srv.eps": "ENDPOINT", "srv.recent": "REQUEST TERAKHIR", "srv.procs": "PROSES & MEMORI", "srv.access": "AKSES & CONTOH",
+    "srv.h.ep": "endpoint", "srv.h.n": "jumlah", "srv.h.err": "error", "srv.h.p50": "p50", "srv.h.p95": "p95",
+    "srv.h.ttft": "TTFT p50 / p95", "srv.h.tps": "tok/s", "srv.h.time": "waktu", "srv.h.st": "status", "srv.h.ms": "durasi",
+    "srv.h.model": "model", "srv.h.tok": "token masuk/keluar", "srv.h.slot": "slot", "srv.h.name": "nama", "srv.h.rss": "memori (RSS)",
+    "srv.none": "belum ada request", "srv.ram": "RAM {t}, anggaran model {b}",
+    "srv.a.url": "URL", "srv.a.bind": "bind", "srv.a.key": "API key", "srv.a.cors": "CORS", "srv.a.on": "aktif", "srv.a.off": "mati",
+    "srv.a.exposed": "terbuka ke jaringan tanpa API key — pasang --api-key", "srv.a.local": "hanya lokal",
+    "srv.c.chat": "Chat (OpenAI-compatible, streaming)", "srv.c.speech": "Text-to-speech", "srv.c.stt": "Speech-to-text (file)",
+    "srv.copy": "salin", "srv.fail": "Metrik tidak bisa dimuat: {e}",
   },
   en: {
     "nav.chats": "Conversations", "nav.settings": "Settings",
@@ -399,6 +448,19 @@ const I18N = {
     "tts.auto": "🔊 auto", "tts.autoT": "Read every answer aloud, sentence by sentence while it is written (text-to-speech)",
     "tts.voice": "Text-to-speech voice", "tts.voiceDef": "default voice", "msg.speak": "🔊 read", "msg.speakStop": "■ quiet",
     "tts.fail": "Text-to-speech: {e}", "tts.onT": "Answers will be read aloud", "tts.offT": "Reading aloud is off",
+    "srv.btn": "🖥 server", "srv.btnT": "Server mode: monitor requests, latency, processes and access (instead of chat)",
+    "srv.status": "status", "srv.uptime": "uptime", "srv.req": "requests", "srv.rpm": "{n}/min", "srv.active": "in flight",
+    "srv.errors": "errors", "srv.tokens": "tokens out", "srv.tokIn": "{n} in", "srv.ttft": "chat TTFT p50",
+    "srv.p95": "p95 {v}", "srv.tps": "chat tok/s", "srv.model": "chat model", "srv.models": "{n} in catalog",
+    "srv.eps": "ENDPOINTS", "srv.recent": "RECENT REQUESTS", "srv.procs": "PROCESSES & MEMORY", "srv.access": "ACCESS & EXAMPLES",
+    "srv.h.ep": "endpoint", "srv.h.n": "count", "srv.h.err": "errors", "srv.h.p50": "p50", "srv.h.p95": "p95",
+    "srv.h.ttft": "TTFT p50 / p95", "srv.h.tps": "tok/s", "srv.h.time": "time", "srv.h.st": "status", "srv.h.ms": "duration",
+    "srv.h.model": "model", "srv.h.tok": "tokens in/out", "srv.h.slot": "slot", "srv.h.name": "name", "srv.h.rss": "memory (RSS)",
+    "srv.none": "no requests yet", "srv.ram": "RAM {t}, model budget {b}",
+    "srv.a.url": "URL", "srv.a.bind": "bind", "srv.a.key": "API key", "srv.a.cors": "CORS", "srv.a.on": "on", "srv.a.off": "off",
+    "srv.a.exposed": "open to the network without an API key — set --api-key", "srv.a.local": "local only",
+    "srv.c.chat": "Chat (OpenAI-compatible, streaming)", "srv.c.speech": "Text-to-speech", "srv.c.stt": "Speech-to-text (file)",
+    "srv.copy": "copy", "srv.fail": "Could not load metrics: {e}",
   },
 };
 let lang = store.get("lang", "id");
@@ -1155,6 +1217,64 @@ $("svcList").addEventListener("click", async (e) => {
   svcBusy = false; refreshHealth();
 });
 
+// ───────────────────────── mode server (GET /v1/metrics) ─────────────────────────
+// Dasbor pengganti chat: ringkasan, endpoint (p50/p95, TTFT, tok/s), request terakhir, proses & memori, akses + curl.
+// Data diminta tiap 3 detik HANYA selama mode ini terbuka.
+let srvOn = store.get("srv", false), srvTimer = null, srvLast = null;
+const fmtN = (v) => v == null ? "—" : Number(v).toLocaleString(lang === "en" ? "en" : "id");
+const fmtMsN = (v) => v == null ? "—" : fmtMs(Number(v));
+function srvRender(m) {
+  srvLast = m;
+  const chat = m.endpoints["/v1/chat/completions"] || {};
+  const card = (k, v, sub, warn) => `<div class="card"><div class="k">${esc(k)}</div><div class="v${warn ? " warn" : ""}">${esc(String(v))}</div><div class="s">${esc(sub || "")}</div></div>`;
+  $("dCards").innerHTML =
+    card(t("srv.status"), health ? "OK" : "—", "v" + (m.version || "?")) +
+    card(t("srv.uptime"), fmtUp(m.uptime_s), "") +
+    card(t("srv.req"), fmtN(m.requests_total), t("srv.rpm", { n: m.rpm_1m })) +
+    card(t("srv.active"), m.active, "") +
+    card(t("srv.errors"), fmtN(m.errors_total), "", m.errors_total > 0) +
+    card(t("srv.tokens"), fmtN(m.tokens_out_total), t("srv.tokIn", { n: fmtN(m.tokens_in_total) })) +
+    card(t("srv.ttft"), fmtMsN(chat.ttft_p50_ms), t("srv.p95", { v: fmtMsN(chat.ttft_p95_ms) })) +
+    card(t("srv.tps"), chat.tps_avg ?? "—", "") +
+    card(t("srv.model"), m.models.chat || "—", t("srv.models", { n: (m.models.catalog || []).length }));
+  const eps = Object.entries(m.endpoints);
+  $("dEps").innerHTML = `<tr><th>${t("srv.h.ep")}</th><th class="n">${t("srv.h.n")}</th><th class="n">${t("srv.h.err")}</th><th class="n">${t("srv.h.p50")}</th><th class="n">${t("srv.h.p95")}</th><th class="n">${t("srv.h.ttft")}</th><th class="n">${t("srv.h.tps")}</th></tr>` +
+    (eps.length ? eps.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="n">${fmtN(v.count)}</td><td class="n${v.errors ? " bad" : ""}">${v.errors}</td><td class="n">${fmtMsN(v.p50_ms)}</td><td class="n">${fmtMsN(v.p95_ms)}</td><td class="n">${v.ttft_p50_ms == null ? "—" : fmtMsN(v.ttft_p50_ms) + " / " + fmtMsN(v.ttft_p95_ms)}</td><td class="n">${v.tps_avg ?? "—"}</td></tr>`).join("")
+      : `<tr><td colspan="7">${t("srv.none")}</td></tr>`);
+  const tm = (x) => new Date(x * 1000).toLocaleTimeString(lang === "en" ? "en-GB" : "id-ID", { hour12: false });
+  $("dRecent").innerHTML = `<tr><th>${t("srv.h.time")}</th><th>${t("srv.h.ep")}</th><th class="n">${t("srv.h.st")}</th><th class="n">${t("srv.h.ms")}</th><th class="n">TTFT</th><th>${t("srv.h.model")}</th><th class="n">${t("srv.h.tok")}</th></tr>` +
+    (m.recent.length ? m.recent.map((r) => `<tr><td>${tm(r.t)}</td><td>${esc(r.method + " " + r.path)}</td><td class="n${r.status >= 400 ? " bad" : ""}">${r.status}</td><td class="n">${fmtMsN(r.ms)}</td><td class="n">${fmtMsN(r.ttft_ms)}</td><td>${esc(r.model || "—")}</td><td class="n">${r.tokens_in == null && r.tokens_out == null ? "—" : fmtN(r.tokens_in) + " / " + fmtN(r.tokens_out)}</td></tr>`).join("")
+      : `<tr><td colspan="7">${t("srv.none")}</td></tr>`);
+  const sys = m.system || {};
+  $("dProcs").innerHTML = `<tr><th>${t("srv.h.slot")}</th><th>${t("srv.h.name")}</th><th class="n">PID</th><th class="n">${t("srv.h.rss")}</th></tr>` +
+    (sys.processes || []).map((p) => `<tr><td>${esc(p.slot)}</td><td>${esc(p.name || "")}</td><td class="n">${p.pid}</td><td class="n">${p.rss_bytes ? fmtGB(p.rss_bytes) : "—"}</td></tr>`).join("") +
+    `<tr><td colspan="4" style="color:var(--mute)">${esc(t("srv.ram", { t: fmtGB(sys.ram_total_bytes), b: fmtGB(sys.mem_budget_bytes) }))}</td></tr>`;
+  const a = m.access || {}, url = (conn().base || location.origin);
+  $("dAccess").innerHTML = `<span>${t("srv.a.url")}</span><b>${esc(url)}</b><span>${t("srv.a.bind")}</span><b>${esc(a.host + ":" + a.port)} · ${a.exposed ? "LAN/Internet" : t("srv.a.local")}</b>` +
+    `<span>${t("srv.a.key")}</span><b>${a.api_key ? t("srv.a.on") : t("srv.a.off")}</b><span>${t("srv.a.cors")}</span><b>${esc(a.cors || t("srv.a.off"))}</b>` +
+    (a.exposed && !a.api_key ? `<span></span><span class="warn">⚠ ${t("srv.a.exposed")}</span>` : "");
+  const auth = a.api_key ? ` -H 'Authorization: Bearer $BIHABA_API_KEY'` : "";
+  const ex = [[t("srv.c.chat"), `curl -N ${url}/v1/chat/completions${auth} -H 'Content-Type: application/json' \\\n  -d '{"model":"${m.models.chat || ""}","stream":true,"messages":[{"role":"user","content":"Halo"}]}'`]];
+  if (health?.tts_model) ex.push([t("srv.c.speech"), `curl -s ${url}/v1/audio/speech${auth} -H 'Content-Type: application/json' \\\n  -d '{"input":"Selamat pagi.","language":"id"}' -o pagi.wav`]);
+  if (health?.asr_model) ex.push([t("srv.c.stt"), `curl -s ${url}/v1/audio/transcriptions${auth} -F file=@rekaman.m4a -F language=id`]);
+  $("dCurl").innerHTML = ex.map(([k, c]) => `<div class="curl"><pre># ${esc(k)}\n${esc(c)}</pre><button data-curl="${esc(c)}">${t("srv.copy")}</button></div>`).join("");
+}
+async function srvPoll() {
+  try { srvRender(await api("/v1/metrics")); }
+  catch (e) { $("dCards").innerHTML = `<div class="card"><div class="v warn">✗</div><div class="s">${esc(t("srv.fail", { e: e.message }))}</div></div>`; }
+}
+function srvApply() {
+  document.body.classList.toggle("srv", srvOn);
+  $("srvBtn").classList.toggle("on", srvOn); $("srvBtn").setAttribute("aria-pressed", String(srvOn));
+  clearInterval(srvTimer); srvTimer = null;
+  if (srvOn) { srvPoll(); srvTimer = setInterval(srvPoll, 3000); }
+}
+$("srvBtn").onclick = () => { srvOn = !srvOn; store.set("srv", srvOn); srvApply(); };
+$("dCurl").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-curl]"); if (!b) return;
+  try { await navigator.clipboard.writeText(b.dataset.curl); toast(t("msg.copied")); } catch (_) {}
+});
+
 // ───────────────────────── bahasa ─────────────────────────
 function relabelButtons() {
   ttsAutoRender();
@@ -1165,6 +1285,7 @@ function relabelButtons() {
 $("langBtn").onclick = () => {
   lang = lang === "id" ? "en" : "id"; store.set("lang", lang);
   applyI18n(); relabelButtons(); renderParams(); renderSide(); renderLog(); drawSpark(); refreshHealth();
+  if (srvLast) srvRender(srvLast);
 };
 
 // ───────────────────────── boot ─────────────────────────
@@ -1173,6 +1294,7 @@ $("langBtn").onclick = () => {
   renderParams(); drawSpark();
   if (!chats.length) newChat(); else { if (!current()) currentId = chats[0].id; renderSide(); renderLog(); }
   await refreshHealth(); await loadModels();
+  srvApply();
   setInterval(() => { if (!busy) refreshHealth(); }, 5000);
   $("input").focus();
 })();
