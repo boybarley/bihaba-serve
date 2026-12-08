@@ -138,6 +138,11 @@ def main() -> int:
     if pm or fm:
         print(f"▸ waktu transkripsi: partial median {med(pm)} ms (maks {max(pm) if pm else None}), "
               f"final median {med(fm)} ms (maks {max(fm) if fm else None}) | final={a.final}")
+    for jenis in ("partial", "final"):   # rincian engine: encoder (+mel), prefill, decode, jumlah token teks
+        es = [e for e in events if e["type"] == jenis and e.get("decode_ms") is not None]
+        if es:
+            print(f"  {jenis:<7} median: encoder {med([e['enc_ms'] for e in es]):.0f} ms, prefill {med([e['prefill_ms'] for e in es]):.0f} ms, "
+                  f"decode {med([e['decode_ms'] for e in es]):.0f} ms ({med([e['tokens'] for e in es])} token)")
     if ref:
         print(f"▸ WER gabungan final: {B.wer(ref, text):.1f}%")
     print(f"▸ teks: {text[:300]!r}")

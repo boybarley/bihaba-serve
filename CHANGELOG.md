@@ -5,6 +5,16 @@
 - With `strategy: "stream"`, every partial used to transcribe the whole open segment again: for 10 s of speech that means about 130 audio tokens of prefill (cheap) and about 40 transcript tokens decoded one by one (expensive). Now, words at the start that two consecutive partials agree on (LocalAgreement-2; the last word of the newest hypothesis is never committed, since the audio may end mid-word) become a committed prefix. That prefix is appended to the prompt after `language X<asr_text>`, so the next partial prefills it and decodes only the continuation. It is used only once the language is known: the one given, or the one detected in the segment.
 - Partial events now carry `stable` (the committed text, which no later partial in the segment changes), `ms` (transcription time) and `forced` (prefix length). Final events carry `ms` and `forced`.
 - Finals stay **exact** by default: they are decoded in full, as on the file path, so accuracy is unchanged. `"final": "fast"` reuses the committed prefix for the final too; whether its accuracy holds is to be measured with `scripts/cek_asr_live.py --final fast` before it becomes the default. `"agree": false` restores the old full partials for A/B comparison (`--tanpa-awalan`).
+- Measured on the M1 Max, Qwen3-ASR-1.7B, 28 s of Indonesian streamed in real time (`id_30s`):
+
+  | | Partial median (max) | Final median | WER |
+  |---|---|---|---|
+  | Before (full partials) | 441 ms (708) | 548 ms | 1.8% |
+  | Agreement, final exact (**default**) | **300 ms** (549) | 545 ms | **1.8%**, same text |
+  | Agreement, final fast | 302 ms (581) | 273 ms | 3.6% |
+
+  The default is 32% faster per partial, so 29 partials fit where 26 did, with the same final text. `final: "fast"` halves the final time but doubled the WER: one forced prefix ended in a word the full decode later corrected, giving "dapat berjalan Bapat berjalan", and punctuation shifted. It stays opt-in and is not recommended. (The "final latency" of about 3.4 s in this clip comes from the forced 12 s cuts in continuous speech: the cut is placed at the quietest point up to 4 s back, so the segment's end time is earlier than the moment of the cut. It is not transcription time.)
+- Events now also carry the engine's breakdown (`enc_ms`, `prefill_ms`, `decode_ms`, `tokens`), and `cek_asr_live.py` prints their medians, to decide whether engine-level reuse is worth it.
 - This step changes only the server. Engine-level reuse (keeping the decoder's KV for the audio already prefilled, and windowed encoding of only the new audio) comes next if the measured prefill and encoder times justify it.
 
 ### Supertonic: float32 GEMM on simdgroup matrices

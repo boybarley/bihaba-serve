@@ -209,6 +209,9 @@ class LiveSession:
                 ts = time.monotonic()
                 r = self._transcribe(pcm, prefix, lang if prefix else None)
                 ms = round((time.monotonic() - ts) * 1000)
+                st = r.get("stats") or {}
+                brk = {"enc_ms": st.get("audio_ms"), "prefill_ms": st.get("prefill_ms"), "decode_ms": st.get("ms"),
+                       "tokens": st.get("tokens")}   # rincian dari engine: encoder+mel, prefill, decode
                 if kind == "final":
                     if not self.language and r.get("language"):
                         self.language = r["language"]          # bahasa segmen pertama dipakai seterusnya
@@ -216,7 +219,7 @@ class LiveSession:
                         self.finals.append(r["text"])
                     self.ws.send_json({"type": "final", "segment": sid, "text": r["text"], "start": round(t0, 2),
                                        "end": round(t1, 2), "language": r.get("language") or self.language,
-                                       "ms": ms, "forced": len(prefix or "")})
+                                       "ms": ms, "forced": len(prefix or ""), **brk})
                     if self.on_final and r["text"]:
                         self.on_final(r["text"], r.get("language") or self.language)
                 elif sid == self.seg_id and self.speech_start is not None:   # partial basi dibuang
@@ -227,7 +230,7 @@ class LiveSession:
                         self.committed = " ".join(words[:k])
                     self.prev_words = words
                     self.ws.send_json({"type": "partial", "segment": sid, "text": r["text"], "stable": self.committed,
-                                       "ms": ms, "forced": len(prefix or "")})
+                                       "ms": ms, "forced": len(prefix or ""), **brk})
             except AsrError as exc:
                 self.ws.send_json({"type": "error", "message": str(exc)})
             finally:
