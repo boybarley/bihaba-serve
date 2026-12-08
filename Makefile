@@ -7,7 +7,7 @@ BUILD_DIR  := build
 
 .PHONY: all qwen35 transformer supertonic clean install uninstall
 
-all: qwen35 transformer
+all: qwen35 transformer supertonic
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -28,7 +28,7 @@ transformer: $(BUILD_DIR)
 	@echo "✓ Built $(BUILD_DIR)/bihaba-transformer"
 
 supertonic: $(BUILD_DIR)
-	@echo "▸ Compiling bihaba-supertonic (Supertonic 3 TTS, port Metal — vocoder + vector estimator)..."
+	@echo "▸ Compiling bihaba-supertonic (Supertonic 3 TTS, Metal + Accelerate, native TTS)..."
 	$(CXX) $(CXXFLAGS) -DACCELERATE_NEW_LAPACK engines/supertonic/main.mm $(FRAMEWORKS) -o $(BUILD_DIR)/bihaba-supertonic
 	@cp engines/supertonic/kernels.metal $(BUILD_DIR)/supertonic_kernels.metal
 	@cp engines/qwen35/vision.metal $(BUILD_DIR)/qwen35_vision.metal

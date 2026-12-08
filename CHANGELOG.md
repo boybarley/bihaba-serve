@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Supertonic 3 native is the default TTS path
+- Measured end to end on the M1 Max (`scripts/cek_supertonic_metal.py`): the character ids for the reference sentence equal the SDK's exactly (96 of 96), and the duration equals the SDK's (relative difference 1.5e-7). 6.41 s of speech in 274 ms, 23× real time (text and duration 14 ms, 8 flow steps 230 ms, vocoder 30 ms), against 4.5× for the ONNX bridge. Two paragraphs through the adapter, with chunking and the 0.3 s pause: 16.32 s in 668 ms (24×). Engine ready in 0.74 s.
+- `make all` builds `bihaba-supertonic`, and `install.sh` installs it with its kernels.
+
 ### Supertonic 3 native port, stage 2d: full pipeline and `supertonic-metal` adapter
 - Measured in the previous stages, every module matches ONNX: vocoder cosine 1.000000 (SNR 87.5 dB), vector estimator per step SNR 106–112 dB, 8 chained steps plus the vocoder against the SDK waveform cosine 1.000000 (SNR 77.3 dB), text encoder SNR 123.3 dB, duration within 1.4e-7. Time on the M1 Max for 6.4 s of speech: text encoder 14 ms and duration 2 ms on the CPU, flow matching about 29 ms per step and the vocoder 30 ms on the GPU.
 - `bihaba-supertonic --serve <model>` is a daemon with the same NDJSON style as the other engines. It takes character ids, a voice, a speed, a step count and an optional seed, and writes PCM16. The pipeline follows the SDK's `Supertonic.__call__`: duration divided by speed, latent length and mask computed the same way (float32 arithmetic as in numpy), Gaussian noise, the flow steps, the vocoder. Voice styles are read from `voice_styles/*.json`.

@@ -31,7 +31,7 @@ else
   echo "✓ Python tokenizers already installed"
 fi
 
-# Compile BOTH isolated Metal engines (~2 seconds total)
+# Compile the isolated engines (LLM/vision, ASR, TTS)
 cd "${REPO_DIR}"
 make all
 
@@ -42,6 +42,8 @@ if [ -f "${REPO_DIR}/build/qwen35_vision.metal" ]; then cp "${REPO_DIR}/build/qw
 cp "${REPO_DIR}/build/bihaba-transformer" "${SHARE_DIR}/bihaba-transformer"
 cp "${REPO_DIR}/build/transformer_kernels.metal" "${SHARE_DIR}/transformer_kernels.metal"
 if [ -f "${REPO_DIR}/build/transformer_audio.metal" ]; then cp "${REPO_DIR}/build/transformer_audio.metal" "${SHARE_DIR}/transformer_audio.metal"; fi
+cp "${REPO_DIR}/build/bihaba-supertonic" "${SHARE_DIR}/bihaba-supertonic"
+cp "${REPO_DIR}/build/supertonic_kernels.metal" "${SHARE_DIR}/supertonic_kernels.metal"
 
 cat <<EOF > "${BIN_DIR}/bihaba-serve"
 #!/usr/bin/env bash
@@ -54,7 +56,7 @@ EOF
 chmod +x "${BIN_DIR}/bihaba-serve"
 
 echo ""
-echo "✓ Installed CLI: ${BIN_DIR}/bihaba-serve (qwen35 + transformer engines ready!)"
+echo "✓ Installed CLI: ${BIN_DIR}/bihaba-serve (qwen35 + transformer + supertonic engines ready!)"
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
   echo "▸ Add ~/.local/bin to your PATH (run once):"
   echo "    echo 'export PATH="\$HOME/.local/bin:\$PATH"' >> ~/.zshrc && source ~/.zshrc"
