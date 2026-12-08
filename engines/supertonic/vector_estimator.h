@@ -25,7 +25,7 @@ struct StVectorEstimator {
     id<MTLCommandQueue> queue = nil;
     std::string err;
     double load_ms = 0.0;
-    id<MTLComputePipelineState> pso_gf = nil, pso_dwln = nil, pso_resg = nil, pso_row = nil, pso_rope = nil, pso_attn = nil, pso_ln = nil;
+    id<MTLComputePipelineState> pso_gf = nil, pso_gfs = nil, pso_dwln = nil, pso_resg = nil, pso_row = nil, pso_rope = nil, pso_attn = nil, pso_ln = nil;
 
     struct Cnx { id<MTLBuffer> dw_w, dw_b, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b, gamma; int dil, padL; };
     struct TxtAttn { id<MTLBuffer> wq, bq, wo, bo, ln_w, ln_b; std::vector<float> wk, bk, wv, bv; };    // wk/wv [in, out] (CPU)
@@ -78,8 +78,9 @@ struct StVectorEstimator {
                 id<MTLFunction> f = [lib newFunctionWithName:n];
                 return f ? [dev newComputePipelineStateWithFunction:f error:nil] : nil;
             };
-            pso_gf = mk(@"st_gemm_f32"); pso_dwln = mk(@"st_dwconv_ln"); pso_resg = mk(@"st_res_gamma"); pso_row = mk(@"st_row_add_mask");
+            pso_gf = mk(@"st_gemm_f32"); pso_gfs = mk(@"st_gemm_f32_sg"); pso_dwln = mk(@"st_dwconv_ln"); pso_resg = mk(@"st_res_gamma"); pso_row = mk(@"st_row_add_mask");
             pso_rope = mk(@"st_rope"); pso_attn = mk(@"st_attn"); pso_ln = mk(@"st_add_ln");
+            if (const char* g = getenv("BIHABA_ST_GEMM")) if (!strcmp(g, "naive")) pso_gfs = nil;   // banding A/B
             if (!pso_gf || !pso_dwln || !pso_resg || !pso_row || !pso_rope || !pso_attn || !pso_ln) { err = "PSO kernel vector estimator gagal"; return false; }
 
             StSafetensors st;
@@ -259,11 +260,14 @@ struct StVectorEstimator {
 
     void gemm(id<MTLComputeCommandEncoder> e, int epi, id<MTLBuffer> A, id<MTLBuffer> W, id<MTLBuffer> bias, id<MTLBuffer> Cb, int M, int N, int K) {
         struct { int M, N, K, epi, has_bias; } q{M, N, K, epi, bias ? 1 : 0};
-        [e setComputePipelineState:pso_gf];
+        [e setComputePipelineState:(pso_gfs ? pso_gfs : pso_gf)];
         [e setBuffer:A offset:0 atIndex:0]; [e setBuffer:W offset:0 atIndex:1];
         [e setBuffer:(bias ? bias : A) offset:0 atIndex:2]; [e setBuffer:Cb offset:0 atIndex:3];
         [e setBytes:&q length:sizeof(q) atIndex:4];
-        [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 15) / 16), NSUInteger((M + 15) / 16), 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        if (pso_gfs)
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 31) / 32), NSUInteger((M + 31) / 32), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        else
+            [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 15) / 16), NSUInteger((M + 15) / 16), 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     }
 
     // Satu langkah: x [144, L] → out [144, L]

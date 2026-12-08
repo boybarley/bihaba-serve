@@ -228,3 +228,68 @@ kernel void st_add_ln(device float* h [[buffer(0)]], device const float* y [[buf
     for (int c = int(tid); c < p.C && n < 4; c += int(tn), ++n)
         h[long(r) * p.C + c] = ((v[n] - mean) * inv * w[c] + be[c]) * mr;
 }
+
+// ─── GEMM float32 simdgroup: C[M,N] = A[M,K] · W[N,K]^T (+ bias) (EPI 2: GELU erf) ───────────────────────────────
+// Ubin 32×32 per threadgroup (4 simdgroup 2×2, masing-masing 16×16 = 2×2 akumulator 8×8), langkah K 32 lewat memori
+// threadgroup (tepi M/N/K diisi nol). Masukan, akumulasi, dan keluaran tetap float32 — kelas presisi sama dengan
+// st_gemm_f32 (hanya urutan penjumlahan yang berbeda). BIHABA_ST_GEMM=naive kembali ke st_gemm_f32 untuk banding.
+constant constexpr int SGB = 32, SG_LD = SGB + 4;
+[[max_total_threads_per_threadgroup(128)]]
+kernel void st_gemm_f32_sg(device const float* A [[buffer(0)]], device const float* W [[buffer(1)]],
+                           device const float* bias [[buffer(2)]], device float* Cm [[buffer(3)]],
+                           constant StGemmP& p [[buffer(4)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float4 As4[SGB * SG_LD / 4], Ws4[SGB * SG_LD / 4];   // float4: penyelarasan 16 B untuk tulis vektor
+    threadgroup float* As = (threadgroup float*)As4;
+    threadgroup float* Ws = (threadgroup float*)Ws4;
+    const int m0 = int(tg.y) * SGB, n0 = int(tg.x) * SGB;
+    const int sm = int(sg) >> 1, sn = int(sg) & 1;
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), c01 = c00, c10 = c00, c11 = c00;
+    const int r = int(tid) >> 2, c = (int(tid) & 3) * 8;          // 32 baris × 4 potongan 8 kolom = 128 thread
+    const int ma = m0 + r, nw = n0 + r;
+    const bool k4 = (p.K & 3) == 0;
+    for (int k0 = 0; k0 < p.K; k0 += SGB) {
+        const int kc = k0 + c;
+        threadgroup float4* da = (threadgroup float4*)(As + r * SG_LD + c);
+        threadgroup float4* dw = (threadgroup float4*)(Ws + r * SG_LD + c);
+        if (k4 && ma < p.M && kc + 8 <= p.K) {
+            const device float4* s = (const device float4*)(A + long(ma) * p.K + kc); da[0] = s[0]; da[1] = s[1];
+        } else {
+            for (int i = 0; i < 8; ++i) As[r * SG_LD + c + i] = (ma < p.M && kc + i < p.K) ? A[long(ma) * p.K + kc + i] : 0.0f;
+        }
+        if (k4 && nw < p.N && kc + 8 <= p.K) {
+            const device float4* s = (const device float4*)(W + long(nw) * p.K + kc); dw[0] = s[0]; dw[1] = s[1];
+        } else {
+            for (int i = 0; i < 8; ++i) Ws[r * SG_LD + c + i] = (nw < p.N && kc + i < p.K) ? W[long(nw) * p.K + kc + i] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int kk = 0; kk < SGB; kk += 8) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, As + (sm * 16) * SG_LD + kk, SG_LD);
+            simdgroup_load(a1, As + (sm * 16 + 8) * SG_LD + kk, SG_LD);
+            simdgroup_load(b0, Ws + (sn * 16) * SG_LD + kk, SG_LD, ulong2(0, 0), true);
+            simdgroup_load(b1, Ws + (sn * 16 + 8) * SG_LD + kk, SG_LD, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10);
+            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* Cs = As;   // ubin hasil 32×32 (memakai ulang As setelah barrier terakhir)
+    simdgroup_store(c00, Cs + (sm * 16) * SG_LD + sn * 16, SG_LD);
+    simdgroup_store(c01, Cs + (sm * 16) * SG_LD + sn * 16 + 8, SG_LD);
+    simdgroup_store(c10, Cs + (sm * 16 + 8) * SG_LD + sn * 16, SG_LD);
+    simdgroup_store(c11, Cs + (sm * 16 + 8) * SG_LD + sn * 16 + 8, SG_LD);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(tid); i < SGB * SGB; i += 128) {
+        const int rr = i / SGB, cc = i - rr * SGB, m = m0 + rr, n = n0 + cc;
+        if (m >= p.M || n >= p.N) continue;
+        float v = Cs[rr * SG_LD + cc] + (p.has_bias ? bias[n] : 0.0f);
+        if (p.epi == 2) v = 0.5f * v * (1.0f + st_erf(v * 0.7071067811865476f));
+        Cm[long(m) * p.N + n] = v;
+    }
+}

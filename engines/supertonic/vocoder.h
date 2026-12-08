@@ -143,7 +143,7 @@ struct StVocoder {
     // bawaan f32: identik dengan ONNX (cos 1.000000, SNR 87.5 dB, 212× real-time); half: cos 0.999809, SNR 34.2 dB,
     // 516× real-time. Vocoder dipanggil sekali per ucapan, jadi presisi dipilih. Set sebelum load().
     bool f32 = true;
-    id<MTLComputePipelineState> pso_gf = nil, pso_g0 = nil, pso_g2 = nil, pso_col = nil, pso_dwln = nil, pso_resg = nil, pso_prelu = nil;
+    id<MTLComputePipelineState> pso_gf = nil, pso_gfs = nil, pso_g0 = nil, pso_g2 = nil, pso_col = nil, pso_dwln = nil, pso_resg = nil, pso_prelu = nil;
     float scale = 1.0f, prelu_a = 0.25f;
     float lmean[LD] = {}, lstd[LD] = {};
     struct Blk { id<MTLBuffer> dw_w, dw_b, ln_w, ln_b, pw1_w, pw1_b, pw2_w, pw2_b, gamma; int dil; };
@@ -201,7 +201,8 @@ struct StVocoder {
                 return f ? [dev newComputePipelineStateWithFunction:f error:nil] : nil;
             };
             pso_col = mk(@"st_im2col"); pso_dwln = mk(@"st_dwconv_ln"); pso_resg = mk(@"st_res_gamma"); pso_prelu = mk(@"st_prelu_half");
-            pso_gf = mk(@"st_gemm_f32");
+            pso_gf = mk(@"st_gemm_f32"); pso_gfs = mk(@"st_gemm_f32_sg");
+            if (const char* g = getenv("BIHABA_ST_GEMM")) if (!strcmp(g, "naive")) pso_gfs = nil;   // banding A/B
             if (!pso_gf || !pso_g0 || !pso_g2 || !pso_col || !pso_dwln || !pso_resg || !pso_prelu) { err = "PSO kernel vocoder gagal"; return false; }
 
             StSafetensors st;
@@ -272,11 +273,14 @@ struct StVocoder {
               id<MTLBuffer> bias, id<MTLBuffer> Cb, int M, int N, int K) {
         if (f32) {
             struct { int M, N, K, epi, has_bias; } q{M, N, K, epi, bias ? 1 : 0};
-            [e setComputePipelineState:pso_gf];
+            [e setComputePipelineState:(pso_gfs ? pso_gfs : pso_gf)];
             [e setBuffer:A offset:0 atIndex:0]; [e setBuffer:W offset:0 atIndex:1];
             [e setBuffer:(bias ? bias : A) offset:0 atIndex:2]; [e setBuffer:Cb offset:0 atIndex:3];
             [e setBytes:&q length:sizeof(q) atIndex:4];
-            [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 15) / 16), NSUInteger((M + 15) / 16), 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            if (pso_gfs)
+                [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 31) / 32), NSUInteger((M + 31) / 32), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            else
+                [e dispatchThreadgroups:MTLSizeMake(NSUInteger((N + 15) / 16), NSUInteger((M + 15) / 16), 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             return;
         }
         id<MTLComputePipelineState> pso = epi == 2 ? pso_g2 : pso_g0;
