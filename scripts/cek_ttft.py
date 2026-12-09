@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Ukur TTFT (waktu ke token pertama) per skenario di server yang sedang berjalan — dasar keputusan "prefill saat
+mengetik": berapa yang sebenarnya bisa dihemat? (stdlib saja)
+
+  python3 scripts/cek_ttft.py [--url http://127.0.0.1:8090] [--key …] [--panjang 1000,2000,4000]
+
+Skenario dalam SATU percakapan (seperti di Web Console):
+  1. pesan pertama pendek             2. lanjutan pendek (session cache: hanya pesan baru yang di-prefill)
+  3. lanjutan berisi teks tempelan N token (± --panjang) + pertanyaan
+Dicetak: TTFT di klien, prefill engine (ms, token, tok/s), token yang dipakai ulang dari cache, dan porsi prefill dari
+TTFT — porsi itulah batas atas yang bisa dihemat prefill saat mengetik.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.request
+
+PARAGRAF = ("Pada tahun {n}, koperasi nelayan di pesisir Sabang mencatat hasil tangkapan sebanyak {m} ton ikan tongkol, "
+            "naik dari tahun sebelumnya karena cuaca yang lebih bersahabat dan perbaikan {k} kapal motor. Para pengurus "
+            "membagi keuntungan kepada {j} anggota, menyisihkan dana untuk perawatan dermaga, dan membuka kelas "
+            "pembukuan sederhana bagi istri nelayan setiap hari Kamis. ")
+
+
+def tempelan(n_tok: int) -> str:
+    out, i = [], 0
+    while len(" ".join(out)) < n_tok * 4.2:          # ±4 karakter per token untuk teks Indonesia
+        out.append(PARAGRAF.format(n=1990 + i, m=120 + 7 * i, k=3 + i % 9, j=40 + 3 * i))
+        i += 1
+    return "".join(out)
+
+
+def stream(url, key, messages, max_tokens=8):
+    body = {"messages": messages, "max_tokens": max_tokens, "temperature": 0, "stream": True}
+    h = {"Content-Type": "application/json"}
+    if key:
+        h["Authorization"] = f"Bearer {key}"
+    r = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(), headers=h)
+    t0, ttft, text, st = time.monotonic(), None, "", {}
+    with urllib.request.urlopen(r, timeout=600) as resp:
+        for raw in resp:
+            line = raw.decode().strip()
+            if not line.startswith("data: ") or line == "data: [DONE]":
+                continue
+            j = json.loads(line[6:])
+            if "error" in j:
+                sys.exit(f"✗ {j['error']}")
+            d = j["choices"][0]["delta"].get("content")
+            if d:
+                ttft = ttft or time.monotonic()
+                text += d
+            if j.get("bihaba_stats"):
+                st = j["bihaba_stats"]
+    return (ttft - t0) * 1000 if ttft else None, text, st
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", default="http://127.0.0.1:8090")
+    ap.add_argument("--key", default=os.environ.get("BIHABA_API_KEY"))
+    ap.add_argument("--panjang", default="1000,2000,4000")
+    a = ap.parse_args()
+    rows = []
+
+    def run(label, msgs, max_tokens=8):
+        ttft, text, st = stream(a.url, a.key, msgs, max_tokens)
+        pf, n_in, reused = st.get("prefill_ms"), st.get("prompt_tokens") or st.get("prompt_toks"), st.get("reused", 0)
+        n_pf = (n_in or 0) - (reused or 0)
+        rows.append((label, ttft, pf, n_in, reused, n_pf))
+        return text
+
+    conv = [{"role": "user", "content": "Halo, siapa kamu? Jawab satu kalimat."}]
+    a1 = run("1. pesan pertama pendek", conv, 48)
+    conv += [{"role": "assistant", "content": a1}, {"role": "user", "content": "Sebutkan satu buah berwarna kuning."}]
+    a2 = run("2. lanjutan pendek", conv, 24)
+    conv += [{"role": "assistant", "content": a2}]
+    for n in [int(x) for x in a.panjang.split(",") if x.strip()]:
+        msgs = conv + [{"role": "user", "content": tempelan(n) + "\n\nRingkas teks di atas dalam satu kalimat."}]
+        run(f"3. tempel ±{n} token", msgs)
+
+    print(f"\n{'Skenario':26} {'TTFT':>9} {'prefill':>9} {'token':>7} {'dipakai':>8} {'diprefill':>10} {'tok/s':>7} {'porsi':>6}")
+    for label, ttft, pf, n_in, reused, n_pf in rows:
+        tps = f"{n_pf / pf * 1000:.0f}" if pf and n_pf > 0 else "—"
+        share = f"{pf / ttft * 100:.0f}%" if pf and ttft else "—"
+        print(f"{label:26} {ttft or 0:8.0f}ms {pf or 0:8.0f}ms {n_in or 0:7} {reused or 0:8} {n_pf:10} {tps:>7} {share:>6}")
+    print("\nporsi = prefill / TTFT: batas atas yang bisa dihemat prefill saat mengetik (sisanya decode token pertama, "
+          "tokenisasi, HTTP).")
+
+
+if __name__ == "__main__":
+    main()
