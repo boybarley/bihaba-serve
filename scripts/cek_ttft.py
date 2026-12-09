@@ -62,6 +62,7 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:8090")
     ap.add_argument("--key", default=os.environ.get("BIHABA_API_KEY"))
     ap.add_argument("--panjang", default="1000,2000,4000")
+    ap.add_argument("--awal", action="store_true", help="uji pembeda TTFT percakapan baru (0a–0e) sebelum skenario biasa")
     a = ap.parse_args()
     rows = []
 
@@ -72,6 +73,13 @@ def main():
         rows.append((label, ttft, pf, n_in, reused, n_pf))
         return text
 
+    if a.awal:   # pembeda: percakapan BARU selalu lambat, atau hanya setelah percakapan lain / panjang?
+        q = [{"role": "user", "content": "Halo, siapa kamu? Jawab satu kalimat."}]
+        run("0a. baru: pendek", q, 8)
+        run("0b. baru: pendek, diulang", q, 8)
+        run("0c. baru: pendek, teks lain", [{"role": "user", "content": "Apa warna daun? Satu kata saja."}], 8)
+        run("0d. baru: ±300 token", [{"role": "user", "content": tempelan(300) + "\n\nRingkas."}], 8)
+        run("0e. baru: pendek lagi", q, 8)
     conv = [{"role": "user", "content": "Halo, siapa kamu? Jawab satu kalimat."}]
     a1 = run("1. pesan pertama pendek", conv, 48)
     conv += [{"role": "assistant", "content": a1}, {"role": "user", "content": "Sebutkan satu buah berwarna kuning."}]
