@@ -1,6 +1,28 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Preemption between turns: a voice turn does not wait for a long chat
+- **Measured first:** continuous batching is not worth it on this hardware yet. `--profile` component times, with the batch-able parts (FFN/MoE, lm_head) shared and DeltaNet and attention per conversation, give 1.1–1.5× total throughput for 2–4 users on Bihaba MoE, Qwythos 9B and Qwen4. MoE tokens pick different experts, and the dense M=2–4 kernels are not yet efficient (dense FFN 1.41× at M=2, 2.54× at M=3). Only 8 users would reach 1.3–2.5×, and each user would get slower. What hurt in practice was latency: a voice turn or a short chat waiting behind a long answer.
+- **Engine (qwen35):**
+  - SIGUSR2 = yield. It stops at the next step boundary like a cancel, but keeps the end state in the checkpoint LRU through the proven `snap_end` path.
+  - `ready` announces `"yield": true`, and `done` reports `"cancelled"`.
+  - Continuing needs no new engine code: a request with the prompt plus every token already emitted matches the snapshot, restores it and prefills one token.
+  - The transformer engine is unchanged (no yield, so its requests are never interrupted).
+- **Gate:**
+  - `should_yield(tk)` is checked per token. It is true when a higher-priority ticket waits, or, with `--queue-slice N` (off by default), when another client's chat waits and the holder has held the engine for N seconds.
+  - `resume_wait(tk)` releases the slot and waits again: in front of its class after a higher-priority interruption, or in normal round-robin after a slice.
+  - The hold time counts only the time actually holding the engine.
+  - A client that disconnects during the pause is dropped without disturbing the new holder.
+  - The dashboard shows how many requests were preempted.
+- **Daemon:** `ModelPool.session` attaches a hook. `stream_prompt_ids` sends SIGUSR2 at a token boundary, absorbs the tokens already in flight, and releases `gen_lock` and the gate while paused. It then sends the continuation with the same detokenizer and stop filter, so the client sees one uninterrupted stream. Statistics cover the whole answer, plus `preempted` and `paused_ms`. If the model is swapped during the pause, the stream ends with a clear error and no output leaks. Never interrupted: requests with `seed`, images, audio, or a repetition penalty ≠ 1. `bihaba_stats` now also has `queue_ms`.
+- **`scripts/cek_sela.py`** measures, on a running server, a short chat and a voice turn entering during a long chat: how long they wait, the long chat's pause, and whether its text stays the same as running alone.
+- **Offline tests (87):**
+  - a fake engine with qwen35 yield semantics: the continued text is identical to the uninterrupted one, with two pauses, and the snapshot is reused;
+  - end to end through the real `ModelPool.session`: a voice turn interrupts a long chat on the same daemon and enters at a token boundary, and the chat text stays identical. A mutation run confirmed this test catches the deadlock that holding the engine-pipe lock through the pause would cause; that was found and fixed before delivery;
+  - no interruption with seed or penalty;
+  - a model swap during the pause gives an error with no leak;
+  - gate: voice interrupts, and the chat resumes before another waiting chat; slice alternation; a cancel during the pause; `gen_lock` released while paused.
+
 ### Fair, bounded queue for the chat engine
 - **Before:** every chat request simply waited on one lock. The queue had no limit and no timeout, and the order was not guaranteed. A client that had already gone still got its turn and used the engine, and a voice-assistant turn waited behind long chat answers.
 - **`gate.py` (standard library only)** sits in front of the engine for chat completions, `state/bake` and `state/clear`, and for assistant turns:

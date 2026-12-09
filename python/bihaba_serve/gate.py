@@ -9,6 +9,10 @@ Satu engine = satu GPU stream, jadi request chat dilayani satu per satu. Gerbang
 - Terbatas: antrean penuh, atau satu klien sudah punya terlalu banyak request → Busy (HTTP 429) dengan Retry-After.
 - Timeout: menunggu lebih lama dari batas → Busy (HTTP 503).
 - Batal: bila cancelled() bernilai benar selama menunggu (klien putus / barge-in), tiket dibuang tanpa memakai engine.
+- Preemption (1.8.6.dev1): bila tiket berprioritas lebih tinggi menunggu — atau, dengan slice_s > 0, klien lain
+  berprioritas sama menunggu dan pemegang sudah memegang ≥ slice_s — should_yield(tk) benar. Pemegang yang bisa
+  berhenti di batas token (daemon) memanggil resume_wait(tk): slot dilepas, tiketnya kembali ke antrean di depan
+  kelasnya, lalu menunggu giliran lagi. Pemegang yang tidak bisa disela cukup mengabaikannya.
 
 Biaya: satu Condition; antrean berisi paling banyak max_queue tiket, jadi pemilihan linear sudah sangat murah.
 """
@@ -38,19 +42,23 @@ class Cancelled(Exception):
 
 
 class Ticket:
-    __slots__ = ("seq", "prio", "client", "t0", "wait_ms", "dead")
+    __slots__ = ("seq", "prio", "client", "t0", "wait_ms", "g0", "held_s", "resumed", "yields")
 
     def __init__(self, seq: int, prio: int, client: str):
         self.seq, self.prio, self.client, self.t0 = seq, prio, client, time.monotonic()
         self.wait_ms = 0.0
-        self.dead = False
+        self.g0 = 0.0           # awal pegangan sekarang
+        self.held_s = 0.0       # total pegangan sebelum disela
+        self.resumed = False    # disela → kembali di depan kelasnya
+        self.yields = 0
 
 
 class EngineGate:
-    def __init__(self, max_queue: int = 16, timeout_s: float = 120.0, per_client: int = 4):
+    def __init__(self, max_queue: int = 16, timeout_s: float = 120.0, per_client: int = 4, slice_s: float = 0.0):
         self.max_queue = max_queue        # 0 = tanpa batas
         self.timeout_s = timeout_s        # 0 = tanpa batas
         self.per_client = per_client      # request (antre + berjalan) per klien; 0 = tanpa batas
+        self.slice_s = slice_s            # >0: chat panjang disela tiap slice_s bila klien lain berprioritas sama menunggu
         self._cv = threading.Condition()
         self._q: list[Ticket] = []
         self._seq = itertools.count()
@@ -60,7 +68,7 @@ class EngineGate:
         self._served_at: dict[str, float] = {}
         self._hold_ewma: float | None = None
         self._waits: deque = deque(maxlen=500)
-        self.counts = {"served": 0, "queue_full": 0, "client_limit": 0, "timeout": 0, "cancelled": 0}
+        self.counts = {"served": 0, "queue_full": 0, "client_limit": 0, "timeout": 0, "cancelled": 0, "preempted": 0}
 
     # ── pemilihan ──────────────────────────────────────────────────────────────────────────────
     def _next(self) -> Ticket | None:
@@ -71,7 +79,7 @@ class EngineGate:
         for t in self._q:                                   # _q urut seq → yang pertama per klien = tertua
             if t.prio == best and t.client not in heads:
                 heads[t.client] = t
-        return min(heads.values(), key=lambda t: (self._served_at.get(t.client, 0.0), t.seq))
+        return min(heads.values(), key=lambda t: (not t.resumed, self._served_at.get(t.client, 0.0), t.seq))
 
     def _position(self, tk: Ticket) -> int:
         """Perkiraan posisi (1 = berikutnya): tiket berprioritas lebih tinggi atau sama yang lebih tua."""
@@ -99,11 +107,10 @@ class EngineGate:
                     self._depth -= 1
             return
         tk = self._enter(PRIO.get(prio, PRIO["chat"]), client or "-", cancelled, on_queued)
-        t_hold = time.monotonic()
         try:
             yield tk
         finally:
-            self._leave(tk, time.monotonic() - t_hold)
+            self._leave(tk)
 
     def _enter(self, prio: int, client: str, cancelled, on_queued) -> Ticket:
         with self._cv:
@@ -150,13 +157,63 @@ class EngineGate:
                 raise
 
     def _grant(self, tk: Ticket) -> Ticket:
-        tk.wait_ms = (time.monotonic() - tk.t0) * 1000.0
+        tk.g0 = time.monotonic()
+        first = tk.yields == 0
+        if first:
+            tk.wait_ms = (tk.g0 - tk.t0) * 1000.0
+            self._waits.append(tk.wait_ms)
+        tk.resumed = False
         self._holder, self._owner, self._depth = tk, threading.get_ident(), 0
-        self._waits.append(tk.wait_ms)
         return tk
 
-    def _leave(self, tk: Ticket, held_s: float) -> None:
+    # ── preemption ────────────────────────────────────────────────────────────────────────────
+    def should_yield(self, tk: Ticket) -> bool:
+        """Dipanggil pemegang per token (murah): ada yang lebih berhak memakai engine sekarang?"""
         with self._cv:
+            if self._holder is not tk or not self._q:
+                return False
+            if any(t.prio < tk.prio for t in self._q):
+                return True
+            return bool(self.slice_s) and time.monotonic() - tk.g0 >= self.slice_s and \
+                any(t.prio == tk.prio and t.client != tk.client for t in self._q)
+
+    def resume_wait(self, tk: Ticket, cancelled=None) -> None:
+        """Pemegang melepas engine sementara lalu menunggu giliran lagi. Tanpa timeout: request
+        ini sudah dilayani sebagian. Melempar Cancelled bila cancelled() benar selama menunggu (slot tidak dipegang)."""
+        with self._cv:
+            if self._holder is not tk:
+                return
+            now = time.monotonic()
+            tk.held_s += now - tk.g0
+            # Disela oleh prioritas lebih tinggi → kembali di depan kelasnya. Disela oleh slice → giliran round-robin
+            # biasa (dianggap baru dilayani), agar klien lain berprioritas sama benar-benar mendapat giliran.
+            tk.resumed = any(t.prio < tk.prio for t in self._q)
+            if not tk.resumed:
+                self._served_at[tk.client] = now
+            tk.yields += 1
+            self.counts["preempted"] += 1
+            self._holder, self._owner = None, None
+            self._q.append(tk)
+            self._cv.notify_all()
+            try:
+                while not (self._holder is None and self._next() is tk):
+                    if cancelled is not None and cancelled():
+                        self.counts["cancelled"] += 1
+                        raise Cancelled()
+                    self._cv.wait(POLL_S)
+                self._q.remove(tk)
+                self._grant(tk)
+            except BaseException:
+                if tk in self._q:
+                    self._q.remove(tk)
+                    self._cv.notify_all()
+                raise
+
+    def _leave(self, tk: Ticket) -> None:
+        with self._cv:
+            if self._holder is not tk:              # dibatalkan saat menunggu lanjutan: slot bukan miliknya lagi
+                return
+            held_s = tk.held_s + time.monotonic() - tk.g0
             self._holder, self._owner = None, None
             self.counts["served"] += 1
             self._served_at[tk.client] = time.monotonic()
@@ -182,8 +239,9 @@ class EngineGate:
             out = {"busy": h is not None, "queued": len(q), "queue": q[:32],
                    "running": None if h is None else {"prio": next(k for k, v in PRIO.items() if v == h.prio),
                                                       "client": h.client,
-                                                      "held_s": round(now - h.t0 - h.wait_ms / 1000.0, 1)},
-                   "limits": {"max_queue": self.max_queue, "timeout_s": self.timeout_s, "per_client": self.per_client},
+                                                      "held_s": round(h.held_s + now - h.g0, 1), "yields": h.yields},
+                   "limits": {"max_queue": self.max_queue, "timeout_s": self.timeout_s, "per_client": self.per_client,
+                              "slice_s": self.slice_s},
                    "hold_avg_s": round(self._hold_ewma, 2) if self._hold_ewma is not None else None,
                    **self.counts}
         out["wait_p50_ms"], out["wait_p95_ms"] = _pct(waits, 0.5), _pct(waits, 0.95)

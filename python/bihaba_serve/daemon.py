@@ -258,6 +258,8 @@ class EngineDaemon:
         self.baked_toks = meta.get("baked_toks", 0)
         self.max_seq = int(meta.get("max_seq", max_seq))
         self.can_cancel = bool(meta.get("cancel", False))   # engine lama tanpa handler SIGUSR1 → jangan kirim sinyal
+        self.can_yield = bool(meta.get("yield", False))     # SIGUSR2: berhenti + simpan state (preemption antar giliran)
+        self.preempt = None                                 # kait dari ModelPool.session: .should() / .pause() → bool
         self._im_end = self.tok.token_id("<|im_end|>")
 
     def _cancel(self) -> None:
@@ -265,6 +267,13 @@ class EngineDaemon:
         if self.can_cancel and self.proc.poll() is None:
             try:
                 os.kill(self.proc.pid, signal.SIGUSR1)
+            except OSError:
+                pass
+
+    def _yield_engine(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                os.kill(self.proc.pid, signal.SIGUSR2)
             except OSError:
                 pass
 
@@ -362,8 +371,16 @@ class EngineDaemon:
             payload["snap_end"] = True   # engine qwen35: simpan state akhir giliran ke LRU checkpoint (engine lain mengabaikan)
 
         stop_seqs = [s for s in (stop or []) if s]
+        # Preemption: hanya bila hasilnya tidak bergantung pada titik sela — tanpa seed (determinisme), tanpa gambar/audio
+        # (tanpa snapshot), tanpa repetition penalty (riwayat penalti engine per request).
+        hook = getattr(self, "preempt", None)
+        can_preempt = bool(hook and getattr(self, "can_yield", False) and seed is None and not images and not audio
+                           and abs(rp - 1.0) < 1e-4)
+        max_total, prompt0, pauses, paused_ms = max_tokens, list(prompt_ids), 0, 0.0
 
-        with self.lock:
+        self.lock.acquire()
+        locked = [True]          # dilepas selama jeda preemption: giliran lain memakai pipa engine yang sama
+        try:
             if self.proc.poll() is not None:
                 yield {"error": "engine tidak berjalan"}
                 return
@@ -374,8 +391,12 @@ class EngineDaemon:
             stopper = StopFilter(stop_seqs)
             stopped_early = False
             finished = False
+            yielding = False
             try:
                 while True:
+                    if can_preempt and not yielding and not stopped_early and raw_ids and hook.should():
+                        yielding = True
+                        self._yield_engine()
                     line = self.proc.stdout.readline()
                     if not line:
                         finished = True
@@ -398,14 +419,43 @@ class EngineDaemon:
                         if obj.get("error"):
                             yield {"error": obj["error"]}
                             break
+                        if yielding and obj.get("cancelled") and not stopped_early and raw_ids \
+                                and raw_ids[-1] not in self.tok.eos_ids and len(raw_ids) < max_total:
+                            # Disela: engine sudah menyimpan state (prompt + raw[:-1]). Lepas engine, tunggu giliran,
+                            # lalu lanjutkan dengan prompt + semua token yang sudah keluar → restore + prefill 1 token.
+                            t_p = time.monotonic()
+                            self.lock.release()
+                            locked[0] = False
+                            same = hook.pause()          # bisa melempar gate.Cancelled (klien putus selama jeda)
+                            self.lock.acquire()
+                            locked[0] = True
+                            paused_ms += (time.monotonic() - t_p) * 1000.0
+                            pauses += 1
+                            yielding = False
+                            if not same or self.proc.poll() is not None:
+                                yield {"error": "generasi terputus: model diganti selama jeda"}
+                                break
+                            payload["prompt_ids"] = prompt0 + raw_ids
+                            payload["max_tokens"] = max_total - len(raw_ids)
+                            payload.pop("ckpt_at", None)
+                            self.proc.stdin.write(json.dumps(payload) + "\n")
+                            self.proc.stdin.flush()
+                            finished = False
+                            continue
+                        yielding = False
                         if not stopped_early:
                             tail = stopper.flush()
                             if tail:
                                 yield {"delta": tail}
                         self.baked_toks = int(obj.get("baked_toks", self.baked_toks))
+                        if pauses:   # statistik untuk seluruh jawaban, bukan hanya potongan terakhir
+                            obj["prompt_toks"] = len(prompt0)
+                            obj["tokens"] = max(0, len(raw_ids) - 1)
+                            obj["preempted"], obj["paused_ms"] = pauses, round(paused_ms, 1)
                         obj["prompt_tokens"] = int(obj.get("prompt_toks", len(prompt_ids)))   # termasuk ekspansi token gambar
                         obj["finish_reason"] = "stop" if stopped_early or (raw_ids and raw_ids[-1] in self.tok.eos_ids) \
-                            else ("length" if obj.get("tokens", 0) + 1 >= max_tokens else "stop")
+                            else ("length" if len(raw_ids) >= max_total or obj.get("tokens", 0) + 1 >= max_tokens
+                                  else "stop")
                         yield {"done": True, "stats": obj, "raw_ids": raw_ids, "stopped_early": stopped_early}
                         break
             finally:
@@ -422,6 +472,9 @@ class EngineDaemon:
                             break
                     except ValueError:
                         break
+        finally:
+            if locked[0]:
+                self.lock.release()
 
     SESSION_LRU = 8   # percakapan yang diingat (id token persis); state GPU-nya di LRU checkpoint engine (snap_end)
 
@@ -529,6 +582,25 @@ def system_ram_bytes() -> int:
         return int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout.strip())
     except (OSError, ValueError):
         return 0
+
+
+class _Preempt:
+    """Kait preemption untuk satu sesi: should() per token; pause() melepas engine (gen_lock + gerbang), menunggu
+    giliran lagi, lalu mengambilnya kembali. Kembali False bila model aktif berganti selama jeda."""
+
+    def __init__(self, pool, tk, d, cancelled, held):
+        self.pool, self.tk, self.d, self.cancelled, self.held = pool, tk, d, cancelled, held
+
+    def should(self) -> bool:
+        return self.pool.gate.should_yield(self.tk)
+
+    def pause(self) -> bool:
+        self.pool.gen_lock.release()
+        self.held[0] = False
+        self.pool.gate.resume_wait(self.tk, self.cancelled)      # Cancelled → slot & gen_lock tidak dipegang
+        self.pool.gen_lock.acquire()
+        self.held[0] = True
+        return self.pool.active is self.d
 
 
 class ModelPool:
@@ -757,10 +829,19 @@ class ModelPool:
         (gate.EngineGate): bisa melempar gate.Busy (antrean penuh / timeout) atau gate.Cancelled (cancelled() benar
         selama menunggu). Atribut daemon.queue_ms = lama menunggu giliran."""
         with self.gate.slot(prio, client, cancelled, on_queued) as tk:
-            with self.gen_lock:
+            self.gen_lock.acquire()
+            held = [True]
+            d = None
+            try:
                 d = self.get_daemon(requested_model)
                 d.queue_ms = getattr(tk, "wait_ms", 0.0)
+                d.preempt = _Preempt(self, tk, d, cancelled, held)
                 yield d
+            finally:
+                if d is not None:
+                    d.preempt = None
+                if held[0]:
+                    self.gen_lock.release()
 
     def get_daemon(self, requested_model: str | None = None) -> EngineDaemon:
         with self.gen_lock, self.pool_lock:

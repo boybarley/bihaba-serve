@@ -597,6 +597,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                                 chunk = {"error": {"message": ev["error"], "type": "invalid_request_error"}}
                             else:
                                 st = ev["stats"]
+                                st["queue_ms"] = round(getattr(daemon, "queue_ms", 0.0) or 0.0, 1)
                                 chunk = {"id": cid, "object": "chat.completion.chunk", "created": created,
                                          "model": daemon.model_name,
                                          "choices": [{"index": 0, "delta": {}, "finish_reason": st.get("finish_reason", "stop")}],
@@ -627,6 +628,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     if err:
                         self._send_json(400, {"error": {"message": err, "type": "invalid_request_error"}})
                         return
+                    st["queue_ms"] = round(getattr(daemon, "queue_ms", 0.0) or 0.0, 1)
                     self._mx.update(tokens_in=st.get("prompt_tokens"), tokens_out=st.get("tokens"), tps=st.get("tps"))
                     self._send_json(200, {
                         "id": cid, "object": "chat.completion", "created": created, "model": daemon.model_name,

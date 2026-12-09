@@ -435,6 +435,248 @@ class TestDaemonDrain(unittest.TestCase):
             d.proc.kill(); d.proc.wait(); d.proc.stdin.close(); d.proc.stdout.close()
 
 
+# ─── Preemption: engine palsu dengan semantik yield qwen35 (SIGUSR2 → berhenti + snapshot, lanjut dari prefix) ───
+FAKE_YIELD_ENGINE = r"""
+import sys, json, signal, time
+flag = {"y": False}
+signal.signal(signal.SIGUSR2, lambda *a: flag.__setitem__("y", True))
+signal.siginterrupt(signal.SIGUSR2, False)
+snaps = []
+nxt = lambda ctx: (sum(ctx) * 31 + len(ctx)) % 25 + 1        # "model" deterministik dari seluruh konteks; 0 = eos
+for line in sys.stdin:
+    req = json.loads(line)
+    flag["y"] = False
+    pids = req["prompt_ids"]
+    reused = max([len(s) for s in snaps if len(s) < len(pids) and pids[:len(s)] == s] or [0])
+    ctx = list(pids); toks = []
+    for _ in range(req["max_tokens"]):
+        if toks and flag["y"]:
+            break
+        t = nxt(ctx); toks.append(t); ctx.append(t)
+        print(json.dumps({"tok": t}), flush=True)
+        time.sleep(0.005)
+    print(json.dumps({"done": True, "tokens": max(0, len(toks) - 1), "reused": reused,
+                      "cancelled": flag["y"]}), flush=True)
+    if flag["y"]:
+        snaps.append(pids + toks[:-1])
+"""
+
+
+@unittest.skipIf(os.name == "nt", "butuh sinyal POSIX")
+class TestPreemptDaemon(unittest.TestCase):
+    def _daemon(self):
+        import subprocess
+        from bihaba_serve.daemon import EngineDaemon
+        d = object.__new__(EngineDaemon)
+        d.proc = subprocess.Popen([sys.executable, "-c", FAKE_YIELD_ENGINE], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, bufsize=1)
+        d.lock = threading.Lock()
+        d.tok = _Tok()
+        d.default_temp, d.default_rep_pen, d.baked_toks = 0.0, 1.0, 0
+        d.can_cancel, d.can_yield = True, True
+        self.addCleanup(lambda: (d.proc.kill(), d.proc.wait(), d.proc.stdin.close(), d.proc.stdout.close()))
+        return d
+
+    class Hook:
+        def __init__(self, after=5, times=1, same=True):
+            self.n, self.after, self.times, self.same, self.asked, self.paused = 0, after, times, same, 0, 0
+
+        def should(self):
+            self.asked += 1
+            self.n += 1
+            return self.paused < self.times and self.n >= self.after
+
+        def pause(self):
+            import time as _t
+            self.paused += 1
+            self.n = 0
+            _t.sleep(0.03)
+            return self.same
+
+    def _run(self, d, **kw):
+        evs = list(d.stream_prompt_ids([1, 2, 3], max_tokens=40, **kw))
+        return "".join(e.get("delta", "") for e in evs), evs
+
+    def test_resume_is_seamless_and_reuses_snapshot(self):
+        d = self._daemon()
+        ref, ev_ref = self._run(d)
+        d.preempt = h = self.Hook(after=5, times=2)
+        txt, evs = self._run(d)
+        self.assertEqual(h.paused, 2)
+        self.assertEqual(txt, ref)                                  # teks identik dengan tanpa sela
+        done = evs[-1]
+        self.assertEqual(done["raw_ids"], ev_ref[-1]["raw_ids"])
+        st = done["stats"]
+        self.assertEqual((st["preempted"], st["tokens"], st["prompt_toks"], st["finish_reason"]), (2, 39, 3, "length"))
+        self.assertGreater(st["paused_ms"], 40)
+        self.assertGreater(st["reused"], 3)                         # lanjutan me-restore snapshot, bukan prefill penuh
+
+    def test_not_preempted_with_seed_or_rep_penalty_and_model_swap_errors(self):
+        d = self._daemon()
+        d.preempt = h = self.Hook(after=1)
+        self._run(d, seed=7)
+        self._run(d, rep_penalty=1.1)
+        self.assertEqual((h.asked, h.paused), (0, 0))               # tidak ditanya sama sekali
+        d.preempt = self.Hook(after=3, same=False)
+        txt, evs = self._run(d)
+        self.assertIn("error", evs[-1])
+        evs2 = list(d.stream_prompt_ids([2], max_tokens=3))         # tidak ada sisa output yang bocor
+        self.assertTrue(evs2[-1]["done"])
+        self.assertEqual(len(evs2[-1]["raw_ids"]), 3)
+
+
+    def test_voice_through_real_session_on_same_daemon(self):
+        """Ujung ke ujung dengan ModelPool.session asli: chat panjang disela giliran suara pada daemon yang SAMA
+        (dulu macet: generator yang dijeda masih memegang kunci pipa engine)."""
+        import time as _t
+        from bihaba_serve.daemon import ModelPool
+        from bihaba_serve.gate import EngineGate
+        d = self._daemon()
+        d.model_name = "palsu"
+        ref, ev_ref = self._run(d)
+        pool = object.__new__(ModelPool)
+        pool.gate, pool.gen_lock, pool.pool_lock = EngineGate(), threading.RLock(), threading.Lock()
+        pool.active, pool.catalog, pool.total_requests = d, {}, 0
+        out = {}
+
+        def chat():
+            with pool.session(prio="chat", client="A") as dd:
+                out["A"] = list(dd.stream_prompt_ids([1, 2, 3], max_tokens=40))
+
+        def voice():
+            with pool.session(prio="voice", client="V") as dd:
+                out["V_t"] = _t.monotonic()
+                out["V"] = list(dd.stream_prompt_ids([4], max_tokens=5))
+        ta = threading.Thread(target=chat, daemon=True); ta.start()
+        while pool.gate.snapshot()["running"] is None:
+            _t.sleep(0.002)
+        _t.sleep(0.03)
+        t_in = _t.monotonic()
+        tv = threading.Thread(target=voice, daemon=True); tv.start()
+        tv.join(5); ta.join(5)
+        self.assertFalse(tv.is_alive() or ta.is_alive(), "macet (deadlock)")
+        self.assertLess(out["V_t"] - t_in, 0.1)                     # suara masuk di batas token, tidak menunggu chat
+        self.assertTrue(out["V"][-1]["done"])
+        self.assertEqual("".join(e.get("delta", "") for e in out["A"]), ref)
+        self.assertEqual(out["A"][-1]["stats"]["preempted"], 1)
+        self.assertEqual(pool.gate.snapshot()["preempted"], 1)
+
+
+class TestPreemptGate(unittest.TestCase):
+    def test_voice_preempts_and_chat_resumes_first(self):
+        import time as _t
+        from bihaba_serve.gate import EngineGate
+        g = EngineGate(max_queue=0, timeout_s=0, per_client=0)
+        log, go = [], threading.Event()
+
+        def chat_long():
+            with g.slot(client="A") as tk:
+                log.append("A1")
+                while not g.should_yield(tk):
+                    _t.sleep(0.005)
+                g.resume_wait(tk)
+                log.append("A2")
+
+        def other(label, **kw):
+            with g.slot(**kw):
+                log.append(label)
+        ta = threading.Thread(target=chat_long); ta.start()
+        while not log:
+            _t.sleep(0.005)
+        tb = threading.Thread(target=other, args=("B",), kwargs={"client": "B"}); tb.start()
+        while g.queued < 1:
+            _t.sleep(0.005)
+        _t.sleep(0.05)
+        self.assertEqual(log, ["A1"])                               # chat lain TIDAK menyela tanpa slice
+        tv = threading.Thread(target=other, args=("V",), kwargs={"client": "V", "prio": "voice"}); tv.start()
+        for t in (ta, tb, tv):
+            t.join(5)
+        self.assertEqual(log, ["A1", "V", "A2", "B"])               # suara menyela; A lanjut sebelum B
+        snap = g.snapshot()
+        self.assertEqual((snap["preempted"], snap["served"], snap["queued"], snap["busy"]), (1, 3, 0, False))
+
+    def test_slice_alternates_same_priority(self):
+        import time as _t
+        from bihaba_serve.gate import EngineGate
+        g = EngineGate(max_queue=0, timeout_s=0, per_client=0, slice_s=0.05)
+        log = []
+
+        def chat(label, steps):
+            with g.slot(client=label) as tk:
+                for i in range(steps):
+                    log.append(label)
+                    _t.sleep(0.02)
+                    if g.should_yield(tk):
+                        g.resume_wait(tk)
+        ta = threading.Thread(target=chat, args=("A", 12)); ta.start()
+        while not log:
+            _t.sleep(0.005)
+        tb = threading.Thread(target=chat, args=("B", 12)); tb.start()
+        ta.join(10); tb.join(10)
+        first_b = log.index("B")
+        self.assertLess(first_b, 8)                                 # B tidak menunggu A selesai (12 langkah)
+        self.assertEqual(log.count("A"), 12); self.assertEqual(log.count("B"), 12)
+        self.assertGreaterEqual(g.snapshot()["preempted"], 2)
+
+    def test_cancel_while_paused_releases_cleanly(self):
+        import time as _t
+        from bihaba_serve.gate import Cancelled, EngineGate
+        g = EngineGate()
+        gone, res = threading.Event(), []
+
+        def chat():
+            try:
+                with g.slot(client="A") as tk:
+                    while not g.should_yield(tk):
+                        _t.sleep(0.005)
+                    g.resume_wait(tk, cancelled=gone.is_set)
+            except Cancelled:
+                res.append("cancelled")
+        rel = threading.Event()
+
+        def voice():
+            with g.slot(client="V", prio="voice"):
+                gone.set()                                          # klien A putus selama jeda
+                rel.wait(5)
+        ta = threading.Thread(target=chat); ta.start()
+        _t.sleep(0.05)
+        tv = threading.Thread(target=voice); tv.start()
+        ta.join(5)
+        self.assertEqual(res, ["cancelled"])
+        self.assertTrue(g.snapshot()["busy"])                       # slot suara tidak terganggu oleh _leave A
+        rel.set(); tv.join(5)
+        self.assertFalse(g.snapshot()["busy"])
+        with g.slot(client="Z") as tk:
+            self.assertLess(tk.wait_ms, 100)
+
+    def test_pool_pause_releases_gen_lock(self):
+        from bihaba_serve.daemon import _Preempt
+        from bihaba_serve.gate import EngineGate
+
+        class P:
+            pass
+        pool = P(); pool.gen_lock = threading.RLock(); pool.gate = EngineGate(); pool.active = d = object()
+        got = []
+        with pool.gate.slot(client="A") as tk:
+            pool.gen_lock.acquire()
+            held = [True]
+            hook = _Preempt(pool, tk, d, None, held)
+
+            def voice():
+                with pool.gate.slot(client="V", prio="voice"):
+                    with pool.gen_lock:                             # tidak macet: pause() melepas gen_lock
+                        got.append("V")
+            tv = threading.Thread(target=voice); tv.start()
+            while pool.gate.queued < 1:
+                pass
+            self.assertTrue(hook.should())
+            self.assertTrue(hook.pause())
+            self.assertEqual(got, ["V"])
+            self.assertTrue(held[0])
+            pool.gen_lock.release()
+            tv.join(5)
+
+
 # ─── Port dari dequant_gen16_to_tg (MMA 3/6/8-bit) vs unpack referensi ─────────────────────────
 def pack_mlx(q, bits):
     """Bit-stream LSB-first, sama dengan mlx.core.quantize."""

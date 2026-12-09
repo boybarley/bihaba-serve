@@ -111,6 +111,9 @@ def main() -> None:
                        help="Detik maksimum menunggu giliran engine chat; lewat → 503 (0 = tanpa batas)")
     p_srv.add_argument("--queue-per-client", type=int, default=4,
                        help="Request chat bersamaan per klien (field 'user' atau IP); lebih → 429 (0 = tanpa batas)")
+    p_srv.add_argument("--queue-slice", type=float, default=0.0,
+                       help="Detik: chat panjang disela (lalu dilanjutkan) bila klien lain menunggu; 0 = mati. "
+                            "Giliran asisten suara selalu boleh menyela chat (engine qwen35)")
     p_srv.add_argument("--top-k", type=int, default=0, help="Override MoE active experts (e.g. 4)")
     p_srv.add_argument("--spec", type=int, default=7, help="Max speculative draft tokens (0..7)")
     p_srv.add_argument("--max-seq", type=int, default=16384)
@@ -317,6 +320,7 @@ def main() -> None:
         pool.gate.max_queue = max(0, args.queue_max)
         pool.gate.timeout_s = max(0.0, args.queue_timeout)
         pool.gate.per_client = max(0, args.queue_per_client)
+        pool.gate.slice_s = max(0.0, args.queue_slice)
         if args.mem_budget_gb > 0:
             pool.mem_budget = int(args.mem_budget_gb * 2**30)
         pool.start_idle_monitor()

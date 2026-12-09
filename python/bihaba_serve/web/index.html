@@ -382,7 +382,7 @@ const I18N = {
     "tts.voice": "Suara text-to-speech", "tts.voiceDef": "suara bawaan", "msg.speak": "🔊 baca", "msg.speakStop": "■ diam",
     "tts.fail": "Text-to-speech: {e}", "tts.onT": "Jawaban akan dibacakan", "tts.offT": "Pembacaan otomatis mati",
     "srv.btn": "🖥 server", "srv.btnT": "Mode server: pantau request, latensi, proses, dan akses (bukan chat)",
-    "srv.status": "status", "srv.uptime": "uptime", "srv.req": "request", "srv.rpm": "{n}/menit", "srv.active": "berjalan", "srv.queue": "antrean engine", "srv.qsub": "tunggu p95 {v}", "srv.rej": "ditolak (429/503)", "srv.rejsub": "{f} penuh · {c} per klien · {t} timeout · {x} putus",
+    "srv.status": "status", "srv.uptime": "uptime", "srv.req": "request", "srv.rpm": "{n}/menit", "srv.active": "berjalan", "srv.queue": "antrean engine", "srv.qsub": "tunggu p95 {v} · disela {p}×", "srv.rej": "ditolak (429/503)", "srv.rejsub": "{f} penuh · {c} per klien · {t} timeout · {x} putus",
     "srv.errors": "error", "srv.tokens": "token keluar", "srv.tokIn": "{n} masuk", "srv.ttft": "TTFT chat p50",
     "srv.p95": "p95 {v}", "srv.tps": "tok/s chat", "srv.model": "model chat", "srv.models": "{n} di katalog",
     "srv.eps": "ENDPOINT", "srv.recent": "REQUEST TERAKHIR", "srv.procs": "PROSES & MEMORI", "srv.access": "AKSES & CONTOH",
@@ -449,7 +449,7 @@ const I18N = {
     "tts.voice": "Text-to-speech voice", "tts.voiceDef": "default voice", "msg.speak": "🔊 read", "msg.speakStop": "■ quiet",
     "tts.fail": "Text-to-speech: {e}", "tts.onT": "Answers will be read aloud", "tts.offT": "Reading aloud is off",
     "srv.btn": "🖥 server", "srv.btnT": "Server mode: monitor requests, latency, processes and access (instead of chat)",
-    "srv.status": "status", "srv.uptime": "uptime", "srv.req": "requests", "srv.rpm": "{n}/min", "srv.active": "in flight", "srv.queue": "engine queue", "srv.qsub": "wait p95 {v}", "srv.rej": "rejected (429/503)", "srv.rejsub": "{f} full · {c} per client · {t} timeout · {x} gone",
+    "srv.status": "status", "srv.uptime": "uptime", "srv.req": "requests", "srv.rpm": "{n}/min", "srv.active": "in flight", "srv.queue": "engine queue", "srv.qsub": "wait p95 {v} · preempted {p}×", "srv.rej": "rejected (429/503)", "srv.rejsub": "{f} full · {c} per client · {t} timeout · {x} gone",
     "srv.errors": "errors", "srv.tokens": "tokens out", "srv.tokIn": "{n} in", "srv.ttft": "chat TTFT p50",
     "srv.p95": "p95 {v}", "srv.tps": "chat tok/s", "srv.model": "chat model", "srv.models": "{n} in catalog",
     "srv.eps": "ENDPOINTS", "srv.recent": "RECENT REQUESTS", "srv.procs": "PROCESSES & MEMORY", "srv.access": "ACCESS & EXAMPLES",
@@ -1238,7 +1238,7 @@ function srvRender(m) {
     card(t("srv.req"), fmtN(m.requests_total), t("srv.rpm", { n: m.rpm_1m })) +
     card(t("srv.active"), m.active, "") +
     card(t("srv.errors"), fmtN(m.errors_total), "", m.errors_total > 0) +
-    (q ? card(t("srv.queue"), q.queued + (q.busy ? " + 1" : ""), t("srv.qsub", { v: fmtMsN(q.wait_p95_ms) }), q.queued > 0) +
+    (q ? card(t("srv.queue"), q.queued + (q.busy ? " + 1" : ""), t("srv.qsub", { v: fmtMsN(q.wait_p95_ms), p: q.preempted ?? 0 }), q.queued > 0) +
       card(t("srv.rej"), fmtN(rej), t("srv.rejsub", { f: q.queue_full, c: q.client_limit, t: q.timeout, x: q.cancelled }), rej > 0) : "") +
     card(t("srv.tokens"), fmtN(m.tokens_out_total), t("srv.tokIn", { n: fmtN(m.tokens_in_total) })) +
     card(t("srv.ttft"), fmtMsN(chat.ttft_p50_ms), t("srv.p95", { v: fmtMsN(chat.ttft_p95_ms) })) +

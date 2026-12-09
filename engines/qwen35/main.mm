@@ -36,6 +36,11 @@
 // Handler hanya menyetel flag atomik; loop generasi memeriksanya tiap langkah.
 static std::atomic<bool> g_cancel{false};
 static void on_sigusr1(int) { g_cancel.store(true, std::memory_order_relaxed); }
+// 1.8.6.dev1: SIGUSR2 = "yield" (preemption antar giliran): berhenti seperti cancel, tetapi state akhir tetap disimpan
+// ke LRU checkpoint (jalur snap_end) → request lanjutan dengan prompt + token yang sudah keluar me-restore lalu
+// mem-prefill 1 token saja. Tanpa snapshot (tergusur / BIHABA_CKPT_MB=0) lanjutan tetap benar lewat prefill penuh.
+static std::atomic<bool> g_yield{false};
+static void on_sigusr2(int) { g_yield.store(true, std::memory_order_relaxed); g_cancel.store(true, std::memory_order_relaxed); }
 
 struct NormParams       { int32_t dim; float eps; };
 struct QMVParams        { int32_t K, N, gs_shift; };
@@ -3845,6 +3850,9 @@ int main(int argc, char** argv) {
         struct sigaction sa{};
         sa.sa_handler = on_sigusr1; sa.sa_flags = SA_RESTART; sigemptyset(&sa.sa_mask);
         sigaction(SIGUSR1, &sa, nullptr);
+        struct sigaction sy{};
+        sy.sa_handler = on_sigusr2; sy.sa_flags = SA_RESTART; sigemptyset(&sy.sa_mask);
+        sigaction(SIGUSR2, &sy, nullptr);
     }
     @autoreleasepool {
         if (argc < 2) {
@@ -4375,7 +4383,7 @@ int main(int argc, char** argv) {
         }
 
         if (daemon_mode) {
-            printf("{\"ready\":true,\"cancel\":true,\"version\":\"v15\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":%d,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d}\n",
+            printf("{\"ready\":true,\"cancel\":true,\"yield\":true,\"version\":\"v15\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":%d,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d}\n",
                    eng.arch_name.c_str(), eng.model_dir.c_str(), eng.top_k, max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk);
             fflush(stdout);
             std::string line;
@@ -4509,16 +4517,19 @@ int main(int argc, char** argv) {
                 g_req_fresh_oa = req[@"seed"] != nil;
 
                 g_cancel.store(false, std::memory_order_relaxed);
+                g_yield.store(false, std::memory_order_relaxed);
                 eng.pending_ckpt_at = (req[@"ckpt_at"] && !has_img) ? [req[@"ckpt_at"] intValue] : -1;
                 SpecStats st = generate_adaptive(eng, pids, prefix_len, mt, sp_k, sc, cost, true);
                 int n_dec = std::max(0, int(st.tokens.size()) - 1);
                 double tps = (st.decode_ms > 0.0) ? (n_dec * 1000.0 / st.decode_ms) : 0.0;
-                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"proposed\":%d,\"accepted\":%d,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"vit_ms\":%.1f,\"prompt_toks\":%zu,\"vis_reuse\":%s}\n",
+                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"proposed\":%d,\"accepted\":%d,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"vit_ms\":%.1f,\"prompt_toks\":%zu,\"vis_reuse\":%s,\"cancelled\":%s}\n",
                        n_dec, st.decode_ms, st.prefill_ms, st.reused, eng.ram_snap.pos, tps, double(n_dec) / std::max(st.steps, 1),
-                       st.proposed, st.accepted, eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6, vit_ms, pids.size(), vis_compat ? "true" : "false");
+                       st.proposed, st.accepted, eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6, vit_ms, pids.size(), vis_compat ? "true" : "false",
+                       g_cancel.load(std::memory_order_relaxed) ? "true" : "false");
                 fflush(stdout);
                 // setelah "done" terkirim (tidak menambah latensi klien); tidak untuk gambar (token pad sama untuk gambar berbeda)
-                if ([req[@"snap_end"] boolValue] && !has_img && !vis_tainted && !g_cancel.load(std::memory_order_relaxed))
+                if ((([req[@"snap_end"] boolValue] && !g_cancel.load(std::memory_order_relaxed)) ||
+                     g_yield.load(std::memory_order_relaxed)) && !has_img && !vis_tainted)
                     eng.ckpt_add_end_turn();
             }
         }
