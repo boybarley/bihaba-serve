@@ -29,6 +29,7 @@ import re
 import threading
 import time
 
+from .gate import Busy, Cancelled
 from .live import LiveSession, WsClosed, WsConn
 
 DEFAULT_SYSTEM = ("Kamu asisten suara. Jawab singkat dan alami seperti berbicara, dalam bahasa pengguna. "
@@ -125,6 +126,7 @@ class Assistant:
         self.cancel = threading.Event()
         self.active = threading.Event()
         self.turn_id = 0
+        self.client = f"voice:{id(self):x}"   # kunci keadilan antrean engine: satu per koneksi
         self.worker = threading.Thread(target=self._loop, daemon=True)
         self.worker.start()
 
@@ -175,6 +177,38 @@ class Assistant:
             except Exception as exc:          # satu giliran gagal tidak menutup percakapan
                 self.ws.send_json({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
 
+    def _llm(self, n, t0, msgs, split, parts, sentences, stats) -> str | None:
+        """Satu balasan LLM lewat gerbang engine berprioritas "voice": delta ke klien, kalimat ke antrean TTS.
+        Melempar gate.Busy / gate.Cancelled bila tidak mendapat giliran. Kembali: pesan galat engine atau None."""
+        err = None
+
+        def queued(pos):
+            self.ws.send_json({"type": "reply.queued", "turn": n, "position": pos})
+
+        with self.pool.session(self.model, prio="voice", client=self.client, cancelled=self.cancel.is_set,
+                               on_queued=queued) as d:
+            stats["queue_ms"] = round(getattr(d, "queue_ms", 0.0) or 0.0)
+            gen = d.stream_tokens(msgs, **self.gen_kw)
+            try:
+                for ev in gen:
+                    if self.cancel.is_set():
+                        break
+                    if "delta" in ev:
+                        if stats["first_token_ms"] is None:
+                            stats["first_token_ms"] = round((time.monotonic() - t0) * 1000)
+                        parts.append(ev["delta"])
+                        self.ws.send_json({"type": "reply.delta", "turn": n, "text": ev["delta"]})
+                        for s in split.feed(ev["delta"]):
+                            sentences.put(s)
+                    elif "error" in ev:
+                        err = ev["error"]
+                    elif "stats" in ev:
+                        stats["llm"] = {k: ev["stats"].get(k) for k in ("tokens", "decode_tps", "prefill_tps")
+                                        if k in ev["stats"]}
+            finally:
+                gen.close()
+        return err
+
     def _turn(self, user: str, asr_lang: str | None) -> None:
         self.turn_id += 1
         n = self.turn_id
@@ -213,26 +247,12 @@ class Assistant:
         split, parts, llm_err = SentenceSplitter(), [], None
         try:
             msgs = self.history[:1] + self.history[1:][-MAX_HISTORY:]
-            with self.pool.session(self.model) as d:
-                gen = d.stream_tokens(msgs, **self.gen_kw)
-                try:
-                    for ev in gen:
-                        if self.cancel.is_set():
-                            break
-                        if "delta" in ev:
-                            if stats["first_token_ms"] is None:
-                                stats["first_token_ms"] = round((time.monotonic() - t0) * 1000)
-                            parts.append(ev["delta"])
-                            self.ws.send_json({"type": "reply.delta", "turn": n, "text": ev["delta"]})
-                            for s in split.feed(ev["delta"]):
-                                sentences.put(s)
-                        elif "error" in ev:
-                            llm_err = ev["error"]
-                        elif "stats" in ev:
-                            stats["llm"] = {k: ev["stats"].get(k) for k in ("tokens", "decode_tps", "prefill_tps")
-                                            if k in ev["stats"]}
-                finally:
-                    gen.close()
+            try:
+                llm_err = self._llm(n, t0, msgs, split, parts, sentences, stats)
+            except Cancelled:                 # barge-in selagi menunggu giliran engine
+                pass
+            except Busy as exc:
+                llm_err = exc.message
             if not self.cancel.is_set():
                 for s in split.flush():
                     sentences.put(s)

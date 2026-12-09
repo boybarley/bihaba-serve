@@ -1,6 +1,32 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Fair, bounded queue for the chat engine
+- **Before:** every chat request simply waited on one lock. The queue had no limit and no timeout, and the order was not guaranteed. A client that had already gone still got its turn and used the engine, and a voice-assistant turn waited behind long chat answers.
+- **`gate.py` (standard library only)** sits in front of the engine for chat completions, `state/bake` and `state/clear`, and for assistant turns:
+  - **Priority:** voice, then chat, then background (kept for later pre-encoding and prefill work).
+  - **Fairness between clients:** the OpenAI `user` field or the IP identifies a client, and each assistant connection is its own client. Only each client's oldest request competes, and the client that has waited longest since it was last served goes next.
+  - **Limits:** `--queue-max` (16) waiting and `--queue-per-client` (4) running or waiting give `429`. `--queue-timeout` (120 s) gives `503`. Both answers carry `Retry-After`, from a moving average of how long a request holds the engine, and an error `code` (`queue_full`, `client_limit`, `queue_timeout`).
+  - **Cancellation while waiting:** an HTTP client that disconnects (EOF seen with `MSG_PEEK`) is dropped and recorded as 499; an assistant turn interrupted by barge-in, or a closed connection, is dropped too. Neither touches the engine.
+  - **Reentrant** on the same thread, so a nested session cannot deadlock. A request on an idle engine takes the fast path with no waiting.
+- **Visible:**
+  - the assistant sends `reply.queued` with the position;
+  - `/v1/metrics` has `queue`, and each request has `queue_ms`;
+  - `/health` has `queued`;
+  - the dashboard shows the engine queue and the refusals;
+  - the chat shows "retry in N s" from `Retry-After`, and CORS exposes the header.
+- **`scripts/cek_antrean.py`** checks a running server. It compares answers under concurrent load with sequential ones (temperature 0), so the session cache must not mix users. It also checks that users alternate and that `429` comes past the per-client limit.
+- **Offline tests (80):**
+  - priority and round-robin order;
+  - a sequential client cannot starve others;
+  - full queue, per-client limit, timeout and cancellation, with no ticket left behind;
+  - reentrancy;
+  - the queue position;
+  - over HTTP: `429` with `Retry-After`, a disconnect while waiting that leaves the engine unused, and 499, 429 and `queue_ms` in `/v1/metrics`;
+  - assistant: `reply.queued`, barge-in while waiting, and priority over a chat request that was queued earlier.
+
+  All existing HTTP tests now run through the real queue.
+
 ### Server mode (simple) and `/v1/metrics`
 - **Request recorder** (`metrics.py`, standard library only). Every `/v1/*` request is recorded once it finishes, apart from the UI's own polling: method, endpoint, status, duration, and for chat and speech the model, tokens in and out, time to the first token or first audio, and tok/s. It keeps bounded buffers (the last 200 requests, the last 500 durations per endpoint) and costs a few microseconds per request; summaries are computed only when asked for. Status is taken from `send_response`, so errors and refusals are counted as well. Exceptions are recorded as 500.
 - **`GET /v1/metrics`** (API key when set): totals, requests in flight, requests per minute (last minute and 15-minute average), tokens in and out, per-endpoint p50/p95 duration with TTFT p50/p95 and average tok/s, the 50 most recent requests, engine processes per slot with their resident memory (one `ps` call), RAM and the model memory budget, access settings, and the chat model and catalog.

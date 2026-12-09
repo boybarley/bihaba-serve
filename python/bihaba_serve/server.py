@@ -14,6 +14,8 @@ from __future__ import annotations
 import hmac
 import json
 import re
+import select
+import socket
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -97,18 +99,50 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             self._mx_run(self._do_GET)
 
         def do_POST(self):
-            self._mx_run(self._do_POST)
+            self._mx_run(self._post_gated)
+
+        def _post_gated(self):
+            """Penolakan gerbang engine (gate.Busy) dilempar sebelum header apa pun terkirim → jawab 429/503 + Retry-After.
+            Klien yang putus selama antre (gate.Cancelled) tidak dijawab; dicatat 499 seperti nginx."""
+            from .gate import Busy, Cancelled
+            try:
+                self._do_POST()
+            except Busy as exc:
+                self._send_json(exc.status, {"error": {"message": exc.message, "type": "server_busy", "code": exc.code}},
+                                headers={"Retry-After": str(exc.retry_after)})
+            except Cancelled:
+                self._mx_status = 499
+                self.close_connection = True
+
+        def _client_id(self, req: dict) -> str:
+            """Kunci keadilan antrean: field OpenAI 'user' bila ada, selain itu IP klien."""
+            u = req.get("user") if isinstance(req, dict) else None
+            return f"user:{str(u)[:64]}" if u else f"ip:{self.client_address[0]}"
+
+        def _peer_gone(self) -> bool:
+            """Klien menutup koneksi selama request menunggu giliran? (EOF terbaca tanpa mengonsumsi data)."""
+            try:
+                r, _, _ = select.select([self.connection], [], [], 0)
+                return bool(r) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except (OSError, ValueError):
+                return True
+
+        def _session(self, req: dict):
+            return pool.session(req.get("model"), prio="chat", client=self._client_id(req), cancelled=self._peer_gone)
 
         def _send_cors(self):
             if cors_origin:
                 self.send_header("Access-Control-Allow-Origin", cors_origin)
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
+                self.send_header("Access-Control-Expose-Headers", "Retry-After")
 
-        def _send_json(self, code: int, obj: dict):
+        def _send_json(self, code: int, obj: dict, headers: dict | None = None):
             body = json.dumps(obj).encode()
             self.send_response(code)
             self._send_cors()
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -219,6 +253,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     "asr_model": next(iter(getattr(pool, 'asr_catalog', {})), None),
                     "tts_model": pool.tts_name() if hasattr(pool, "tts_name") else getattr(pool, "tts_spec", None),
                     "total_requests": pool.total_requests,
+                    "queued": pool.gate.queued if getattr(pool, "gate", None) else 0,
                     "uptime_sec": round(time.time() - pool.started_at, 1),
                 })
                 return
@@ -244,6 +279,8 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                                  "processes": engine_processes(pool)}
                 out["access"] = {"host": host, "port": port, "api_key": bool(api_key), "cors": cors_origin or None,
                                  "exposed": host not in ("127.0.0.1", "localhost", "::1")}
+                gate = getattr(pool, "gate", None)
+                out["queue"] = gate.snapshot() if gate is not None else None
                 out["models"] = {"chat": pool.active.model_name if getattr(pool, "active", None) else None,
                                  "catalog": list(getattr(pool, "catalog", {}) or {})}
                 self._send_json(200, out)
@@ -488,7 +525,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 return
 
             if self.path == "/v1/state/clear":
-                with pool.session(req.get("model")) as daemon:
+                with self._session(req) as daemon:
                     res = daemon.clear_state()
                 self._send_json(200 if res.get("cleared") else 400, res)
                 return
@@ -498,7 +535,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 if err:
                     self._send_json(403, {"error": {"message": err}})
                     return
-                with pool.session(req.get("model")) as daemon:
+                with self._session(req) as daemon:
                     res = daemon.bake_system_prompt(str(req.get("system", "")), path)
                 self._send_json(200 if res.get("baked") else 400, res)
                 return
@@ -533,7 +570,8 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             cid = f"chatcmpl-bihaba-{int(time.time() * 1000)}"
             created = int(time.time())
 
-            with pool.session(req.get("model")) as daemon:
+            with self._session(req) as daemon:
+                self._mx = {"model": daemon.model_name, "queue_ms": getattr(daemon, "queue_ms", None)}
                 if stream:
                     self.send_response(200)
                     self._send_cors()
@@ -544,7 +582,6 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     self.close_connection = True
                     gen = daemon.stream_tokens(messages, **gen_kw)
                     t_req = time.monotonic()
-                    self._mx = {"model": daemon.model_name}
                     try:
                         for ev in gen:
                             if "delta" in ev and "ttft_ms" not in self._mx:
@@ -578,7 +615,6 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 else:
                     parts, st, err = [], {}, None
                     t_req = time.monotonic()
-                    self._mx = {"model": daemon.model_name}
                     for ev in daemon.stream_tokens(messages, **gen_kw):
                         if "delta" in ev:
                             if "ttft_ms" not in self._mx:

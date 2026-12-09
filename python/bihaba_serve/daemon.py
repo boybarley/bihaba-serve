@@ -553,6 +553,8 @@ class ModelPool:
         # Satu engine = satu GPU stream. Lock ini dipegang selama swap DAN selama satu request penuh, sehingga
         # hot-swap tidak bisa menutup daemon yang sedang dipakai request lain (race di versi lama).
         self.gen_lock = threading.RLock()
+        from .gate import EngineGate
+        self.gate = EngineGate()          # antrean adil berprioritas di depan gen_lock (batas, timeout, 429/503)
         self.catalog: dict[str, ModelInfo] = {}
         self.active: EngineDaemon | None = None
         self.total_requests = 0
@@ -749,10 +751,16 @@ class ModelPool:
         threading.Thread(target=loop, daemon=True).start()
 
     @contextmanager
-    def session(self, requested_model: str | None = None):
-        """Pakai: `with pool.session(model) as daemon: ...` — aman terhadap hot-swap bersamaan."""
-        with self.gen_lock:
-            yield self.get_daemon(requested_model)
+    def session(self, requested_model: str | None = None, prio: str = "chat", client: str | None = None,
+                cancelled=None, on_queued=None):
+        """Pakai: `with pool.session(model) as daemon: ...` — aman terhadap hot-swap bersamaan. Masuk lewat gerbang
+        (gate.EngineGate): bisa melempar gate.Busy (antrean penuh / timeout) atau gate.Cancelled (cancelled() benar
+        selama menunggu). Atribut daemon.queue_ms = lama menunggu giliran."""
+        with self.gate.slot(prio, client, cancelled, on_queued) as tk:
+            with self.gen_lock:
+                d = self.get_daemon(requested_model)
+                d.queue_ms = getattr(tk, "wait_ms", 0.0)
+                yield d
 
     def get_daemon(self, requested_model: str | None = None) -> EngineDaemon:
         with self.gen_lock, self.pool_lock:

@@ -219,18 +219,22 @@ class _FakeDaemon:
 class _FakePool:
     def __init__(self):
         import contextlib, time
+        from bihaba_serve.gate import EngineGate
         self.active = _FakeDaemon()
         self.catalog = {}
         self.total_requests = 0
         self.started_at = time.time()
+        self.gate = EngineGate()          # gerbang asli: semua tes HTTP ikut melewati antrean
         self._cm = contextlib.contextmanager
 
-    def session(self, model=None):
+    def session(self, model=None, prio="chat", client=None, cancelled=None, on_queued=None):
         import contextlib
 
         @contextlib.contextmanager
         def cm():
-            yield self.active
+            with self.gate.slot(prio, client, cancelled, on_queued) as tk:
+                self.active.queue_ms = tk.wait_ms
+                yield self.active
         return cm()
 
 
@@ -796,6 +800,214 @@ class TestVision(unittest.TestCase):
                 self.assertEqual(dm.materialize_image(p1, allow_local=True), str(Path(p1).resolve()))
             finally:
                 dm.IMAGE_CACHE_DIR = old
+
+
+class TestGate(unittest.TestCase):
+    """Gerbang engine: prioritas, keadilan antar klien, batas, timeout, batal, reentran."""
+
+    def _hold(self, g, **kw):
+        """Pegang slot di thread lain sampai event dilepas; kembali (event_lepas, thread)."""
+        got, rel = threading.Event(), threading.Event()
+
+        def run():
+            with g.slot(**kw):
+                got.set()
+                rel.wait(10)
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        self.assertTrue(got.wait(5))
+        return rel, th
+
+    def _enqueue(self, g, order, label, **kw):
+        def run():
+            try:
+                with g.slot(**kw):
+                    order.append(label)
+            except Exception as exc:          # dicatat agar tes bisa memeriksa
+                order.append(f"{label}:{type(exc).__name__}")
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        return th
+
+    def _wait_queued(self, g, n):
+        import time as _t
+        for _ in range(200):
+            if g.queued >= n:
+                return
+            _t.sleep(0.01)
+        self.fail(f"antrean tidak mencapai {n}")
+
+    def test_priority_then_round_robin(self):
+        from bihaba_serve.gate import EngineGate
+        g = EngineGate(max_queue=0, timeout_s=0, per_client=0)
+        rel, th0 = self._hold(g, client="x")
+        order, ths = [], []
+        for label, kw in [("a1", dict(client="A")), ("a2", dict(client="A")), ("a3", dict(client="A")),
+                          ("b1", dict(client="B")), ("bg", dict(client="C", prio="background")),
+                          ("v1", dict(client="V", prio="voice"))]:
+            ths.append(self._enqueue(g, order, label, **kw))
+            self._wait_queued(g, len(ths))
+        rel.set(); th0.join(5)
+        for t in ths:
+            t.join(5)
+        # suara dulu; lalu A dan B bergantian walau A datang lebih dulu dengan 3 request; latar paling akhir
+        self.assertEqual(order, ["v1", "a1", "b1", "a2", "a3", "bg"])
+        self.assertEqual(g.snapshot()["served"], 7)
+
+    def test_sequential_client_cannot_starve_others(self):
+        from bihaba_serve.gate import EngineGate
+        g = EngineGate(max_queue=0, timeout_s=0, per_client=0)
+        with g.slot(client="B"):
+            pass                              # B baru saja dilayani
+        rel, th0 = self._hold(g, client="B")
+        order = []
+        ta = self._enqueue(g, order, "a", client="A")
+        self._wait_queued(g, 1)
+        tb = self._enqueue(g, order, "b", client="B")
+        self._wait_queued(g, 2)
+        rel.set(); th0.join(5); ta.join(5); tb.join(5)
+        self.assertEqual(order, ["a", "b"])
+
+    def test_limits_timeout_cancel(self):
+        import time as _t
+        from bihaba_serve.gate import Busy, Cancelled, EngineGate
+        g = EngineGate(max_queue=1, timeout_s=0.3, per_client=2)
+        rel, th0 = self._hold(g, client="A")
+        order = []
+        t1 = self._enqueue(g, order, "q", client="B")
+        self._wait_queued(g, 1)
+        with self.assertRaises(Busy) as cm:                       # antrean penuh
+            with g.slot(client="C"):
+                pass
+        self.assertEqual((cm.exception.status, cm.exception.code), (429, "queue_full"))
+        self.assertGreaterEqual(cm.exception.retry_after, 1)
+        g.max_queue = 0
+        with self.assertRaises(Busy) as cm:                       # A: 1 berjalan + 1 antre = batas 2
+            self._enqueue(g, order, "a2", client="A")
+            self._wait_queued(g, 2)
+            with g.slot(client="A"):
+                pass
+        self.assertEqual(cm.exception.code, "client_limit")
+        t0 = _t.monotonic()
+        with self.assertRaises(Busy) as cm:                       # timeout menunggu
+            with g.slot(client="D"):
+                pass
+        self.assertEqual((cm.exception.status, cm.exception.code), (503, "queue_timeout"))
+        self.assertLess(_t.monotonic() - t0, 2.0)
+        flag = threading.Event(); flag.set()
+        with self.assertRaises(Cancelled):                        # batal selagi menunggu
+            with g.slot(client="E", cancelled=flag.is_set):
+                pass
+        rel.set(); th0.join(5); t1.join(5)
+        _t.sleep(0.4)
+        snap = g.snapshot()
+        self.assertEqual(snap["queued"], 0)                       # tiket yang gagal tidak tertinggal
+        self.assertEqual((snap["queue_full"], snap["client_limit"], snap["cancelled"]), (1, 1, 1))
+        self.assertGreaterEqual(snap["timeout"], 1)
+        with g.slot(client="Z") as tk:                            # gerbang tetap sehat
+            self.assertLess(tk.wait_ms, 100)
+
+    def test_reentrant_same_thread(self):
+        from bihaba_serve.gate import EngineGate
+        g = EngineGate()
+        with g.slot(client="A"):
+            with g.slot(client="A"):
+                self.assertTrue(g.snapshot()["busy"])
+            self.assertTrue(g.snapshot()["busy"])
+        self.assertFalse(g.snapshot()["busy"])
+
+    def test_on_queued_reports_position(self):
+        from bihaba_serve.gate import EngineGate
+        g = EngineGate()
+        rel, th0 = self._hold(g, client="A")
+        pos, got = [], []
+
+        def run():
+            with g.slot(client="B", on_queued=pos.append):
+                got.append(1)
+        th = threading.Thread(target=run, daemon=True); th.start()
+        self._wait_queued(g, 1)
+        rel.set(); th0.join(5); th.join(5)
+        self.assertEqual((pos, got), ([1], [1]))
+
+
+class TestQueueHTTP(unittest.TestCase):
+    """429 + Retry-After saat antrean penuh; klien yang putus selagi antre tidak memakai engine."""
+
+    @classmethod
+    def setUpClass(cls):
+        import socket, time
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); cls.port = s.getsockname()[1]; s.close()
+        cls.pool = _FakePool()
+        cls.pool.active = _ScriptDaemon("x" * 40, delay=0.05)     # ±0,5 s per request
+        cls.pool.gate.max_queue, cls.pool.gate.per_client = 1, 0
+        cls._stdout = sys.stdout
+        sys.stdout = io.StringIO()
+        threading.Thread(target=srv.run_server, args=(cls.pool, "127.0.0.1", cls.port), daemon=True).start()
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{cls.port}/health", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.05)
+        sys.stdout = cls._stdout
+
+    def _post(self, body, out):
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/chat/completions", data=json.dumps(body).encode())
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                out.append((resp.status, None, json.loads(resp.read())))
+        except urllib.error.HTTPError as e:
+            out.append((e.code, e.headers.get("Retry-After"), json.loads(e.read())))
+
+    def _wait(self, cond):
+        import time as _t
+        for _ in range(300):
+            if cond():
+                return
+            _t.sleep(0.01)
+        self.fail("kondisi tidak tercapai")
+
+    def test_queue_full_429_then_disconnect_cancels(self):
+        import socket
+        g, d = self.pool.gate, self.pool.active
+        msg = {"messages": [{"role": "user", "content": "hai"}]}
+        res, ths = [], []
+        n_seen = len(d.seen)
+        ths.append(threading.Thread(target=self._post, args=(dict(msg, user="a"), res))); ths[-1].start()
+        self._wait(lambda: g.snapshot()["busy"])
+        ths.append(threading.Thread(target=self._post, args=(dict(msg, user="b"), res))); ths[-1].start()
+        self._wait(lambda: g.queued == 1)
+        self._post(dict(msg, user="c"), res)                          # antrean (1) penuh → 429 langsung
+        code, retry, body = res[-1]
+        self.assertEqual(code, 429)
+        self.assertEqual(body["error"]["code"], "queue_full")
+        self.assertTrue(retry and int(retry) >= 1)
+        for t in ths:
+            t.join(10)
+        ok = [r for r in res if r[0] == 200]
+        self.assertEqual(len(ok), 2)
+        self.assertEqual(len(d.seen), n_seen + 2)
+
+        # klien putus selagi antre: tiketnya dibatalkan dan engine tidak dipanggil untuknya
+        g.max_queue = 4
+        c0, n_seen = g.snapshot()["cancelled"], len(d.seen)
+        th = threading.Thread(target=self._post, args=(dict(msg, user="a"), res)); th.start()
+        self._wait(lambda: g.snapshot()["busy"])
+        body = json.dumps(dict(msg, user="z")).encode()
+        sk = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        sk.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                   + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        self._wait(lambda: g.queued == 1)
+        sk.close()
+        self._wait(lambda: g.snapshot()["cancelled"] == c0 + 1)
+        th.join(10)
+        self.assertEqual(len(d.seen), n_seen + 1)
+        m = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{self.port}/v1/metrics", timeout=5).read())
+        self.assertEqual(m["queue"]["limits"]["max_queue"], 4)
+        self.assertTrue(any(r["status"] == 499 for r in m["recent"]))
+        self.assertTrue(any(r["status"] == 429 for r in m["recent"]))
+        self.assertTrue(any(r.get("queue_ms") is not None and r["queue_ms"] > 100 for r in m["recent"]))
 
 
 if __name__ == "__main__":
@@ -1569,6 +1781,63 @@ class TestAssistant(unittest.TestCase):
         self.assertNotIn("reply.done", types)
         self.assertTrue(pool.active.closed_early)    # generasi LLM dihentikan, bukan ditunggu sampai habis
         self.assertLess(sum(t == "reply.delta" for t in types), len("Kalimat pertama yang cukup panjang. " * 20) // 4)
+
+    def test_voice_turn_queues_with_priority_and_barge_in_cancels(self):
+        import time as _t
+        from bihaba_serve.voice import Assistant
+        pool = _VoicePool("Baik, jawabannya siap.", with_asr=False)
+        got, rel = threading.Event(), threading.Event()
+
+        def chat_holder():                 # request chat lain sedang memakai engine
+            with pool.gate.slot(client="ip:1"):
+                got.set(); rel.wait(10)
+        threading.Thread(target=chat_holder, daemon=True).start()
+        self.assertTrue(got.wait(5))
+        ws = _CaptureWs()
+        a = Assistant(ws, None, pool.tts, pool, {"language": "id"})
+        n0 = len(pool.active.seen)
+        a.on_final("halo", "Indonesian")
+        for _ in range(300):
+            if any(e["type"] == "reply.queued" for e in ws.ev):
+                break
+            _t.sleep(0.01)
+        q = next(e for e in ws.ev if e["type"] == "reply.queued")
+        self.assertEqual(q["position"], 1)
+        a.on_speech()                      # barge-in selagi antre → tiket dibatalkan
+        for _ in range(300):
+            if any(e["type"] in ("reply.cancelled", "reply.done", "error") for e in ws.ev):
+                break
+            _t.sleep(0.01)
+        self.assertIn("reply.cancelled", [e["type"] for e in ws.ev])
+        self.assertEqual(len(pool.active.seen), n0)          # engine tidak dipakai untuk giliran batal
+        self.assertEqual(pool.gate.queued, 0)
+
+        # giliran suara berikutnya mendahului chat yang sudah antre lebih dulu
+        order = []
+
+        def chat_waiter():
+            with pool.gate.slot(client="ip:2"):
+                order.append(len(pool.active.seen))      # berapa giliran suara sudah memakai engine saat chat masuk
+        tc = threading.Thread(target=chat_waiter, daemon=True); tc.start()
+        for _ in range(300):
+            if pool.gate.queued == 1:
+                break
+            _t.sleep(0.01)
+        a.on_final("halo lagi", "Indonesian")
+        for _ in range(300):
+            if pool.gate.queued == 2:
+                break
+            _t.sleep(0.01)
+        rel.set()
+        for _ in range(300):
+            if any(e["type"] == "reply.done" for e in ws.ev):
+                break
+            _t.sleep(0.01)
+        tc.join(5)
+        a.close()
+        done = next(e for e in ws.ev if e["type"] == "reply.done")
+        self.assertGreater(done["stats"]["queue_ms"], 0)
+        self.assertEqual(order, [n0 + 1])                     # suara sudah dilayani sebelum chat yang antre duluan
 
     def test_speech_stream_sse_and_raw(self):
         import base64

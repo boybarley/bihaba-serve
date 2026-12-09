@@ -331,7 +331,7 @@ const I18N = {
   id: {
     "nav.chats": "Daftar percakapan", "nav.settings": "Pengaturan",
     "st.connecting": "menghubungkan…", "st.ok": "terhubung", "st.busy": "menghasilkan…", "st.down": "server tidak terjangkau",
-    "st.loading": "memuat {m}…", "st.bake": "bake…", "st.listen": "asisten mendengarkan…", "st.answer": "asisten menjawab…",
+    "st.loading": "memuat {m}…", "st.bake": "bake…", "st.listen": "asisten mendengarkan…", "st.answer": "asisten menjawab…", "st.queued": "menunggu giliran engine (#{n})…", "err.retry": "{e} — coba lagi dalam {s} s",
     "chat.newBtn": "＋ Percakapan baru", "chat.new": "Percakapan baru", "chat.del": "Hapus", "chat.delA": "Hapus percakapan",
     "side.exportMd": "Ekspor percakapan ini sebagai Markdown", "side.exportJson": "Ekspor semua percakapan (JSON)", "side.importJson": "Impor JSON",
     "in.ph": "Tulis pesan… (Enter kirim, Shift+Enter baris baru)", "in.aria": "Pesan",
@@ -382,7 +382,7 @@ const I18N = {
     "tts.voice": "Suara text-to-speech", "tts.voiceDef": "suara bawaan", "msg.speak": "🔊 baca", "msg.speakStop": "■ diam",
     "tts.fail": "Text-to-speech: {e}", "tts.onT": "Jawaban akan dibacakan", "tts.offT": "Pembacaan otomatis mati",
     "srv.btn": "🖥 server", "srv.btnT": "Mode server: pantau request, latensi, proses, dan akses (bukan chat)",
-    "srv.status": "status", "srv.uptime": "uptime", "srv.req": "request", "srv.rpm": "{n}/menit", "srv.active": "berjalan",
+    "srv.status": "status", "srv.uptime": "uptime", "srv.req": "request", "srv.rpm": "{n}/menit", "srv.active": "berjalan", "srv.queue": "antrean engine", "srv.qsub": "tunggu p95 {v}", "srv.rej": "ditolak (429/503)", "srv.rejsub": "{f} penuh · {c} per klien · {t} timeout · {x} putus",
     "srv.errors": "error", "srv.tokens": "token keluar", "srv.tokIn": "{n} masuk", "srv.ttft": "TTFT chat p50",
     "srv.p95": "p95 {v}", "srv.tps": "tok/s chat", "srv.model": "model chat", "srv.models": "{n} di katalog",
     "srv.eps": "ENDPOINT", "srv.recent": "REQUEST TERAKHIR", "srv.procs": "PROSES & MEMORI", "srv.access": "AKSES & CONTOH",
@@ -398,7 +398,7 @@ const I18N = {
   en: {
     "nav.chats": "Conversations", "nav.settings": "Settings",
     "st.connecting": "connecting…", "st.ok": "connected", "st.busy": "generating…", "st.down": "server unreachable",
-    "st.loading": "loading {m}…", "st.bake": "baking…", "st.listen": "assistant listening…", "st.answer": "assistant answering…",
+    "st.loading": "loading {m}…", "st.bake": "baking…", "st.listen": "assistant listening…", "st.answer": "assistant answering…", "st.queued": "waiting for the engine (#{n})…", "err.retry": "{e} — retry in {s} s",
     "chat.newBtn": "＋ New chat", "chat.new": "New chat", "chat.del": "Delete", "chat.delA": "Delete conversation",
     "side.exportMd": "Export this conversation as Markdown", "side.exportJson": "Export all conversations (JSON)", "side.importJson": "Import JSON",
     "in.ph": "Write a message… (Enter to send, Shift+Enter for a new line)", "in.aria": "Message",
@@ -449,7 +449,7 @@ const I18N = {
     "tts.voice": "Text-to-speech voice", "tts.voiceDef": "default voice", "msg.speak": "🔊 read", "msg.speakStop": "■ quiet",
     "tts.fail": "Text-to-speech: {e}", "tts.onT": "Answers will be read aloud", "tts.offT": "Reading aloud is off",
     "srv.btn": "🖥 server", "srv.btnT": "Server mode: monitor requests, latency, processes and access (instead of chat)",
-    "srv.status": "status", "srv.uptime": "uptime", "srv.req": "requests", "srv.rpm": "{n}/min", "srv.active": "in flight",
+    "srv.status": "status", "srv.uptime": "uptime", "srv.req": "requests", "srv.rpm": "{n}/min", "srv.active": "in flight", "srv.queue": "engine queue", "srv.qsub": "wait p95 {v}", "srv.rej": "rejected (429/503)", "srv.rejsub": "{f} full · {c} per client · {t} timeout · {x} gone",
     "srv.errors": "errors", "srv.tokens": "tokens out", "srv.tokIn": "{n} in", "srv.ttft": "chat TTFT p50",
     "srv.p95": "p95 {v}", "srv.tps": "chat tok/s", "srv.model": "chat model", "srv.models": "{n} in catalog",
     "srv.eps": "ENDPOINTS", "srv.recent": "RECENT REQUESTS", "srv.procs": "PROCESSES & MEMORY", "srv.access": "ACCESS & EXAMPLES",
@@ -790,7 +790,10 @@ async function generate() {
     if (params.fixed_seed) body.seed = 42;
     const { base } = conn();
     const r = await fetch(base + "/v1/chat/completions", { method: "POST", headers: headers(true), body: JSON.stringify(body), signal: controller.signal });
-    if (!r.ok || !r.body) { const j = await r.json().catch(() => ({})); throw new Error(j?.error?.message || `HTTP ${r.status}`); }
+    if (!r.ok || !r.body) {
+      const j = await r.json().catch(() => ({})), e = j?.error?.message || `HTTP ${r.status}`, ra = r.headers.get("Retry-After");
+      throw new Error(ra && (r.status === 429 || r.status === 503) ? t("err.retry", { e, s: ra }) : e);
+    }
     const reader = r.body.getReader(), dec = new TextDecoder(); let buf = "";
     while (true) {
       const { value, done } = await reader.read();
@@ -998,6 +1001,7 @@ async function asstStart() {
       if (b) { b.innerHTML = botHtml(asst.bot, true); $("log").scrollTop = $("log").scrollHeight; }
     }
     else if (m.type === "audio") asst.hdr = m;
+    else if (m.type === "reply.queued") setStatus("busy", t("st.queued", { n: m.position }));
     else if (m.type === "reply.done" || m.type === "reply.cancelled") {
       if (m.type === "reply.cancelled") { asstStopAudio(); if (asst.bot) asst.bot.content += " …"; }
       if (asst.bot && m.stats) asst.bot.ttft = m.stats.first_audio_ms;
@@ -1226,6 +1230,7 @@ const fmtMsN = (v) => v == null ? "—" : fmtMs(Number(v));
 function srvRender(m) {
   srvLast = m;
   const chat = m.endpoints["/v1/chat/completions"] || {};
+  const q = m.queue, rej = q ? q.queue_full + q.client_limit + q.timeout : 0;
   const card = (k, v, sub, warn) => `<div class="card"><div class="k">${esc(k)}</div><div class="v${warn ? " warn" : ""}">${esc(String(v))}</div><div class="s">${esc(sub || "")}</div></div>`;
   $("dCards").innerHTML =
     card(t("srv.status"), health ? "OK" : "—", "v" + (m.version || "?")) +
@@ -1233,6 +1238,8 @@ function srvRender(m) {
     card(t("srv.req"), fmtN(m.requests_total), t("srv.rpm", { n: m.rpm_1m })) +
     card(t("srv.active"), m.active, "") +
     card(t("srv.errors"), fmtN(m.errors_total), "", m.errors_total > 0) +
+    (q ? card(t("srv.queue"), q.queued + (q.busy ? " + 1" : ""), t("srv.qsub", { v: fmtMsN(q.wait_p95_ms) }), q.queued > 0) +
+      card(t("srv.rej"), fmtN(rej), t("srv.rejsub", { f: q.queue_full, c: q.client_limit, t: q.timeout, x: q.cancelled }), rej > 0) : "") +
     card(t("srv.tokens"), fmtN(m.tokens_out_total), t("srv.tokIn", { n: fmtN(m.tokens_in_total) })) +
     card(t("srv.ttft"), fmtMsN(chat.ttft_p50_ms), t("srv.p95", { v: fmtMsN(chat.ttft_p95_ms) })) +
     card(t("srv.tps"), chat.tps_avg ?? "—", "") +

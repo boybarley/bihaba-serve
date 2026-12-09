@@ -105,6 +105,12 @@ def main() -> None:
                        help="Batas total ukuran model yang dimuat (default 0 = 75%% RAM)")
     p_srv.add_argument("--asr-max-seq", type=int, default=16384,
                        help="Konteks engine ASR (±13 token per detik audio; 16384 ≈ 20 menit)")
+    p_srv.add_argument("--queue-max", type=int, default=16,
+                       help="Request chat yang boleh menunggu giliran; lebih dari ini → 429 (0 = tanpa batas)")
+    p_srv.add_argument("--queue-timeout", type=float, default=120.0,
+                       help="Detik maksimum menunggu giliran engine chat; lewat → 503 (0 = tanpa batas)")
+    p_srv.add_argument("--queue-per-client", type=int, default=4,
+                       help="Request chat bersamaan per klien (field 'user' atau IP); lebih → 429 (0 = tanpa batas)")
     p_srv.add_argument("--top-k", type=int, default=0, help="Override MoE active experts (e.g. 4)")
     p_srv.add_argument("--spec", type=int, default=7, help="Max speculative draft tokens (0..7)")
     p_srv.add_argument("--max-seq", type=int, default=16384)
@@ -308,6 +314,9 @@ def main() -> None:
         pool.asr_max_seq = args.asr_max_seq
         pool.tts_python = args.tts_python
         pool.idle_unload_s = max(0.0, args.idle_unload_min) * 60
+        pool.gate.max_queue = max(0, args.queue_max)
+        pool.gate.timeout_s = max(0.0, args.queue_timeout)
+        pool.gate.per_client = max(0, args.queue_per_client)
         if args.mem_budget_gb > 0:
             pool.mem_budget = int(args.mem_budget_gb * 2**30)
         pool.start_idle_monitor()

@@ -42,12 +42,14 @@ class Metrics:
         return {"t": time.time(), "m": time.monotonic(), "method": method, "path": path}
 
     def end(self, tok: dict, status: int, model: str | None = None, tokens_in: int | None = None,
-            tokens_out: int | None = None, ttft_ms: float | None = None, tps: float | None = None) -> None:
+            tokens_out: int | None = None, ttft_ms: float | None = None, tps: float | None = None,
+            queue_ms: float | None = None) -> None:
         ms = (time.monotonic() - tok["m"]) * 1000.0
         err = not (100 <= int(status or 0) < 400)
         rec = {"t": round(tok["t"], 3), "method": tok["method"], "path": tok["path"], "status": int(status or 0),
                "ms": round(ms, 1), "model": model, "tokens_in": tokens_in, "tokens_out": tokens_out,
-               "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None, "tps": tps}
+               "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None, "tps": tps,
+               "queue_ms": round(queue_ms, 1) if queue_ms is not None else None}
         with self.lock:
             self.active = max(0, self.active - 1)
             self.total += 1
