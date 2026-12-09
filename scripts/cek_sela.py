@@ -74,50 +74,64 @@ def chat_once(url, key, content, max_tokens, user):
     return time.monotonic() - t0, j
 
 
-def voice_turn(url, key, text):
-    """Satu giliran teks ke /v1/audio/assistant → (ms ke token pertama, ms ke audio pertama, stats) atau None."""
-    u = urlsplit(url)
-    sock = socket.create_connection((u.hostname, u.port or 80), timeout=120)
-    k = base64.b64encode(os.urandom(16)).decode()
-    path = "/v1/audio/assistant" + (f"?key={key}" if key else "")
-    sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {u.hostname}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                  f"Sec-WebSocket-Key: {k}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
-    resp = b""
-    while b"\r\n\r\n" not in resp:
-        resp += sock.recv(4096)
-    if b" 101 " not in resp.split(b"\r\n")[0] + b" ":
-        sock.close()
-        return None
-    sock.sendall(frame(1, json.dumps({"type": "start", "language": "id"}).encode()))
-    t0 = time.monotonic()
-    sock.sendall(frame(1, json.dumps({"type": "text", "text": text}).encode()))
-    first_tok = first_audio = None
-    stats, queued = None, None
-    while True:
-        op, data = read_frame(sock)
-        if op == 8:
-            break
-        if op == 2:
-            continue
-        m = json.loads(data)
-        t = m.get("type")
-        if t == "reply.queued":
-            queued = m.get("position")
-        elif t == "reply.delta" and first_tok is None:
-            first_tok = time.monotonic()
-        elif t == "audio" and first_audio is None:
-            first_audio = time.monotonic()
-        elif t in ("reply.done", "reply.cancelled"):
-            stats = m.get("stats") or {}
-            sock.sendall(frame(1, json.dumps({"type": "stop"}).encode()))
-        elif t == "error":
-            stats = {"error": m.get("message")}
-            sock.sendall(frame(1, json.dumps({"type": "stop"}).encode()))
-        elif t == "end":
-            break
-    sock.close()
-    ms = lambda x: round((x - t0) * 1000) if x else None   # noqa: E731
-    return {"first_tok_ms": ms(first_tok), "first_audio_ms": ms(first_audio), "stats": stats, "queued": queued}
+class VoiceConn:
+    """Koneksi /v1/audio/assistant yang dibuka (dan STT/TTS-nya dimuat) SEBELUM pengukuran: server memuat model
+    suara sebelum handshake, jadi membuka koneksi di tengah uji mengukur pemuatan, bukan antrean."""
+
+    def __init__(self, url, key):
+        u = urlsplit(url)
+        self.sock = socket.create_connection((u.hostname, u.port or 80), timeout=180)
+        k = base64.b64encode(os.urandom(16)).decode()
+        path = "/v1/audio/assistant" + (f"?key={key}" if key else "")
+        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {u.hostname}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           f"Sec-WebSocket-Key: {k}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            resp += self.sock.recv(4096)
+        self.ok = b" 101 " in resp.split(b"\r\n")[0] + b" "
+        if not self.ok:
+            self.sock.close()
+            return
+        self.sock.sendall(frame(1, json.dumps({"type": "start", "language": "id"}).encode()))
+        while True:
+            op, data = read_frame(self.sock)
+            if op == 1 and json.loads(data).get("type") == "ready":
+                break
+
+    def turn(self, text):
+        """Satu giliran teks → ms (dari pesan dikirim) ke token pertama / audio pertama, stats reply.done."""
+        t0 = time.monotonic()
+        self.sock.sendall(frame(1, json.dumps({"type": "text", "text": text}).encode()))
+        first_tok = first_audio = None
+        stats, queued = None, None
+        while stats is None:
+            op, data = read_frame(self.sock)
+            if op == 8:
+                break
+            if op == 2:
+                continue
+            m = json.loads(data)
+            t = m.get("type")
+            if t == "reply.queued":
+                queued = m.get("position")
+            elif t == "reply.delta" and first_tok is None:
+                first_tok = time.monotonic()
+            elif t == "audio" and first_audio is None:
+                first_audio = time.monotonic()
+            elif t in ("reply.done", "reply.cancelled"):
+                stats = m.get("stats") or {}
+            elif t == "error":
+                stats = {"error": m.get("message")}
+        ms = lambda x: round((x - t0) * 1000) if x else None   # noqa: E731
+        return {"first_tok_ms": ms(first_tok), "first_audio_ms": ms(first_audio), "stats": stats or {},
+                "queued": queued}
+
+    def close(self):
+        try:
+            self.sock.sendall(frame(1, json.dumps({"type": "stop"}).encode()))
+            self.sock.close()
+        except OSError:
+            pass
 
 
 def gaps(times):
@@ -199,23 +213,27 @@ def main():
         ok = False
         print("  ✗ --queue-slice aktif tetapi chat panjang tidak disela")
 
-    # 2) giliran asisten suara
+    # 2) giliran asisten suara — koneksi + model suara disiapkan dulu, satu giliran pemanasan
     if not a.tanpa_suara:
-        holder = {}
+        vc = VoiceConn(a.url, a.key)
+        if not vc.ok:
+            print("\n▸ asisten suara tidak tersedia (server tanpa STT/TTS?) — dilewati")
+        else:
+            w = vc.turn("Halo.")
+            print(f"\n▸ suara (pemanasan, engine kosong): token pertama {w['first_tok_ms']} ms, "
+                  f"audio pertama {w['first_audio_ms']} ms")
+            holder = {}
 
-        def intrude_voice():
-            r = voice_turn(a.url, a.key, "Sebutkan satu warna pelangi.")
-            holder["r"] = r
-            if r is None:
-                return "asisten suara tidak tersedia (server tanpa STT/TTS?) — dilewati"
-            s = r["stats"] or {}
-            return (f"giliran suara: token pertama {r['first_tok_ms']} ms, audio pertama {r['first_audio_ms']} ms, "
-                    f"antre {s.get('queue_ms', '—')} ms" + (f" (posisi {r['queued']})" if r["queued"] else "")
-                    + (f" ✗ {s['error']}" if s.get("error") else ""))
-        st2 = scenario("giliran asisten suara masuk saat chat panjang berjalan", intrude_voice)
-        r = holder.get("r")
-        if r is not None:
-            q_ms = (r["stats"] or {}).get("queue_ms")
+            def intrude_voice():
+                r = holder["r"] = vc.turn("Sebutkan satu warna pelangi.")
+                s_ = r["stats"]
+                return (f"giliran suara: token pertama {r['first_tok_ms']} ms, audio pertama {r['first_audio_ms']} ms, "
+                        f"antre {s_.get('queue_ms', '—')} ms" + (f" (posisi {r['queued']})" if r["queued"] else "")
+                        + (f" ✗ {s_['error']}" if s_.get("error") else ""))
+            st2 = scenario("giliran asisten suara masuk saat chat panjang berjalan", intrude_voice)
+            vc.close()
+            r = holder["r"]
+            q_ms = r["stats"].get("queue_ms")
             good = bool(st2.get("preempted")) and q_ms is not None and q_ms < 500
             print(f"  {'✓' if good else '✗'} suara menyela chat (disela {st2.get('preempted', 0)}×, antre {q_ms} ms < 500)")
             ok &= good
