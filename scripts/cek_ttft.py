@@ -57,14 +57,48 @@ def stream(url, key, messages, max_tokens=8):
     return (ttft - t0) * 1000 if ttft else None, text, st
 
 
+def pageins() -> int | None:
+    """Penghitung page-in macOS (vm_stat): halaman yang dibaca ulang dari disk — naik bila bobot model sempat dikeluarkan."""
+    import re
+    import subprocess
+    try:
+        out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"Pageins:\s+(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def page_size() -> int:
+    try:
+        return os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError):
+        return 16384
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8090")
     ap.add_argument("--key", default=os.environ.get("BIHABA_API_KEY"))
     ap.add_argument("--panjang", default="1000,2000,4000")
     ap.add_argument("--awal", action="store_true", help="uji pembeda TTFT percakapan baru (0a–0e) sebelum skenario biasa")
+    ap.add_argument("--idle", default=None, help="mis. 0,10,30,90: diam N detik lalu satu pesan baru pendek; dicetak TTFT "
+                                                 "dan page-in macOS selama request (beda: bobot dibaca ulang vs GPU)")
     a = ap.parse_args()
     rows = []
+    if a.idle:
+        q = [{"role": "user", "content": "Halo, siapa kamu? Jawab satu kalimat."}]
+        stream(a.url, a.key, q)                                          # titik awal hangat
+        print(f"{'diam':>6} {'TTFT':>8} {'prefill':>8} {'page-in':>9} {'dibaca ulang':>13}")
+        for w in [float(x) for x in a.idle.split(",") if x.strip()]:
+            time.sleep(w)
+            p0 = pageins()
+            ttft, _, st = stream(a.url, a.key, q)
+            p1 = pageins()
+            dp = (p1 - p0) if p0 is not None and p1 is not None else None
+            mb = f"{dp * page_size() / 1e6:.0f} MB" if dp is not None else "—"
+            print(f"{w:5.0f}s {ttft or 0:7.0f}ms {st.get('prefill_ms', 0):7.0f}ms {dp if dp is not None else '—':>9} {mb:>13}")
+        return
 
     def run(label, msgs, max_tokens=8):
         ttft, text, st = stream(a.url, a.key, msgs, max_tokens)
