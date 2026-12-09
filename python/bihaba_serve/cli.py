@@ -111,8 +111,9 @@ def main() -> None:
                        help="Detik maksimum menunggu giliran engine chat; lewat → 503 (0 = tanpa batas)")
     p_srv.add_argument("--queue-per-client", type=int, default=4,
                        help="Request chat bersamaan per klien (field 'user' atau IP); lebih → 429 (0 = tanpa batas)")
-    p_srv.add_argument("--queue-slice", type=float, default=0.0,
+    p_srv.add_argument("--queue-slice", type=float, default=2.0,
                        help="Detik: chat panjang disela (lalu dilanjutkan) bila klien lain menunggu; 0 = mati. "
+                            "Diukur M1 Max (Bihaba MoE): chat singkat pengguna kedua 2.95 → 1.12 s, chat panjang +108 ms. "
                             "Giliran asisten suara selalu boleh menyela chat (engine qwen35)")
     p_srv.add_argument("--top-k", type=int, default=0, help="Override MoE active experts (e.g. 4)")
     p_srv.add_argument("--spec", type=int, default=7, help="Max speculative draft tokens (0..7)")
