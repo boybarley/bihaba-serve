@@ -1,6 +1,21 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### The first request after a pause is no longer slow (Metal residency)
+- **Measured** with `scripts/cek_ttft.py --idle` on Bihaba MoE: after 10 s or more of idle, a 22-token prefill took 460–480 ms instead of 83 ms. macOS read 0–11 MB back from disk, so the pages were still in RAM. The weights are file mappings wrapped with `newBufferWithBytesNoCopy`; Metal wires such a buffer only while a command uses it and releases it about 2 s later, so the next request waited for the weights to be wired again. It was not a cold start, and not a new-conversation path: `--awal` showed only the first request after a pause is slow.
+- **`engines/residency.h`**, used by the qwen35 and transformer engines (chat, and speech-to-text):
+  - one `MTLResidencySet` with the weight buffers, including the GPU segments of split files (Qwen4's CPU-only PLE table stays out), plus the KV caches and DeltaNet/conv state;
+  - a heartbeat (a GCD timer every 500 ms) calls `requestResidency` until `BIHABA_RESIDENCY_KEEP_S` seconds after the last request (default 600). After that, or when macOS reports memory pressure (`kern.memorystatus_vm_pressure_level` above normal), it calls `endResidency`, so an idle server gives the memory back as before;
+  - the set is not attached to the command queue: a command buffer from a queue that holds a set waits for the whole set to be wired, which would make the first request after the set is released slower still;
+  - this is the same approach as llama.cpp's Metal backend.
+- Daemon mode only. The bench path that `uji_semua` measures is unchanged, and only timing changes, not results. Needs macOS 15 or later; on older systems it does nothing. `BIHABA_RESIDENCY_KEEP_S=0` turns it off.
+- **`scripts/cek_ttft.py`** measures TTFT per scenario: first message, follow-up, and pasted text of N tokens. It also prints the share of TTFT that is prefill, which bounds what prefill-while-typing could save. `--awal` tells new-conversation cost from first-after-pause cost; `--idle 0,10,30,…` waits and also counts macOS page-ins. The measurements also settled prefill-while-typing:
+  - follow-ups already take 89 ms;
+  - only long pastes would gain, and to keep answers identical the background prefill must stop on the 2048-token chunk grid, so a 1000- or 2000-token paste would gain nothing;
+  - a background chunk cannot be interrupted for a voice turn.
+
+  It is not built.
+
 ### Code is not read aloud
 - **The voice assistant read code blocks symbol by symbol** ("def hitung open paren x colon…"); `speakable()` only removed the backticks. A ```` ``` ```` block is now replaced by one short cue in the speech language ("Kodenya ada di layar." / "The code is on the screen."), and is silent in other languages. The code itself still appears in the chat.
 - **The cleanup stays prefix-stable, as the sentence splitter needs.** Like an unclosed `<think>`, an unclosed code block cuts the text there: nothing from inside it is spoken, and once it closes it becomes the cue.

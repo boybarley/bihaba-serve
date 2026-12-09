@@ -9,6 +9,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "../residency.h"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -4382,7 +4383,18 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        static BihabaResidency g_rset;   // bobot + KV tetap ter-wire GPU selama server dipakai (residency.h)
         if (daemon_mode) {
+            std::vector<id<MTLBuffer>> rb;
+            for (auto& mf : eng.mapped_files) {
+                if (mf.mtl_buf) rb.push_back(mf.mtl_buf);
+                for (auto& sg : mf.segs) if (sg.buf) rb.push_back(sg.buf);
+            }
+            for (auto* v : {&eng.k_caches, &eng.v_caches, &eng.conv_states, &eng.dn_states})
+                for (id<MTLBuffer> b : *v) if (b) rb.push_back(b);
+            if (g_rset.start(eng.dev, rb))
+                fprintf(stderr, "▸ residency: %d buffer, %.1f GB dijaga ter-wire GPU hingga %.0f s setelah request terakhir\n",
+                        g_rset.n, g_rset.bytes / 1e9, g_rset.keep_s);
             printf("{\"ready\":true,\"cancel\":true,\"yield\":true,\"version\":\"v15\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":%d,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d}\n",
                    eng.arch_name.c_str(), eng.model_dir.c_str(), eng.top_k, max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk);
             fflush(stdout);
@@ -4398,6 +4410,8 @@ int main(int argc, char** argv) {
             }
             while (std::getline(std::cin, line)) {
                 if (line.empty()) continue;
+                g_rset.touch();
+                struct TouchAtEnd { ~TouchAtEnd() { g_rset.touch(); } } touch_at_end;   // juga saat request selesai
                 NSData* reqData = [NSData dataWithBytes:line.data() length:line.size()];
                 NSDictionary* req = [NSJSONSerialization JSONObjectWithData:reqData options:0 error:nil];
                 if (!req) continue;

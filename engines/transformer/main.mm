@@ -15,6 +15,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "../residency.h"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -1984,7 +1985,17 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        static BihabaResidency g_rset;   // bobot + KV tetap ter-wire GPU selama server dipakai (residency.h)
         if (daemon_mode) {
+            std::vector<id<MTLBuffer>> rb;
+            for (auto& mf : eng.mapped_files) {
+                if (mf.mtl_buf) rb.push_back(mf.mtl_buf);
+            }
+            for (auto* v : {&eng.k_caches, &eng.v_caches})
+                for (id<MTLBuffer> b : *v) if (b) rb.push_back(b);
+            if (g_rset.start(eng.dev, rb))
+                fprintf(stderr, "▸ residency: %d buffer, %.1f GB dijaga ter-wire GPU hingga %.0f s setelah request terakhir\n",
+                        g_rset.n, g_rset.bytes / 1e9, g_rset.keep_s);
             printf("{\"ready\":true,\"cancel\":true,\"version\":\"1.1\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":0,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d}\n",
                    eng.arch_name.c_str(), eng.model_dir.c_str(), max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk);
             fflush(stdout);
@@ -1992,6 +2003,8 @@ int main(int argc, char** argv) {
             std::unique_ptr<AudioTower> audio_tower;   // 1.8.5.dev7: encoder audio dimuat saat permintaan audio pertama
             while (std::getline(std::cin, line)) {
                 if (line.empty()) continue;
+                g_rset.touch();
+                struct TouchAtEnd { ~TouchAtEnd() { g_rset.touch(); } } touch_at_end;   // juga saat request selesai
                 NSData* reqData = [NSData dataWithBytes:line.data() length:line.size()];
                 NSDictionary* req = [NSJSONSerialization JSONObjectWithData:reqData options:0 error:nil];
                 if (!req) continue;
