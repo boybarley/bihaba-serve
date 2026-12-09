@@ -256,6 +256,10 @@ struct OrderAlpha {
 };
 // 1.8.4.dev2: estimasi penerimaan dibawa antar-permintaan daemon (lihat engine qwen35 / CATATAN §37).
 static OrderAlpha g_daemon_oa;
+// 1.8.6.dev1: request dengan "seed" memakai estimasi SEGAR (seperti bench) → jawaban tidak bergantung pada request
+// sebelumnya (k draf menentukan ukuran batch verifikasi → urutan penjumlahan float → token nyaris-seri bisa terbalik).
+// Tanpa seed: tetap dibawa antar-request demi kecepatan (§37).
+static bool g_req_fresh_oa = false;
 
 static inline uint64_t fnv1a(uint64_t h, const void* data, size_t n) {
     const uint8_t* p = (const uint8_t*)data;
@@ -1523,8 +1527,9 @@ static SpecStats generate_adaptive(
     if (stream_stdout) { printf("{\"tok\":%d}\n", nxt); fflush(stdout); }
 
     OrderAlpha oa_local;
-    if (stream_stdout) g_daemon_oa.forget(0.95);
-    OrderAlpha& oa = stream_stdout ? g_daemon_oa : oa_local;   // daemon: dibawa antar-permintaan; bench: segar
+    const bool carry_oa = stream_stdout && !g_req_fresh_oa;
+    if (carry_oa) g_daemon_oa.forget(0.95);
+    OrderAlpha& oa = carry_oa ? g_daemon_oa : oa_local;   // daemon: dibawa antar-permintaan; bench: segar
     int32_t batch[8], out_ids[8];
     auto td0 = std::chrono::high_resolution_clock::now();
 
@@ -2081,6 +2086,7 @@ int main(int argc, char** argv) {
                 if (req[@"min_p"])       sc.min_p       = [req[@"min_p"] floatValue];
                 if (req[@"rep_penalty"]) sc.rep_pen     = [req[@"rep_penalty"] floatValue];
                 if (req[@"seed"])        sc.seed        = uint32_t([req[@"seed"] unsignedIntValue]);
+                g_req_fresh_oa = req[@"seed"] != nil;
 
                 g_cancel.store(false, std::memory_order_relaxed);
                 SpecStats st = generate_adaptive(eng, pids, prefix_len, mt, sp_k, sc, cost, true);

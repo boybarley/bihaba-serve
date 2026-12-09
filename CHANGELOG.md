@@ -15,6 +15,7 @@
   - `/health` has `queued`;
   - the dashboard shows the engine queue and the refusals;
   - the chat shows "retry in N s" from `Retry-After`, and CORS exposes the header.
+- **Requests with `seed` no longer depend on earlier requests.** `cek_antrean.py` found one answer out of six that differed by one token under concurrent load (`$10` vs `10` after about 45 tokens). The cause was not the queue but the speculative decoder: since 1.8.4.dev2 its acceptance estimate is carried from request to request for speed (§37). So the draft length, and with it the verification batch size and the floating-point summation order, depended on whatever ran before, and a near-tie token could flip at temperature 0. A different order of requests was enough, even for one user. Now a request that carries `seed` starts from a fresh estimate, like the bench path, so the same prompt with the same seed gives the same answer whatever ran before or alongside it. Requests without `seed` keep the carried estimate and its speed. Both engines (qwen35, transformer), one call site each; the bench path and `uji_semua` are unchanged.
 - **`scripts/cek_antrean.py`** checks a running server. It compares answers under concurrent load with sequential ones (temperature 0), so the session cache must not mix users. It also checks that users alternate and that `429` comes past the per-client limit.
 - **Offline tests (80):**
   - priority and round-robin order;
