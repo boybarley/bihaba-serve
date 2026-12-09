@@ -1113,8 +1113,9 @@ $("importFile").onchange = async (e) => {
 const tts = { on: store.get("ttsAuto", false), q: [], playing: false, ctx: null, t: 0, srcs: [], abort: null, gen: 0, voices: false };
 function ttsCtx() { if (!tts.ctx) tts.ctx = new AudioContext(); if (tts.ctx.state === "suspended") tts.ctx.resume(); return tts.ctx; }
 function ttsLang() { return $("micLang").value || (lang === "en" ? "en" : "id"); }
+const TTS_CODE = { id: "Kodenya ada di layar.", en: "The code is on the screen." };   // kode tidak dibacakan, cukup penanda
 function ttsClean(x) {
-  return x.replace(/```[\s\S]*?```/g, " ").replace(/<think>[\s\S]*?<\/think>/g, " ").replace(/^\s{0,3}#{1,6}\s*/gm, "")
+  return x.replace(/```[\s\S]*?```/g, " " + (TTS_CODE[ttsLang()] || "") + " ").replace(/<think>[\s\S]*?<\/think>/g, " ").replace(/^\s{0,3}#{1,6}\s*/gm, "")
     .replace(/^\s*[-*•]\s+/gm, "").replace(/[*`|]/g, "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/\s+/g, " ").trim();
 }
 function ttsStop() {

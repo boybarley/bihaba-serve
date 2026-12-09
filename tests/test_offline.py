@@ -1797,6 +1797,27 @@ class TestSpeechSplit(unittest.TestCase):
         self.assertEqual(speakable("Ya <think>belum selesai"), "Ya ")
         self.assertEqual(speakable("# Judul\n- satu\n- dua\n1. tiga"), "Judul satu dua tiga")
 
+    def test_code_is_not_read_aloud(self):
+        from bihaba_serve.voice import CODE_CUE, SentenceSplitter, speakable
+        reply = ("Ini fungsinya. Berikut kodenya:\n```python\ndef hitung(x):\n    return x * 2\n```\n"
+                 "Panggil dengan angka apa saja. Selesai.")
+        self.assertEqual(speakable(reply), "Ini fungsinya. Berikut kodenya: Panggil dengan angka apa saja. Selesai.")
+        self.assertEqual(speakable("Lihat:\n```py\nprint(1)"), "Lihat: ")          # blok belum ditutup: tidak diucapkan
+        for cue in ("", CODE_CUE["id"]):
+            sp, out = SentenceSplitter(code_cue=cue), []
+            for i in range(0, len(reply), 3):                                    # delta kecil seperti token
+                out += sp.feed(reply[i:i + 3])
+            out += sp.flush()
+            spoken = " ".join(out)
+            self.assertNotIn("hitung", spoken)
+            self.assertNotIn("return", spoken)
+            self.assertTrue(spoken.startswith("Ini fungsinya."))
+            self.assertTrue(spoken.endswith("Panggil dengan angka apa saja. Selesai."))
+            if cue:
+                self.assertIn("Berikut kodenya: " + cue, spoken)                # penanda menggantikan kode
+            else:
+                self.assertNotIn("layar", spoken)
+
     def test_splitter_streaming(self):
         from bihaba_serve.voice import SentenceSplitter
         text = "Halo, saya asisten suara. Harganya 3.5 juta rupiah. Ya. Selesai tanpa titik"

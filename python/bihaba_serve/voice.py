@@ -44,17 +44,23 @@ FIRST_COMMA = 32            # potongan PERTAMA boleh berakhir di ", " setelah �
                             # (kalimat pertama sering panjang); potongan berikutnya tetap per kalimat
 
 _THINK = re.compile(r"<think>.*?</think>", re.S)
+_CODE = re.compile(r"```.*?```", re.S)
+# Kode tidak untuk didengar: blok ``` … ``` diganti satu kalimat penanda (per bahasa TTS), bukan dibacakan simbol demi simbol.
+CODE_CUE = {"id": "Kodenya ada di layar.", "en": "The code is on the screen."}
 # Pembersih yang "stabil awalan": teks bersih dari teks mentah yang lebih panjang selalu diawali teks bersih sebelumnya,
 # sehingga posisi kalimat yang sudah dikeluarkan tetap sah (tidak memakai pola berpasangan seperti **…** atau [..](..)).
 _LINE_MD = re.compile(r"(^|\n)[ \t]*(?:#{1,6}[ \t]*|[-*•][ \t]+|\d+[.)][ \t]+(?=\D))")
 _END = re.compile(r"[.!?…]+[\"')\]»”’]*\s|[。！？]+")
 
 
-def speakable(text: str) -> str:
-    """Teks LLM → teks untuk diucapkan: buang blok <think>, tanda markdown, spasi berlebih."""
+def speakable(text: str, code_cue: str = "") -> str:
+    """Teks LLM → teks untuk diucapkan: buang blok <think>, blok kode (→ code_cue), tanda markdown, spasi berlebih."""
     text = _THINK.sub(" ", text)
     if "<think>" in text:                     # blok berpikir belum ditutup: belum ada yang diucapkan
         text = text[:text.index("<think>")]
+    text = _CODE.sub(f" {code_cue} " if code_cue else " ", text)
+    if "```" in text:                         # blok kode belum ditutup: isinya tidak diucapkan (stabil awalan)
+        text = text[:text.index("```")]
     text = _LINE_MD.sub(r"\1", text)
     text = text.replace("**", "").replace("*", "").replace("`", "").replace("|", " ")
     return re.sub(r"\s+", " ", text).lstrip()
@@ -64,14 +70,15 @@ class SentenceSplitter:
     """Kumpulkan delta LLM; keluarkan kalimat utuh begitu selesai (tanda akhir kalimat + spasi).
     feed() → kalimat siap; flush() → sisa di akhir balasan."""
 
-    def __init__(self, fast_first: bool = True):
+    def __init__(self, fast_first: bool = True, code_cue: str = ""):
         self.raw = ""
         self.done = 0        # panjang teks bersih yang sudah dikeluarkan
         self.fast_first = fast_first
+        self.code_cue = code_cue
 
     def feed(self, delta: str) -> list[str]:
         self.raw += delta
-        text = speakable(self.raw)
+        text = speakable(self.raw, self.code_cue)
         self.done = min(self.done, len(text))
         out = []
         while True:
@@ -97,7 +104,7 @@ class SentenceSplitter:
                 out.append(sent)
 
     def flush(self) -> list[str]:
-        text = speakable(self.raw).rstrip()
+        text = speakable(self.raw, self.code_cue).rstrip()
         rest = text[self.done:].strip()
         self.done = len(text)
         return [rest] if rest else []
@@ -244,7 +251,7 @@ class Assistant:
 
         th = threading.Thread(target=speak, daemon=True)
         th.start()
-        split, parts, llm_err = SentenceSplitter(), [], None
+        split, parts, llm_err = SentenceSplitter(code_cue=CODE_CUE.get(tts_lang or "", "")), [], None
         try:
             msgs = self.history[:1] + self.history[1:][-MAX_HISTORY:]
             try:

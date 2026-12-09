@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Code is not read aloud
+- **The voice assistant read code blocks symbol by symbol** ("def hitung open paren x colon…"); `speakable()` only removed the backticks. A ```` ``` ```` block is now replaced by one short cue in the speech language ("Kodenya ada di layar." / "The code is on the screen."), and is silent in other languages. The code itself still appears in the chat.
+- **The cleanup stays prefix-stable, as the sentence splitter needs.** Like an unclosed `<think>`, an unclosed code block cuts the text there: nothing from inside it is spoken, and once it closes it becomes the cue.
+- **The Web Console's 🔊 read-aloud already skipped code blocks;** it now speaks the same cue.
+- **Offline test:** a reply with a code block, streamed in 3-character deltas, with and without the cue. The code is never spoken, and the prose before and after it is complete.
+
 ### Preemption between turns: a voice turn does not wait for a long chat
 - **Measured first:** continuous batching is not worth it on this hardware yet. `--profile` component times, with the batch-able parts (FFN/MoE, lm_head) shared and DeltaNet and attention per conversation, give 1.1–1.5× total throughput for 2–4 users on Bihaba MoE, Qwythos 9B and Qwen4. MoE tokens pick different experts, and the dense M=2–4 kernels are not yet efficient (dense FFN 1.41× at M=2, 2.54× at M=3). Only 8 users would reach 1.3–2.5×, and each user would get slower. What hurt in practice was latency: a voice turn or a short chat waiting behind a long answer.
 - **Engine (qwen35):**
