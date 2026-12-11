@@ -274,6 +274,7 @@ class EngineDaemon:
         self.can_cancel = bool(meta.get("cancel", False))   # engine lama tanpa handler SIGUSR1 → jangan kirim sinyal
         self.can_yield = bool(meta.get("yield", False))     # SIGUSR2: berhenti + simpan state (preemption antar giliran)
         self.can_fork = bool(meta.get("fork", False))       # P6: best-of-k memakai ulang KV prompt
+        self.max_branches = int(meta.get("branches", 0) or 0)   # P6b: best-of-k paralel (0 = tidak didukung)
         self.step_ms = list(meta.get("step_ms") or [])      # biaya langkah decode M = 1, 2, 4, 8 (dasar keputusan batch)
         self.preempt = None                                 # kait dari ModelPool.session: .should() / .pause() → bool
         self._im_end = self.tok.token_id("<|im_end|>")
@@ -335,41 +336,23 @@ class EngineDaemon:
                 self._sess_lru().clear()
             return res
 
-    def stream_prompt_ids(
-        self,
-        prompt_ids: list[int],
-        prefix_len: int = 0,
-        max_tokens: int = 512,
-        temperature: float | None = None,
-        top_p: float | None = None,       # None → default model (gen_defaults) → 0.95 / 40 / 0.05 seperti sebelumnya
-        top_k: int | None = None,
-        min_p: float | None = None,
-        rep_penalty: float | None = None,
-        seed: int | None = None,
-        stop: list[str] | None = None,
-        ckpt_at: int | None = None,
-        images: list[str] | None = None,
-        snap_end: bool = False,
-        audio: str | None = None,
-        audio_pad_id: int | None = None,
-        cards: dict | None = None,
-        fork: bool = False,
-    ):
+    def _payload(self, prompt_ids, prefix_len=0, max_tokens=512, temperature=None, top_p=None, top_k=None, min_p=None,
+                 rep_penalty=None, seed=None, ckpt_at=None, images=None, snap_end=False, audio=None, audio_pad_id=None,
+                 cards=None, fork=False):
+        """Payload engine untuk satu generasi (dipakai stream_prompt_ids dan best-of-k paralel). Kembali (payload, None)
+        atau (None, pesan galat)."""
         # Sesuaikan max_tokens dengan sisa konteks (seperti API OpenAI): percakapan panjang tidak gagal hanya
         # karena max_tokens default terlalu besar. Gagal hanya bila prompt sendiri tidak muat.
         room = int(getattr(self, "max_seq", 1 << 30)) - len(prompt_ids) - 9
         if room < 1:
-            yield {"error": f"Percakapan ({len(prompt_ids)} token) melebihi konteks maksimal engine ({self.max_seq} token). "
-                            "Mulai percakapan baru, atau jalankan server dengan --max-seq lebih besar (mis. 32768)."}
-            return
+            return None, (f"Percakapan ({len(prompt_ids)} token) melebihi konteks maksimal engine ({self.max_seq} token). "
+                          "Mulai percakapan baru, atau jalankan server dengan --max-seq lebih besar (mis. 32768).")
         max_tokens = max(1, min(int(max_tokens), room))
         temp = self.default_temp if temperature is None else float(temperature)
         gd = getattr(self, "gen_defaults", None) or {}
         top_p = float(gd.get("top_p", 0.95)) if top_p is None else float(top_p)
         top_k = int(gd.get("top_k", 40)) if top_k is None else int(top_k)
         min_p = float(gd.get("min_p", 0.05)) if min_p is None else float(min_p)
-        guard = getattr(self, "loop_guard", None)   # (jendela, maks unik): greedy maupun sampling
-        loop_hit = False
         rp = self.default_rep_pen if rep_penalty is None else float(rep_penalty)
         payload: dict = {
             "prompt_ids": prompt_ids,
@@ -397,6 +380,37 @@ class EngineDaemon:
             payload["cards"] = {str(k): float(v) for k, v in cards.items()}   # kartu aktif + alpha (engine transformer)
         if fork and getattr(self, "can_fork", False):
             payload["fork"] = True   # P6: kandidat best-of-k ke-2.. — engine memakai ulang KV prompt (proses ulang 1 token)
+
+        return payload, None
+
+    def stream_prompt_ids(
+        self,
+        prompt_ids: list[int],
+        prefix_len: int = 0,
+        max_tokens: int = 512,
+        temperature: float | None = None,
+        top_p: float | None = None,       # None → default model (gen_defaults) → 0.95 / 40 / 0.05 seperti sebelumnya
+        top_k: int | None = None,
+        min_p: float | None = None,
+        rep_penalty: float | None = None,
+        seed: int | None = None,
+        stop: list[str] | None = None,
+        ckpt_at: int | None = None,
+        images: list[str] | None = None,
+        snap_end: bool = False,
+        audio: str | None = None,
+        audio_pad_id: int | None = None,
+        cards: dict | None = None,
+        fork: bool = False,
+    ):
+        payload, err = self._payload(prompt_ids, prefix_len, max_tokens, temperature, top_p, top_k, min_p, rep_penalty,
+                                     seed, ckpt_at, images, snap_end, audio, audio_pad_id, cards, fork)
+        if err:
+            yield {"error": err}
+            return
+        max_tokens, rp = payload["max_tokens"], payload["rep_penalty"]
+        guard = getattr(self, "loop_guard", None)   # (jendela, maks unik): greedy maupun sampling
+        loop_hit = False
 
         stop_seqs = [s for s in (stop or []) if s]
         # Preemption: hanya bila hasilnya tidak bergantung pada titik sela — tanpa seed (determinisme), tanpa gambar/audio
@@ -550,6 +564,10 @@ class EngineDaemon:
         Seed: request ber-seed s → s, s+1, … (bisa diulang); tanpa seed → acak per kandidat. Kembali: list
         {"text", "stats"} atau {"error"} (berhenti di kandidat pertama yang gagal). Server TIDAK menjalankan kode
         kandidat (kesepakatan best_of_check): pemilihan/pengecekan di klien atau proses ber-sandbox di luar server."""
+        if n > 1 and n <= int(getattr(self, "max_branches", 0) or 0) and BRANCH_PARALLEL:
+            res = self._complete_branches(messages, n, **kwargs)
+            if res is not None:
+                return res
         out = []
         seed = kwargs.pop("seed", None)
         for i in range(n):
@@ -565,6 +583,78 @@ class EngineDaemon:
                     st = ev["stats"]
             out.append({"text": "".join(parts), "stats": st})
         return out
+
+    def _complete_branches(self, messages: list[dict], n: int, **kwargs):
+        """P6b: n kandidat dalam SATU generasi engine (cabang paralel; langkah decode M = cabang hidup). None → pemanggil
+        memakai jalur berurutan (gambar, repetition penalty, memori cabang tidak cukup). Stop sequence / pengaman loop /
+        EOS per cabang ditangani di sini; engine tetap melangkah untuk cabang itu sampai EOS/max (tanpa sinyal per
+        cabang), keluarannya diabaikan."""
+        if collect_image_refs(messages):
+            return None
+        rep = kwargs.get("rep_penalty")
+        if (self.default_rep_pen if rep is None else float(rep)) > 1.0001:
+            return None
+        prompt_ids, prefix_len = self.tok.format_chat_with_prefix(messages, enable_thinking=self.enable_thinking)
+        stop_seqs = [x for x in (kwargs.get("stop") or []) if x]
+        payload, err = self._payload(prompt_ids, prefix_len, kwargs.get("max_tokens", 512), kwargs.get("temperature"),
+                                     kwargs.get("top_p"), kwargs.get("top_k"), kwargs.get("min_p"), rep,
+                                     kwargs.get("seed"), cards=kwargs.get("cards"))
+        if err:
+            return [{"error": err}]
+        payload["branches"] = int(n)
+        guard = getattr(self, "loop_guard", None)
+        decs = [StreamDecoder(self.tok) for _ in range(n)]
+        stops = [StopFilter(stop_seqs) for _ in range(n)]
+        raw: list[list[int]] = [[] for _ in range(n)]
+        text: list[list[str]] = [[] for _ in range(n)]
+        ended = [None] * n                 # None = masih jalan; "eos" | "stop" | "loop"
+        with self.lock:
+            if self.proc.poll() is not None:
+                return [{"error": "engine tidak berjalan"}]
+            self.proc.stdin.write(json.dumps(payload) + "\n")
+            self.proc.stdin.flush()
+            done = None
+            while done is None:
+                line = self.proc.stdout.readline()
+                if not line:
+                    return [{"error": "engine berhenti di tengah generasi"}]
+                obj = json.loads(line)
+                if "tok" in obj:
+                    b, tid = int(obj.get("b", 0)), int(obj["tok"])
+                    if not 0 <= b < n or ended[b]:
+                        continue
+                    raw[b].append(tid)
+                    if tid in self.tok.eos_ids:
+                        ended[b] = "eos"
+                        continue
+                    out, hit = stops[b].feed(decs[b].push(tid))
+                    if out:
+                        text[b].append(out)
+                    if hit:
+                        ended[b] = "stop"
+                    elif guard and len(raw[b]) >= guard[0] and len(set(raw[b][-guard[0]:])) <= guard[1]:
+                        ended[b] = "loop"
+                elif obj.get("done"):
+                    done = obj
+        if done.get("error") == "branches_unavailable":
+            return None                    # prompt sudah di KV engine → jalur berurutan memakai ulang lewat 'fork'
+        if done.get("error"):
+            return [{"error": done["error"]}]
+        res = []
+        mt = int(payload["max_tokens"])
+        for b in range(n):
+            if not ended[b]:
+                tail = stops[b].flush()
+                if tail:
+                    text[b].append(tail)
+            fin = "length" if not ended[b] and len(raw[b]) >= mt else "stop"
+            st = {"tokens": max(0, len(raw[b]) - 1), "tps": done.get("tps"), "prefill_ms": done.get("prefill_ms") if b == 0 else 0.0,
+                  "reused": done.get("reused"), "prompt_tokens": int(done.get("prompt_toks", len(prompt_ids))),
+                  "finish_reason": fin, "branches": n, "steps": done.get("steps"), "ms": done.get("ms")}
+            if ended[b] == "loop":
+                st["loop_guard"] = True
+            res.append({"text": "".join(text[b]), "stats": st})
+        return res
 
     def stream_tokens(self, messages: list[dict], **kwargs):
         chatml = self.tok.template != "llama3" and self._im_end is not None
@@ -646,6 +736,7 @@ def system_ram_bytes() -> int:
 # P7 (disepakati dengan percakapan modular): default sampling paket Bihaba Modular bila generation_config.json tidak
 # menyebutnya, dan pengaman loop. Model lain TIDAK diubah (default lama tetap: 0.6 / 0.95 / 40 / 0.05, tanpa pengaman).
 MODULAR_SAMPLING = {"temperature": 0.8, "top_p": 0.8, "top_k": 20}
+BRANCH_PARALLEL = os.environ.get("BIHABA_BRANCHES", "1") != "0"   # P6b: 0 → best-of-k selalu berurutan (pembanding)
 LOOP_GUARD_MODULAR = (48, 4)
 
 

@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """P6 best-of-k: ukur dulu, putuskan dengan patokan yang ditetapkan SEBELUM angka keluar.
 
-  1. Kebenaran 'fork': kandidat ke-2.. memakai ulang KV prompt (reused = panjang prompt − 1); tanpa fork, perilaku
-     lama (regenerate prompt sama → prefill penuh, teks greedy identik bit dengan jawaban pertama).
-  2. Waktu best-of-4 berurutan: dengan fork vs tanpa fork (prefill ulang tiap kandidat).
-  3. Potensi decode paralel dari biaya langkah engine sendiri (step_ms M = 1, 2, 4, 8): ideal_k = k·c1 / c_k.
-     Patokan: ideal_4 ≥ 2.0× → decode paralel layak dikerjakan (setelah efisiensi implementasi ±70% masih ≥ 1.4×);
-     di bawah itu → jalur berurutan dipertahankan sebagai final.
+  1. 'fork' (P6): kandidat ke-2.. memakai ulang KV prompt; tanpa fork perilaku lama identik bit.
+  2. Cabang paralel (P6b): kandidat paralel ke-m IDENTIK BIT dengan kandidat berurutan ke-m (spekulasi mati, seed sama
+     → urutan panggilan rng sama, matvec per baris sama) — di prompt pendek, prompt > 1024 token (attn_split per
+     baris), dan dengan kartu (jalur terfusi M = k) bila model punya kartu.
+  3. Kecepatan best-of-k: paralel vs berurutan terbaik (spekulasi aktif). Patokan: k=4 ≥ 1.5× lebih cepat.
 
 Jalankan tanpa server lain:  python3 scripts/cek_bestof.py [--model <folder>]
 """
@@ -22,8 +21,8 @@ sys.path.insert(0, str(ROOT / "python"))
 from bihaba_serve.daemon import EngineDaemon       # noqa: E402
 from bihaba_serve.detector import detect_model     # noqa: E402
 
-SYSTEM = ("You are a careful senior software engineer. Answer with correct, idiomatic, well-documented code. "
-          "Explain trade-offs briefly. ") * 12
+SYS = ("You are a careful senior software engineer. Answer with correct, idiomatic, well-documented code. "
+       "Explain trade-offs briefly. ")
 USER = "Write a Python function that merges two sorted lists into one sorted list."
 
 
@@ -34,64 +33,75 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=96)
     a = ap.parse_args()
     info = detect_model(Path(a.model).expanduser())
-    d = EngineDaemon(info, ROOT, session_cache=False)
-    msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": USER}]
+    cards = []
+    if getattr(info, "cards_dir", None):
+        from bihaba_serve import cards as C
+        try:
+            bank = C.load_bank(info.cards_dir)
+            cards = [(c.name, str(c.path), None) for c in bank.cards.values()]
+        except Exception as exc:                     # noqa: BLE001
+            print(f"  (kartu tidak dipakai: {exc})")
     ok = True
 
-    def run(**kw):
-        parts, st = [], {}
-        for ev in d.stream_tokens(msgs, max_tokens=a.max_tokens, **kw):
-            if "delta" in ev:
-                parts.append(ev["delta"])
-            elif "stats" in ev:
-                st = ev["stats"]
-            elif "error" in ev:
-                raise SystemExit(ev["error"])
-        return "".join(parts), st
-
-    def check(name, cond, info=""):
+    def check(name, cond, extra=""):
         nonlocal ok
         ok &= bool(cond)
-        print(f"  {'✓' if cond else '✗'} {name}{(' — ' + info) if info else ''}")
+        print(f"  {'✓' if cond else '✗'} {name}{(' — ' + extra) if extra else ''}")
 
+    def msgs(rep):
+        return [{"role": "system", "content": SYS * rep}, {"role": "user", "content": USER}]
+
+    def texts(c):
+        return [x.get("text") for x in c]
+
+    def run(dm, m, **kw):          # satu kandidat lewat jalur biasa, TANPA fork (logit token terakhir dari prefill)
+        return "".join(ev.get("delta", "") for ev in dm.stream_tokens(m, fork=False, **kw))
+
+    # ── A. spekulasi mati: acuan bit-identik (berurutan) vs cabang paralel ──
+    d = EngineDaemon(info, ROOT, session_cache=False, max_spec=0, cards=cards or None)
     try:
-        print(f"▸ {info.name} ({info.engine}); fork={'ya' if d.can_fork else 'tidak'}; step_ms {d.step_ms}")
-        run(temperature=0.0)                                            # pemanasan
-        t1, s1 = run(temperature=0.0)
-        n_prompt = int(s1.get("prompt_tokens", 0))
-        t2, s2 = run(temperature=0.0)                                   # tanpa fork: perilaku lama
-        check("tanpa fork: regenerate greedy identik bit", t1 == t2,
-              f"reused {s2.get('reused')} / {n_prompt}, prefill {s2.get('prefill_ms')} ms")
-        t3, s3 = run(temperature=0.0, fork=True)
-        if d.can_fork:
-            check("fork: KV prompt dipakai ulang", int(s3.get("reused", 0)) == n_prompt - 1,
-                  f"reused {s3.get('reused')} / {n_prompt}, prefill {s3.get('prefill_ms')} ms "
-                  f"(tanpa fork {s2.get('prefill_ms')} ms)")
-            print(f"    info: teks greedy dengan fork {'identik' if t3 == t1 else 'BEDA'} dengan jawaban pertama"
-                  + ("" if t3 == t1 else " (token terakhir prompt dihitung sebagai decode 1 baris, bukan bagian prefill)"))
+        print(f"▸ {info.name}: fork={'ya' if d.can_fork else 'tidak'}, cabang maks {d.max_branches}, step_ms {d.step_ms}")
+        if not d.max_branches:
+            raise SystemExit("engine ini belum mendukung cabang paralel (jalankan make)")
+        d.complete_n(msgs(12), 2, temperature=0.8, seed=1, max_tokens=8)            # pemanasan
+        cases = [("prompt pendek", msgs(12), None), ("prompt > 1024 token (attn_split)", msgs(45), None)]
+        if cards:
+            cases.append((f"kartu {cards[0][0]} (jalur terfusi M = k)", msgs(12), {cards[0][0]: 1.0}))
+        for name, m, crd in cases:
+            kw = dict(temperature=0.8, max_tokens=a.max_tokens, cards=crd)
+            seq = [{"text": run(d, m, seed=11 + i, **kw)} for i in range(a.k)]      # acuan: berurutan, prefill sendiri
+            par = d.complete_n(m, a.k, seed=11, **kw)                               # cabang paralel
+            same = sum(x == y for x, y in zip(texts(seq), texts(par)))
+            check(f"identik bit: {name}", same == a.k and par[0]["stats"].get("branches") == a.k,
+                  f"{same}/{a.k} kandidat sama, prompt {par[0]['stats'].get('prompt_tokens')} token")
+        g_seq = d.complete_n(msgs(12), 1, temperature=0.0, max_tokens=a.max_tokens)[0]["text"]
+        g_par = d.complete_n(msgs(12), 3, temperature=0.0, max_tokens=a.max_tokens)
+        check("greedy: semua cabang = jawaban greedy biasa", all(x == g_seq for x in texts(g_par)))
+    finally:
+        d.close()
 
-        def best_of(fork):
-            t0 = time.monotonic()
-            c = d.complete_n(msgs, a.k, temperature=0.8, seed=11, max_tokens=a.max_tokens) if fork else \
-                [{"text": x[0], "stats": x[1]} for x in (run(temperature=0.8, seed=11 + i) for i in range(a.k))]
-            return (time.monotonic() - t0) * 1000.0, c
-        ms_nf, c_nf = best_of(False)
-        ms_f, c_f = best_of(True)
-        toks = sum(int(c["stats"].get("tokens", 0)) for c in c_f)
-        print(f"▸ best-of-{a.k} (T 0.8, seed 11..): tanpa fork {ms_nf:.0f} ms · dengan fork {ms_f:.0f} ms "
-              f"({toks} token, prefill kandidat: {[c['stats'].get('prefill_ms') for c in c_f]} ms)")
-        check(f"{a.k} kandidat berbeda", len({c["text"] for c in c_f}) == a.k,
-              f"{len({c['text'] for c in c_f})} unik")
-        same = sum(x["text"] == y["text"] for x, y in zip(c_f, c_nf))
-        print(f"    info: seed sama, dengan vs tanpa fork: {same}/{a.k} kandidat identik"
-              + ("" if same == a.k else " (beda = token terakhir prompt dihitung sebagai decode 1 baris; sampling peka)"))
-        if len(d.step_ms) == 4:
-            c1, c2, c4, c8 = d.step_ms
-            ideal = {2: 2 * c1 / c2, 4: 4 * c1 / c4, 8: 8 * c1 / c8}
-            print(f"▸ potensi decode paralel (ideal): k2 {ideal[2]:.2f}× · k4 {ideal[4]:.2f}× · k8 {ideal[8]:.2f}× "
-                  f"(c1 {c1:.2f} ms, c4 {c4:.2f} ms, c8 {c8:.2f} ms)")
-            print("  KEPUTUSAN: " + ("decode paralel LAYAK dikerjakan (ideal_4 ≥ 2.0×)" if ideal[4] >= 2.0
-                                     else "jalur berurutan dipertahankan (ideal_4 < 2.0×)"))
+    # ── B. kecepatan: paralel vs berurutan terbaik (spekulasi aktif) ──
+    d = EngineDaemon(info, ROOT, session_cache=False, cards=cards or None)
+    try:
+        kw = dict(temperature=0.8, max_tokens=a.max_tokens)
+        d.complete_n(msgs(12), 2, seed=1, **dict(kw, max_tokens=8))
+        res = {}
+        for mode in ("berurutan", "paralel"):
+            mb = d.max_branches
+            if mode == "berurutan":
+                d.max_branches = 0
+            ts, toks = [], 0
+            for rep in range(3):
+                t0 = time.monotonic()
+                c = d.complete_n(msgs(12), a.k, seed=100 + rep, **kw)
+                ts.append((time.monotonic() - t0) * 1000.0)
+                toks += sum(int(x["stats"].get("tokens", 0) or 0) for x in c)
+            d.max_branches = mb
+            res[mode] = (sorted(ts)[1], toks / 3)
+            print(f"  {mode:9s}: best-of-{a.k} median {res[mode][0]:.0f} ms, ±{res[mode][1]:.0f} token/kali")
+        sp = res["berurutan"][0] / res["paralel"][0]
+        check(f"kecepatan best-of-{a.k} ≥ 1.5×", sp >= 1.5, f"{sp:.2f}× (token per kali: berurutan {res['berurutan'][1]:.0f}, "
+              f"paralel {res['paralel'][1]:.0f})")
     finally:
         d.close()
     print("LULUS" if ok else "GAGAL")

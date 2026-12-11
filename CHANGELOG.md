@@ -1,6 +1,30 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Bihaba Modular, step 6b (P6b): parallel best-of-k (transformer engine)
+- **Basis (measured in P6):** a decode step with M=4 rows costs 3.94 ms against 3.36 ms for M=1, an ideal potential of 3.41× (threshold set beforehand: ≥ 2.0×).
+- **Design without new Metal kernels:**
+  - All k branches step together from the same prompt, so at every step all branches are at the same position.
+  - Branch 0 uses the main cache. Branches 1..k−1 get their own buffers (`[n_kv][P + max_tokens][hd]`), and the prompt KV is copied once by blit.
+  - RoPE and attention are dispatched per row (M=1, branch offset, `max_seq` = branch stride, concurrent without extra barriers). `attn_split` uses two phases: partials for all rows, one barrier, then merge for all rows.
+  - Matvecs, norms and fused cards still run with M = k rows; that is where the speed gain comes from.
+  - Normal mode goes through the same helpers with offset 0 and stride `max_seq`, so its dispatch and barrier order is identical to before.
+- **Sampling:**
+  - The first token of every branch comes from the same prefill distribution. Branch m uses `rng(seed + m)` with one sample call per token, exactly like sequential candidate m with speculation off, so the result should be bit-identical (checked by `cek_bestof.py`).
+  - A branch that hits EOS or max_tokens leaves the batch, so M shrinks.
+  - After the generation the main cache holds candidate 0, so a next turn that continues it reuses its KV.
+- **Safety and fallbacks:**
+  - Branch memory is capped at 1 GB (K+V, all layers). Above that the engine answers `branches_unavailable`, and Python continues sequentially, reusing the already-prefilled prompt via `fork`.
+  - Images and repetition penalty always take the sequential path.
+  - `BIHABA_BRANCHES=0` forces sequential.
+  - Stop sequences and the loop guard are applied per branch in Python. The engine keeps stepping that branch until EOS/max, and its output is discarded.
+- **Refactor:** `EngineDaemon._payload()` is extracted from `stream_prompt_ids` (the same rules for context room / temperature / model defaults / cards are used by the parallel path).
+- **`cek_bestof.py`:**
+  - bit-identity of parallel vs sequential (no fork, spec off) on a short prompt, a > 1024-token prompt (`attn_split` per row) and with a card (fused path);
+  - greedy: all branches equal the ordinary answer;
+  - speed: best-of-4 parallel vs the best sequential path (spec on). Threshold ≥ 1.5×.
+- Tests: `TestBestOfParallel` (3): EOS/stop per branch, the three fallbacks (memory, rep penalty, engine without branches), engine contract.
+
 ### Bihaba Modular, step 6 (P6, sequential stage): best-of-k (`n`)
 - **`n` (1–8) in `/v1/chat/completions`**, non-stream: n candidates in `choices[i]`.
   - A request with seed s gives s, s+1, … (repeatable); without a seed each candidate is random.

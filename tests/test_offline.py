@@ -1565,6 +1565,73 @@ class TestBestOfK(unittest.TestCase):
         self.assertIn('eng.fork_next = [req[@"fork"] boolValue];', mm)
 
 
+FAKE_BRANCH_ENGINE = r'''
+import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    n, mt = req.get("branches", 0), req["max_tokens"]
+    if n and req["prompt_ids"][0] == 99:
+        print(json.dumps({"done": True, "error": "branches_unavailable", "tokens": 0}), flush=True); continue
+    if not n:                                   # jalur biasa (fallback berurutan)
+        for i in range(3):
+            print(json.dumps({"tok": 7}), flush=True)
+        print(json.dumps({"done": True, "tokens": 2, "fork": req.get("fork", False)}), flush=True); continue
+    for step in range(mt):
+        for b in range(n):
+            t = 0 if (b == 1 and step == 2) else (b + 1 + step % 3)     # cabang 1: EOS di langkah 3
+            print(json.dumps({"tok": t, "b": b}), flush=True)
+    print(json.dumps({"done": True, "branches": n, "tokens": n * mt - n, "tps": 999.0, "prefill_ms": 5.0,
+                      "reused": 0, "steps": mt - 1, "prompt_toks": len(req["prompt_ids"])}), flush=True)
+'''
+
+
+@unittest.skipIf(os.name == "nt", "butuh pipe POSIX")
+class TestBestOfParallel(unittest.TestCase):
+    '''P6b: n kandidat dalam satu generasi engine (token {"tok","b"}); EOS/stop/loop per cabang; fallback berurutan.'''
+
+    def _d(self, first=1, max_branches=8):
+        import subprocess
+        from types import SimpleNamespace as NS
+        d = object.__new__(_RealEngineDaemon)
+        d.proc = subprocess.Popen([sys.executable, "-c", FAKE_BRANCH_ENGINE], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, bufsize=1)
+        tok = _Tok()
+        tok.format_chat_with_prefix = lambda messages, enable_thinking=False: ([first, 2, 3], 0)
+        d.lock, d.tok, d.can_cancel, d.can_fork, d.max_branches = threading.Lock(), tok, False, True, max_branches
+        d.default_temp, d.default_rep_pen, d.baked_toks, d.enable_thinking, d.max_seq = 0.8, 1.0, 0, False, 4096
+        d.stream_tokens = lambda messages, **kw: d.stream_prompt_ids([first, 2, 3], **kw)
+        self.addCleanup(lambda: (d.proc.kill(), d.proc.wait(), d.proc.stdin.close(), d.proc.stdout.close()))
+        return d
+
+    def test_parallel_candidates(self):
+        msgs = [{"role": "user", "content": "x"}]
+        c = self._d().complete_n(msgs, 3, max_tokens=6, seed=1)
+        self.assertEqual(len(c), 3)
+        self.assertEqual([x["stats"]["branches"] for x in c], [3, 3, 3])
+        self.assertEqual(c[1]["text"], "bc")                                    # token 2, 3, lalu EOS di langkah ke-3
+        self.assertEqual((c[0]["stats"]["finish_reason"], c[1]["stats"]["finish_reason"]), ("length", "stop"))
+        self.assertEqual(c[0]["text"], "abcabc")
+        c = self._d().complete_n(msgs, 3, max_tokens=6, stop=["ca"])            # stop sequence per cabang
+        self.assertEqual(c[0]["text"], "ab")
+        self.assertEqual(c[0]["stats"]["finish_reason"], "stop")
+
+    def test_fallbacks(self):
+        msgs = [{"role": "user", "content": "x"}]
+        c = self._d(first=99).complete_n(msgs, 2, max_tokens=4)                 # memori cabang tidak cukup
+        self.assertEqual([x["stats"].get("fork") for x in c], [False, True])     # → berurutan, KV prompt dipakai ulang
+        c = self._d().complete_n(msgs, 2, max_tokens=4, rep_penalty=1.2)          # repetition penalty → berurutan
+        self.assertNotIn("branches", c[0]["stats"])
+        c = self._d(max_branches=0).complete_n(msgs, 2, max_tokens=4)            # engine tanpa cabang
+        self.assertNotIn("branches", c[0]["stats"])
+
+    def test_engine_contract(self):
+        mm = (Path(__file__).resolve().parents[1] / "engines/transformer/main.mm").read_text()
+        for frag in ("static bool generate_branches(", "bool br_begin(int k, int P, int len)",
+                     'req[@"branches"]', "branches_unavailable", "id<MTLBuffer> __strong& kc",
+                     "if (br_n == 0) {                                         // mode biasa"):
+            self.assertIn(frag, mm)
+
+
 from bihaba_serve.daemon import EngineDaemon as _RealEngineDaemon   # noqa: E402
 
 

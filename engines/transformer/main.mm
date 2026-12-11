@@ -1404,6 +1404,140 @@ struct TransformerEngine {
         [e dispatchThreadgroups:MTLSizeMake((gp.N + rows_per_tg - 1) / rows_per_tg, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
+    // ── P6b: best-of-k paralel ─────────────────────────────────────────────────────────────────────────────────
+    // k cabang maju bersamaan dari prompt yang sama → di setiap langkah semua cabang ada di posisi yang SAMA. Baris i
+    // batch = cabang br_row[i]: cabang 0 memakai cache utama, cabang 1..k−1 buffer sendiri ([n_kv][br_len][hd], prompt
+    // disalin sekali). RoPE + attention di-dispatch per baris (M=1, offset cabang, max_seq = stride) memakai kernel
+    // yang sudah ada; matvec/norm/kartu tetap M = k baris — di situ keuntungannya (biaya langkah M=4 ≈ M=1).
+    int br_n = 0, br_len = 0, br_row[MAX_M] = {0};
+    std::vector<id<MTLBuffer>> br_kc, br_vc;
+    size_t br_bytes = 0;
+    static constexpr size_t BR_MAX_BYTES = size_t(1) << 30;   // batas memori cabang (K+V semua layer); lebih → berurutan
+
+    size_t br_per() const { return size_t(n_kv_heads) * size_t(br_len) * size_t(head_dim) * 2; }
+    bool br_begin(int k, int P, int len) {
+        if (k < 2 || k > MAX_M || P < 1) return false;
+        len = std::min(len, max_seq);
+        const size_t per = size_t(n_kv_heads) * size_t(len) * size_t(head_dim) * 2, need = per * size_t(k - 1);
+        if (need * 2 * size_t(n_layers) > BR_MAX_BYTES) return false;
+        if (br_kc.empty() || br_bytes < need) {
+            br_kc.assign(size_t(n_layers), nil); br_vc.assign(size_t(n_layers), nil);
+            for (int l = 0; l < n_layers; ++l) {
+                br_kc[size_t(l)] = [dev newBufferWithLength:need options:MTLResourceStorageModePrivate];
+                br_vc[size_t(l)] = [dev newBufferWithLength:need options:MTLResourceStorageModePrivate];
+                if (!br_kc[size_t(l)] || !br_vc[size_t(l)]) { br_kc.clear(); br_vc.clear(); br_bytes = 0; return false; }
+            }
+            br_bytes = need;
+        }
+        br_len = len;
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            const size_t row = size_t(P) * size_t(head_dim) * 2;
+            for (int l = 0; l < n_layers; ++l)
+                for (int b = 1; b < k; ++b)
+                    for (int h = 0; h < n_kv_heads; ++h) {
+                        const size_t src = size_t(h) * size_t(max_seq) * size_t(head_dim) * 2;
+                        const size_t dst = size_t(b - 1) * per + size_t(h) * size_t(len) * size_t(head_dim) * 2;
+                        [bl copyFromBuffer:k_caches[size_t(l)] sourceOffset:src toBuffer:br_kc[size_t(l)] destinationOffset:dst size:row];
+                        [bl copyFromBuffer:v_caches[size_t(l)] sourceOffset:src toBuffer:br_vc[size_t(l)] destinationOffset:dst size:row];
+                    }
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        br_n = k;
+        return true;
+    }
+
+    // RoPE + tulis K/V untuk M baris mulai baris row0 (q/k/v baris row0.. di b_q/b_k/b_v), ke cache kc/vc (offset koff,
+    // stride baris-sekuens `stride`). Mode biasa: row0 0, koff 0, stride max_seq → dispatch identik dengan sebelumnya.
+    void enc_rope(id<MTLComputeCommandEncoder> e, int M, int l, int pos, int row0, id<MTLBuffer> kc, id<MTLBuffer> vc,
+                  size_t koff, int stride) {
+        const auto& L = layers[size_t(l)];
+        TrRopeParams rp{M, n_heads, n_kv_heads, head_dim, pos, stride, L.has_qkv_bias ? 1 : 0, L.has_qk_norm ? 1 : 0, rms_eps};
+        const size_t qo = size_t(row0) * size_t(n_heads) * size_t(head_dim) * 2, ko = size_t(row0) * size_t(n_kv_heads) * size_t(head_dim) * 2;
+        set_pso(e, pso_qk_rope);
+        [e setBuffer:b_q offset:qo atIndex:0]; [e setBuffer:b_k offset:ko atIndex:1]; [e setBuffer:b_v offset:ko atIndex:2];
+        [e setBuffer:kc offset:koff atIndex:3]; [e setBuffer:vc offset:koff atIndex:4];
+        [e setBuffer:cos_s.buf offset:cos_s.off atIndex:5]; [e setBuffer:sin_s.buf offset:sin_s.off atIndex:6];
+        [e setBuffer:L.q_norm.buf offset:L.q_norm.off atIndex:7]; [e setBuffer:L.k_norm.buf offset:L.k_norm.off atIndex:8];
+        [e setBuffer:L.q_bias.buf offset:L.q_bias.off atIndex:9]; [e setBuffer:L.k_bias.buf offset:L.k_bias.off atIndex:10];
+        [e setBuffer:L.v_bias.buf offset:L.v_bias.off atIndex:11];
+        [e setBytes:&rp length:sizeof(rp) atIndex:12];
+        [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+    // Attention M baris mulai row0 (q di b_q, keluaran di b_att, parsial split di baris row0..). phase 0 = lengkap
+    // (split → barrier → merge, seperti dulu); 1 = tahap pertama saja; 2 = merge saja (no-op bila bukan split).
+    // Pemanggil memasang barrier sesudahnya.
+    bool attn_is_split(int M, int pos) const { return M <= MAX_M && pos + M >= attn_split_min && pso_attn_split; }
+    void enc_attn(id<MTLComputeCommandEncoder> e, int M, int l, int pos, int row0, id<MTLBuffer> kc, id<MTLBuffer> vc,
+                  size_t koff, int stride, int phase) {
+        const size_t qo = size_t(row0) * size_t(n_heads) * size_t(head_dim) * 2;
+        const size_t mlo = size_t(row0) * size_t(n_heads) * ATTN_MAX_BLK * 2 * sizeof(float);
+        const size_t poo = size_t(row0) * size_t(n_heads) * ATTN_MAX_BLK * size_t(head_dim) * sizeof(float);
+        if (attn_is_split(M, pos)) {
+            // Konteks panjang: bagi sekuens ke n_blk threadgroup per head (≈256 token per blok), lalu gabungkan.
+            const int nblk = std::min(int(ATTN_MAX_BLK), (pos + M + 255) / 256);
+            AttnSplitParams ap{M, n_heads, n_kv_heads, pos, stride, nblk};
+            if (phase != 2) {
+                set_pso(e, split_g ? pso_attn_split_g : pso_attn_split);
+                [e setBuffer:b_q offset:qo atIndex:0]; [e setBuffer:kc offset:koff atIndex:1]; [e setBuffer:vc offset:koff atIndex:2];
+                [e setBuffer:b_part_ml offset:mlo atIndex:3]; [e setBuffer:b_part_o offset:poo atIndex:4]; [e setBytes:&ap length:sizeof(ap) atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake(split_g ? NSUInteger(n_heads / split_gt) : NSUInteger(n_heads), nblk, M)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            if (phase == 0) bar(e);
+            if (phase != 1) {
+                set_pso(e, pso_attn_merge);
+                [e setBuffer:b_part_ml offset:mlo atIndex:0]; [e setBuffer:b_part_o offset:poo atIndex:1]; [e setBuffer:b_q offset:qo atIndex:2];
+                [e setBuffer:b_att offset:qo atIndex:3]; [e setBytes:&ap length:sizeof(ap) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+        } else if (phase == 2) {
+            return;
+        } else if (pf_flash && M > MAX_M && pos + M >= pf_min) {
+            TrGQAParams gp{M, n_heads, n_kv_heads, pos, stride};
+            set_pso(e, pf_w ? pso_pf_flash_w : pso_pf_flash);
+            [e setBuffer:b_q offset:qo atIndex:0]; [e setBuffer:kc offset:koff atIndex:1];
+            [e setBuffer:vc offset:koff atIndex:2]; [e setBuffer:b_att offset:qo atIndex:3];
+            [e setBytes:&gp length:sizeof(gp) atIndex:4];
+            const int qtile = pf_w ? 64 : 32;
+            [e dispatchThreadgroups:MTLSizeMake((M + qtile - 1) / qtile, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            TrGQAParams gp{M, n_heads, n_kv_heads, pos, stride};
+            set_pso(e, pso_gqa);
+            [e setBuffer:b_q offset:qo atIndex:0]; [e setBuffer:kc offset:koff atIndex:1];
+            [e setBuffer:vc offset:koff atIndex:2]; [e setBuffer:b_att offset:qo atIndex:3];
+            [e setBytes:&gp length:sizeof(gp) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    }
+    void enc_rope_attn(id<MTLComputeCommandEncoder> e, int M, int l, int pos) {
+        if (br_n == 0) {                                         // mode biasa: urutan dispatch + barrier persis seperti dulu
+            enc_rope(e, M, l, pos, 0, k_caches[size_t(l)], v_caches[size_t(l)], 0, max_seq);
+            bar(e);
+            enc_attn(e, M, l, pos, 0, k_caches[size_t(l)], v_caches[size_t(l)], 0, max_seq, 0);
+            bar(e);
+            return;
+        }
+        // mode cabang: semua baris di posisi `pos`; tiap baris ke cache cabangnya. Dispatch per baris saling lepas
+        // (menulis baris & cache berbeda) → tanpa barrier di antaranya.
+        auto kv = [&](int i, id<MTLBuffer> __strong& kc, id<MTLBuffer> __strong& vc, size_t& off, int& stride) {   // ARC: __strong& eksplisit
+            const int b = br_row[i];
+            if (b == 0) { kc = k_caches[size_t(l)]; vc = v_caches[size_t(l)]; off = 0; stride = max_seq; }
+            else { kc = br_kc[size_t(l)]; vc = br_vc[size_t(l)]; off = size_t(b - 1) * br_per(); stride = br_len; }
+        };
+        for (int i = 0; i < M; ++i) { id<MTLBuffer> kc, vc; size_t off; int st; kv(i, kc, vc, off, st); enc_rope(e, 1, l, pos, i, kc, vc, off, st); }
+        bar(e);
+        for (int i = 0; i < M; ++i) { id<MTLBuffer> kc, vc; size_t off; int st; kv(i, kc, vc, off, st); enc_attn(e, 1, l, pos, i, kc, vc, off, st, 1); }
+        bar(e);
+        if (attn_is_split(1, pos)) {   // split: semua parsial dulu (di atas), satu barrier, lalu semua merge
+            for (int i = 0; i < M; ++i) { id<MTLBuffer> kc, vc; size_t off; int st; kv(i, kc, vc, off, st); enc_attn(e, 1, l, pos, i, kc, vc, off, st, 2); }
+            bar(e);
+        }
+    }
+
     void enc_layer(id<MTLComputeCommandEncoder> e, int M, int l, int pos) {
         const auto& L = layers[l];
         NormParams np{dim, rms_eps};
@@ -1439,51 +1573,7 @@ struct TransformerEngine {
         }
         }
 
-        TrRopeParams rp{M, n_heads, n_kv_heads, head_dim, pos, max_seq, L.has_qkv_bias ? 1 : 0, L.has_qk_norm ? 1 : 0, rms_eps};
-        set_pso(e, pso_qk_rope);
-        [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:b_k offset:0 atIndex:1]; [e setBuffer:b_v offset:0 atIndex:2];
-        [e setBuffer:k_caches[l] offset:0 atIndex:3]; [e setBuffer:v_caches[l] offset:0 atIndex:4];
-        [e setBuffer:cos_s.buf offset:cos_s.off atIndex:5]; [e setBuffer:sin_s.buf offset:sin_s.off atIndex:6];
-        [e setBuffer:L.q_norm.buf offset:L.q_norm.off atIndex:7]; [e setBuffer:L.k_norm.buf offset:L.k_norm.off atIndex:8];
-        [e setBuffer:L.q_bias.buf offset:L.q_bias.off atIndex:9]; [e setBuffer:L.k_bias.buf offset:L.k_bias.off atIndex:10];
-        [e setBuffer:L.v_bias.buf offset:L.v_bias.off atIndex:11];
-        [e setBytes:&rp length:sizeof(rp) atIndex:12];
-        [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        bar(e);
-
-        if (M <= MAX_M && pos + M >= attn_split_min && pso_attn_split) {
-            // Konteks panjang: bagi sekuens ke n_blk threadgroup per head (≈256 token per blok), lalu gabungkan.
-            const int nblk = std::min(int(ATTN_MAX_BLK), (pos + M + 255) / 256);
-            AttnSplitParams ap{M, n_heads, n_kv_heads, pos, max_seq, nblk};
-            set_pso(e, split_g ? pso_attn_split_g : pso_attn_split);
-            [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:k_caches[l] offset:0 atIndex:1]; [e setBuffer:v_caches[l] offset:0 atIndex:2];
-            [e setBuffer:b_part_ml offset:0 atIndex:3]; [e setBuffer:b_part_o offset:0 atIndex:4]; [e setBytes:&ap length:sizeof(ap) atIndex:5];
-            [e dispatchThreadgroups:MTLSizeMake(split_g ? NSUInteger(n_heads / split_gt) : NSUInteger(n_heads), nblk, M)
-              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            bar(e);
-            set_pso(e, pso_attn_merge);
-            [e setBuffer:b_part_ml offset:0 atIndex:0]; [e setBuffer:b_part_o offset:0 atIndex:1]; [e setBuffer:b_q offset:0 atIndex:2];
-            [e setBuffer:b_att offset:0 atIndex:3]; [e setBytes:&ap length:sizeof(ap) atIndex:4];
-            [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            bar(e);
-        } else if (pf_flash && M > MAX_M && pos + M >= pf_min) {
-            TrGQAParams gp{M, n_heads, n_kv_heads, pos, max_seq};
-            set_pso(e, pf_w ? pso_pf_flash_w : pso_pf_flash);
-            [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:k_caches[l] offset:0 atIndex:1];
-            [e setBuffer:v_caches[l] offset:0 atIndex:2]; [e setBuffer:b_att offset:0 atIndex:3];
-            [e setBytes:&gp length:sizeof(gp) atIndex:4];
-            const int qtile = pf_w ? 64 : 32;
-            [e dispatchThreadgroups:MTLSizeMake((M + qtile - 1) / qtile, n_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            bar(e);
-        } else {
-            TrGQAParams gp{M, n_heads, n_kv_heads, pos, max_seq};
-            set_pso(e, pso_gqa);
-            [e setBuffer:b_q offset:0 atIndex:0]; [e setBuffer:k_caches[l] offset:0 atIndex:1];
-            [e setBuffer:v_caches[l] offset:0 atIndex:2]; [e setBuffer:b_att offset:0 atIndex:3];
-            [e setBytes:&gp length:sizeof(gp) atIndex:4];
-            [e dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            bar(e);
-        }
+        enc_rope_attn(e, M, l, pos);   // P6b: mode cabang best-of-k → per baris (cache & posisi cabang masing-masing)
 
         if (fz) {
             enc_down_t(e, M, b_att, L.o.K, F->At_o, LK_O * R);
@@ -1985,6 +2075,65 @@ static SpecStats generate_adaptive(
     return st;
 }
 
+// P6b: best-of-k paralel. Prefill sekali, k token pertama dari distribusi yang sama (rng cabang m = seed + m, satu
+// panggilan sample per token — sama persis dengan kandidat berurutan tanpa spekulasi), lalu tiap langkah satu
+// run_step_m untuk semua cabang yang masih hidup (EOS / max_tokens → keluar dari batch). Keluaran {"tok":t,"b":m}.
+// Kembali false bila tidak bisa (memori cabang) → pemanggil memakai jalur biasa.
+struct BranchStats { double prefill_ms = 0, decode_ms = 0; int reused = 0, steps = 0, total = 0; std::vector<int> ntok; };
+static bool generate_branches(TransformerEngine& eng, const std::vector<int32_t>& pids, int prefix_len, int k, int max_tokens,
+                              const SamplingConfig& sc, BranchStats& bs)
+{
+    const bool do_sample = (sc.temperature > 1e-4f);
+    const uint32_t base_seed = sc.seed ? sc.seed : uint32_t(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    std::vector<std::mt19937> rng;
+    for (int m = 0; m < k; ++m) rng.emplace_back(sc.seed ? base_seed + uint32_t(m) : base_seed + uint32_t(m) * 7919u);
+    int pos = 0; int32_t t64_ids[8 * 64]; float t64_vals[8 * 64], probs[64];
+    auto tp0 = std::chrono::high_resolution_clock::now();
+    int32_t nxt = eng.prefill_incremental(pids, prefix_len, pos, bs.reused, do_sample, t64_ids, t64_vals);
+    bs.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp0).count();
+    if (!eng.br_begin(k, pos, pos + max_tokens + 1)) return false;
+
+    std::vector<std::vector<int32_t>> toks(size_t(k));
+    std::vector<int> live;
+    int consumed0 = 0;                                  // input yang masuk KV cabang 0 (= cache utama)
+    for (int m = 0; m < k; ++m) {
+        int32_t t = nxt;
+        if (do_sample) { build_target_probs(t64_vals, sc, probs); t = sample_categorical(t64_ids, probs, rng[size_t(m)]); }
+        toks[size_t(m)].push_back(t);
+        printf("{\"tok\":%d,\"b\":%d}\n", t, m);
+        if (!eng.is_eos(t) && max_tokens > 1) live.push_back(m);
+    }
+    fflush(stdout);
+    int32_t batch[8], out_ids[8];
+    const RepRowsParams no_rp{};
+    auto td0 = std::chrono::high_resolution_clock::now();
+    while (!live.empty() && pos < eng.max_seq - 9 && !g_cancel.load(std::memory_order_relaxed)) {
+        const int M = int(live.size());
+        for (int i = 0; i < M; ++i) { batch[i] = toks[size_t(live[size_t(i)])].back(); eng.br_row[i] = live[size_t(i)]; }
+        eng.run_step_m(batch, M, pos, out_ids, true, no_rp, nullptr, do_sample, t64_ids, t64_vals);
+        bs.steps++;
+        if (live[0] == 0) consumed0++;
+        pos += 1;
+        std::vector<int> next;
+        for (int i = 0; i < M; ++i) {
+            const int m = live[size_t(i)];
+            int32_t t = out_ids[i];
+            if (do_sample) { build_target_probs(t64_vals + i * 64, sc, probs); t = sample_categorical(t64_ids + i * 64, probs, rng[size_t(m)]); }
+            toks[size_t(m)].push_back(t);
+            printf("{\"tok\":%d,\"b\":%d}\n", t, m);
+            if (!eng.is_eos(t) && int(toks[size_t(m)].size()) < max_tokens) next.push_back(m);
+        }
+        fflush(stdout);
+        live.swap(next);
+    }
+    bs.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - td0).count();
+    eng.br_n = 0;
+    // cache utama = prompt + input cabang 0 → giliran berikut yang melanjutkan kandidat 0 memakai ulang KV-nya
+    for (int i = 0; i < consumed0; ++i) eng.cached_ids.push_back(toks[0][size_t(i)]);
+    for (int m = 0; m < k; ++m) { bs.ntok.push_back(int(toks[size_t(m)].size())); bs.total += int(toks[size_t(m)].size()); }
+    return true;
+}
+
 #include "audio.h"   // 1.8.5.dev4: encoder audio Qwen3-ASR (hanya dipakai untuk model ASR)
 
 // 1.8.6.dev2: uji kernel kartu terhadap vektor golden (bihaba-golden/1): x (M×K, BF16), A, B (f32), y_base, y_lora
@@ -2474,8 +2623,8 @@ int main(int argc, char** argv) {
                         g_rset.n, g_rset.bytes / 1e9, g_rset.keep_s);
             // fork: P6 best-of-k (KV prompt dipakai ulang); step_ms: biaya satu langkah decode untuk M = 1, 2, 4, 8 baris
             // (terukur saat start) — dasar keputusan decode paralel untuk best-of-k.
-            printf("{\"ready\":true,\"cancel\":true,\"fork\":true,\"version\":\"1.1\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":0,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d,\"step_ms\":[%.3f,%.3f,%.3f,%.3f]}\n",
-                   eng.arch_name.c_str(), eng.model_dir.c_str(), max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk,
+            printf("{\"ready\":true,\"cancel\":true,\"fork\":true,\"branches\":%d,\"version\":\"1.1\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":0,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d,\"step_ms\":[%.3f,%.3f,%.3f,%.3f]}\n",
+                   TransformerEngine::MAX_M, eng.arch_name.c_str(), eng.model_dir.c_str(), max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk,
                    cost[1], cost[2], cost[4], cost[8]);
             fflush(stdout);
             std::string line;
@@ -2590,6 +2739,25 @@ int main(int argc, char** argv) {
                 g_req_fresh_oa = req[@"seed"] != nil;
 
                 g_cancel.store(false, std::memory_order_relaxed);
+                const int nbr = req[@"branches"] ? [req[@"branches"] intValue] : 0;   // P6b best-of-k paralel
+                if (nbr >= 2 && nbr <= TransformerEngine::MAX_M && !audio_tok && sc.rep_pen <= 1.0001f) {
+                    BranchStats bs;
+                    eng.fork_next = false;
+                    if (generate_branches(eng, pids, prefix_len, nbr, mt, sc, bs)) {
+                        std::string nt;
+                        for (size_t i = 0; i < bs.ntok.size(); ++i) nt += (i ? "," : "") + std::to_string(bs.ntok[i]);
+                        const int n_dec = std::max(0, bs.total - nbr);
+                        printf("{\"done\":true,\"branches\":%d,\"btok\":[%s],\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"steps\":%d,\"prompt_toks\":%zu}\n",
+                               nbr, nt.c_str(), n_dec, bs.decode_ms, bs.prefill_ms, bs.reused, eng.ram_snap.pos,
+                               bs.decode_ms > 0 ? n_dec * 1000.0 / bs.decode_ms : 0.0, bs.steps, pids.size());
+                        fflush(stdout);
+                        continue;
+                    }
+                    // memori cabang tidak cukup: prompt sudah ter-prefill → Python melanjutkan berurutan dengan 'fork'
+                    printf("{\"done\":true,\"error\":\"branches_unavailable\",\"tokens\":0}\n");
+                    fflush(stdout);
+                    continue;
+                }
                 SpecStats st = generate_adaptive(eng, pids, prefix_len, mt, sp_k, sc, cost, true);
                 if (audio_tok) { eng.b_audio = nil; eng.audio_n = 0; }
                 int n_dec = std::max(0, int(st.tokens.size()) - 1);
