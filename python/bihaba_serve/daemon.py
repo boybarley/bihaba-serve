@@ -956,15 +956,18 @@ class ModelPool:
             act = self.active
             name = act.model_name if act else None
             merged = bool(act and getattr(act, "variant", (None, ()))[1])
+        if merged:
+            # '<X>+kartu@merged': kartu di alias SUDAH dilebur ke bobot varian ini → tidak ada kartu runtime.
+            if field not in (None, {}, []):
+                raise ValueError("varian lebur tidak menerima kartu per request (kartunya sudah dilebur ke bobot); "
+                                 "pakai model tanpa '@merged' untuk bongkar-pasang")
+            return {}
         if field in (None, {}, []) and not alias:
             return {}
         if field == "auto":
             raise ValueError("cards: 'auto' (router domain) belum didukung — sebutkan kartunya, mis. {\"coding\": 1}")
         info = self.catalog.get(name) if name else None
         st = self._card_st(info) if info else {"loaded": {}, "merge": {}}
-        if merged:
-            raise ValueError("varian lebur tidak menerima kartu per request (kartunya sudah dilebur ke bobot); "
-                             "pakai model tanpa '@merged' untuk bongkar-pasang")
         out: dict[str, float] = {c: 1.0 for c in alias}
         if isinstance(field, list):
             out.update({str(c): 1.0 for c in field})

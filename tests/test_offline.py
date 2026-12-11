@@ -1556,6 +1556,8 @@ class TestCardsAPI(unittest.TestCase):
         self.assertEqual(m.variant, (X, (("coding", 0.5),)))
         with self.assertRaises(ValueError):                         # varian lebur: tanpa kartu per request
             p.request_cards(f"{X}+coding@merged", {"indo": 1})
+        self.assertEqual(p.request_cards(f"{X}+coding@merged", None), {})   # alias lebur sendiri: sah, tanpa kartu runtime
+        self.assertEqual(p.request_cards(None, None), {})
         self.assertIs(p.get_daemon(f"{X}+coding@merged"), m)
         back = p.get_daemon(X)                                      # base diminta → engine runtime, bukan yang lebur
         self.assertIsNot(back, m)
@@ -1670,6 +1672,9 @@ class TestCardsAPI(unittest.TestCase):
         self.assertIn(f"{X}+coding@merged", [m["id"] for m in js["data"]])
         st, js = call("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "a"}]})
         self.assertEqual(js["bihaba_stats"]["card_mode"], "merged")
+        st, js = call("POST", "/v1/chat/completions", {"model": f"{X}+coding@merged",
+                                                      "messages": [{"role": "user", "content": "a"}]})
+        self.assertEqual((st, js["bihaba_stats"]["card_mode"]), (200, "merged"))
         self.assertNotIn("cards", self.pool.active.seen[-1])
 
     def test_network_card_changes_need_api_key(self):

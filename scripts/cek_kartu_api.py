@@ -109,10 +109,13 @@ def main():
         st, js = call("POST", "/v1/cards/merge", {"name": card, "alpha": 1})
         check("lebur (varian terpisah)", st == 200, f"{js.get('model')} dalam {(time.monotonic() - t0) * 1000:.0f} ms")
         st, m1 = chat(f"{X}+{card}@merged")
-        same = st == 200 and txt(m1) == txt(r1)
-        check("varian lebur menjawab", st == 200 and m1["bihaba_stats"].get("card_mode") == "merged",
-              f"{m1['bihaba_stats'].get('tps', 0):.0f} tok/s; teks {'identik' if same else 'beda'} dengan runtime"
-              + ("" if same else " (wajar bila di posisi nyaris seri — cek_kartu memeriksanya dengan margin)"))
+        if st != 200:
+            check("varian lebur menjawab", False, f"HTTP {st}: {m1.get('error', {}).get('message', m1)}")
+        else:
+            same = txt(m1) == txt(r1)
+            check("varian lebur menjawab", m1["bihaba_stats"].get("card_mode") == "merged",
+                  f"{m1['bihaba_stats'].get('tps', 0):.0f} tok/s; teks {'identik' if same else 'beda'} dengan runtime"
+                  + ("" if same else " (wajar bila di posisi nyaris seri — cek_kartu memeriksanya dengan margin)"))
         _, b3 = chat(X)
         check("base diminta saat lebur aktif → base asli (bukan lebur)", txt(b3) == txt(b1))
         st, _ = call("POST", "/v1/cards/unmerge", {})
