@@ -338,7 +338,11 @@ static inline uint64_t fnv1a(uint64_t h, const void* data, size_t n) {
 // Ambang M untuk jalur MMA. 4/2-bit: dekuantisasi bit-trick murah → MMA menang mulai M=4.
 // 3/6/8-bit: dekuantisasi generik lebih mahal, biayanya ~tetap per M (M1 Max: 6-bit n4=23.1ms MMA vs 18.6ms qmv,
 // n6=22.8ms vs 25.3ms) → MMA baru menang mulai M=6.
-static inline int mma_min_m(int bits) { return (bits == 4 || bits == 2) ? 4 : 6; }
+// BIHABA_MMA_MIN_M4=<2..8> (uji saja): geser ambang 4/2-bit untuk mengukur n2/n3 lewat kernel mma8 (memadatkan
+// baris m >= M dengan nol, jadi M=2..3 sah secara mekanis). Bawaan tetap 4. Urutan penjumlahan MMA beda dengan qmv,
+// jadi verifikasi M=2..3 tidak lagi identik bit dengan decode M=1 (seperti M>=4 sekarang).
+static int g_mma_min_m4 = 4;
+static inline int mma_min_m(int bits) { return (bits == 4 || bits == 2) ? g_mma_min_m4 : 6; }
 
 static void check_qtensor(const char* name, int bits, int gs, int K, int N) {
     const bool ok = (gs == 32 || gs == 64) && K > 0 && N > 0 && (K % gs) == 0 && (K % (bits == 3 ? 32 : 16)) == 0;
@@ -1367,6 +1371,7 @@ struct Qwen35Engine {
         if (const char* fv = getenv("BIHABA_W16_FUSED")) w16_fused = atoi(fv) != 0;
         if (const char* sv = getenv("BIHABA_SPIN_WAIT")) spin_wait = atoi(sv) != 0;
         if (const char* pv = getenv("BIHABA_PIPE")) pipe = atoi(pv) != 0;   // 1.8.6.dev2: opt-in
+        if (const char* mm = getenv("BIHABA_MMA_MIN_M4")) { const int v = atoi(mm); if (v >= 2 && v <= 8) g_mma_min_m4 = v; }   // uji ambang MMA, bawaan 4
         if (const char* gv = getenv("BIHABA_MOE_GROUP")) moe_group = std::max(0, std::min(2, atoi(gv)));
         if (const char* sv = getenv("BIHABA_SW1")) use_sw1 = atoi(sv) != 0;
         attn_split_min = 2048;   // 1.8.2.dev17: juga MoE (cek chat §33.10: jawaban setara, decode ±5k +20%)

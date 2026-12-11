@@ -996,6 +996,11 @@ class TestQwen35Pipe(unittest.TestCase):
         self.assertIn('getenv("BIHABA_PIPE")', m)
         self.assertIn("!q4 && !vis.active", m)            # Qwen4 dan visi tidak ikut
 
+    def test_mma_threshold_default_unchanged(self):
+        m = (self.ROOT / "engines/qwen35/main.mm").read_text()
+        self.assertIn("static int g_mma_min_m4 = 4;", m)    # ambang bawaan tetap 4, env hanya untuk uji
+        self.assertIn('getenv("BIHABA_MMA_MIN_M4")', m)
+
     def test_bench_line_regex(self):
         import re
         rx = r"Live Decode Bench \(Greedy M=1\):.*=> ([\d.]+) tok/s"

@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### `BIHABA_MMA_MIN_M4` to measure 2–3-row verification through the MMA kernel (test only)
+- 3-row verification is the most expensive step per token (dense FFN 2.54× a decode step at M=3, 1.41× at M=2). llama.cpp PR #29869 (Oct 2026) moved 2–16-row Metal mat-muls to 8×8 simdgroup MMA, because mat-vec cost grows with every row; on an M3 Ultra MMA won from 3 rows for Q4_K and from 2 for most types. Our `qmm_*_mma8` already handles any M ≤ 8 (rows past M are zero-filled), but only from M=4.
+- `BIHABA_MMA_MIN_M4=2|3` lowers that threshold for 4/2-bit so the `n2=`/`n3=` cost lines can be compared on an M1 Max. The default stays 4. With it set, M=2..3 verification is no longer bit-identical to M=1 decode, as M≥4 already is.
+
 ### Pipelined greedy decode for the qwen35 engine (opt-in, `BIHABA_PIPE=1`, not yet measured)
 - **What:** the transformer engine has overlapped decode steps since 1.8.4.dev18 (step N+1 is submitted before step N finishes, +22% on 0.3B). qwen35 was left out (§37.5) because the extra step at EOS updates the DeltaNet/conv state in place and cannot be rewound. Now each DeltaNet layer has a second state buffer: the pipelined step reads the current state and writes the other one, and the engine swaps the two. Throwing away the extra step is just swapping back, so it costs no extra memory traffic and the arithmetic is the same as before.
 - **Scope:** greedy M=1 without repetition penalty, dense and MoE Qwen3.5. Qwen4 (CPU PLE needs the token) and requests with images (CPU MRoPE) keep the normal loop. When n-gram speculation has a draft, the loop leaves the pipeline for that step.
