@@ -1254,6 +1254,31 @@ class TestQwen35Pipe(unittest.TestCase):
         self.assertIn('getenv("BIHABA_PIPE")', m)
         self.assertIn("!q4 && !vis.active", m)            # Qwen4 dan visi tidak ikut
 
+    def test_pipe_sample_opt_in_and_abi(self):
+        """Pipa sampling (1.8.6.dev3): mati bawaan, kernel ada, SampleParams sama urutan/tipe di host dan Metal."""
+        import re
+        k = (self.ROOT / "engines/qwen35/kernels.metal").read_text()
+        m = (self.ROOT / "engines/qwen35/main.mm").read_text()
+        self.assertIn("kernel void sample_top64_pp(", k)
+        self.assertIn('"sample_top64_pp"', m)
+        self.assertIn("bool pipe_samp = false", m)
+        self.assertIn('getenv("BIHABA_PIPE_SAMPLE")', m)
+
+        def fields(src):
+            body = re.search(r"struct SampleParams\s*\{([^}]*)\}", src).group(1)
+            out = []
+            for decl in body.split(";"):
+                decl = decl.strip()
+                if not decl:
+                    continue
+                typ, names = decl.split(None, 1)
+                typ = {"int32_t": "int"}.get(typ, typ)
+                out += [(typ, n.strip()) for n in names.split(",")]
+            return out
+        self.assertEqual(fields(k), fields(m))
+        self.assertEqual(fields(k), [("float", "temperature"), ("float", "top_p"), ("int", "top_k"),
+                                     ("float", "min_p"), ("float", "u")])
+
     def test_mma_threshold_default_unchanged(self):
         m = (self.ROOT / "engines/qwen35/main.mm").read_text()
         self.assertIn("static int g_mma_min_m4 = 4;", m)    # ambang bawaan tetap 4, env hanya untuk uji

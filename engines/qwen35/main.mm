@@ -60,6 +60,7 @@ struct MoEProjParams    { int32_t M, K, N, top_k, gs_shift; uint64_t stride_w, s
 // Repetition penalty PER BARIS (lihat build_rep_rows). setBytes ≤ 4 KB: 8 baris × 65 int = 2.1 KB.
 constexpr int REP_WIN = 64, REP_STRIDE = REP_WIN + 1;
 struct RepRowsParams    { int32_t M, K_len, stride; float penalty; int32_t rows[8 * REP_STRIDE]; };
+struct SampleParams     { float temperature, top_p; int32_t top_k; float min_p, u; };   // sama dengan kernels.metal
 struct DeltaNetInParams { int32_t M, K, gs_shift, n_qkv, n_z, n_a, n_b; };
 struct FullQKVParams    { int32_t M, K, gs_shift, n_q, n_k, n_v; };
 
@@ -490,6 +491,46 @@ struct Qwen35Engine {
     // Buang langkah yang terakhir dikirim (slot): tunggu selesai, lalu kembalikan state ke sebelum langkah itu.
     // KV-nya di pos (di luar cached_ids) tertimpa nanti, seperti di engine transformer.
     void pipe_discard(int slot) { pipe_wait(slot); pipe_swap_states(); }
+
+    // ─── 1.8.6.dev3: decode berpipa DENGAN sampling (opt-in BIHABA_PIPE_SAMPLE=1) ───
+    // Chat bawaan (Web Console suhu 0.6) memakai sampling, jadi pipa greedy tidak berlaku. Langkah N+1 butuh token N
+    // sebelum CPU sempat mengambil sampel. Di sini GPU MENEBAK token N dengan kernel sample_top64_pp (rumus yang sama,
+    // u dari salinan mt19937 CPU yang maju satu undian), langkah N+1 langsung dikirim dengan tebakan itu, lalu CPU tetap
+    // mengambil sampel dengan rng aslinya dari top-64 langkah N. Sama → lanjut; beda (exp GPU vs libm di batas
+    // kumulatif, atau flag top-64 → cpu_top64) → langkah N+1 dibuang lewat ping-pong dan dikirim ulang dengan token CPU.
+    // Token yang keluar SELALU dari jalur CPU yang sama → identik dengan loop biasa untuk seed yang sama.
+    // Logits dan top-64 diberi 2 slot, karena langkah N+1 menimpa buffer itu sebelum CPU membaca hasil langkah N.
+    bool pipe_samp = false, pipe_sample = false;
+    SampleParams pipe_sp{};
+    id<MTLBuffer> ps_logits[2] = {nil, nil}, ps_t64i[2] = {nil, nil}, ps_t64v[2] = {nil, nil}, ps_t64f[2] = {nil, nil};
+    long pipe_s_hit = 0, pipe_s_miss = 0;
+    bool pipe_samp_ready() const { return pipe_ready() && pipe_samp && pso_sample_pp && ps_logits[1] && ps_t64f[1]; }
+    void ps_use(int slot) { b_logits = ps_logits[slot]; b_top64_ids = ps_t64i[slot]; b_top64_vals = ps_t64v[slot]; b_top64_flag = ps_t64f[slot]; }
+    // Kirim satu langkah M=1 dengan top-64 + tebakan sampel GPU ke b_ring[out_slot]; logits/top-64 ke slot out_slot.
+    void pipe_submit_s(const int32_t* cpu_tok, int in_slot, int pos, int out_slot, const SampleParams& sp) {
+        static const RepRowsParams rp0{};
+        int32_t dummy = 0;
+        pipe_in = (cpu_tok == nullptr); pipe_in_off = NSUInteger(in_slot) * 256;
+        pipe_out = true; pipe_out_off = NSUInteger(out_slot) * 256; pipe_nowait = true; pipe_last_slot = out_slot;
+        pipe_pp = true; pipe_sample = true; pipe_sp = sp;
+        ps_use(out_slot);
+        run_step_m(cpu_tok ? cpu_tok : &dummy, 1, pos, nullptr, true, rp0, nullptr, true, nullptr, nullptr);
+        ps_use(0);
+        pipe_in = pipe_out = pipe_nowait = pipe_pp = pipe_sample = false;
+        pipe_swap_states();
+    }
+    // Tunggu slot; salin top-64 (dengan cadangan cpu_top64 bila flag) seperti run_step_m. Kembalikan tebakan GPU.
+    int32_t pipe_wait_s(int slot, int32_t* ids_out, float* vals_out) {
+        const int32_t guess = pipe_wait(slot);
+        ps_use(slot);
+        int32_t* ids64 = (int32_t*)[b_top64_ids contents];
+        float* vals64  = (float*)[b_top64_vals contents];
+        if (((const int32_t*)[b_top64_flag contents])[0]) cpu_top64(0, ids64, vals64);
+        memcpy(ids_out, ids64, 64 * sizeof(int32_t));
+        memcpy(vals_out, vals64, 64 * sizeof(float));
+        ps_use(0);
+        return guess;
+    }
     //   ovh_mode 3: kernel ASLI tanpa barrier (output salah; hanya waktu) → a−e = biaya barrier nyata termasuk drain
     //   ovh_mode 4: hanya kelompok ovh_grp yang dikosongkan → a−f = biaya kelompok itu
     int ovh_grp = -1;
@@ -602,6 +643,7 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_conv1d_m1=nil, pso_conv1d_spec=nil;
     id<MTLComputePipelineState> pso_dn_m1=nil, pso_dn_spec=nil;
     id<MTLComputePipelineState> pso_conv1d_m1_pp=nil, pso_dn_m1_pp=nil;   // 1.8.6.dev2: decode berpipa (ping-pong)
+    id<MTLComputePipelineState> pso_sample_pp=nil;                         // 1.8.6.dev3: tebakan sampel GPU (pipa sampling)
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa256=nil;
     // 1.8.1.dev2: attention prefill ber-ubin (flash kausal MMA) untuk M > MAX_M; BIHABA_PF_FLASH=1 (uji, kebijakan B)
@@ -1373,6 +1415,7 @@ struct Qwen35Engine {
         if (const char* fv = getenv("BIHABA_W16_FUSED")) w16_fused = atoi(fv) != 0;
         if (const char* sv = getenv("BIHABA_SPIN_WAIT")) spin_wait = atoi(sv) != 0;
         if (const char* pv = getenv("BIHABA_PIPE")) pipe = atoi(pv) != 0;   // 1.8.6.dev2: bawaan nyala, 0 = mati
+        if (const char* sv2 = getenv("BIHABA_PIPE_SAMPLE")) pipe_samp = atoi(sv2) != 0;   // 1.8.6.dev3: opt-in
         if (const char* mm = getenv("BIHABA_MMA_MIN_M4")) { const int v = atoi(mm); if (v >= 2 && v <= 8) g_mma_min_m4 = v; }   // uji ambang MMA, bawaan 4
         if (const char* gv = getenv("BIHABA_MOE_GROUP")) moe_group = std::max(0, std::min(2, atoi(gv)));
         if (const char* sv = getenv("BIHABA_SW1")) use_sw1 = atoi(sv) != 0;
@@ -1414,6 +1457,7 @@ struct Qwen35Engine {
         if (pipe && !q4) {
             pso_conv1d_m1_pp = make_pso(dev, lib, "deltanet_conv1d_silu_m1_pp", false, bf);
             pso_dn_m1_pp     = make_pso(dev, lib, "deltanet_recurrent_m1_pp",   false, bf);
+            if (pipe_samp) pso_sample_pp = make_pso(dev, lib, "sample_top64_pp", false, bf);
         }
         pso_dn_spec       = make_pso(dev, lib, "deltanet_recurrent_spec", false, bf);
         pso_commit_conv   = make_pso(dev, lib, "deltanet_commit_conv1d",  false, bf);
@@ -1629,6 +1673,11 @@ struct Qwen35Engine {
         b_top64_ids  = mkbuf(MAX_M * 64 * sizeof(int32_t));
         b_top64_vals = mkbuf(MAX_M * 64 * sizeof(float));
         b_top64_flag = mkbuf(MAX_M * sizeof(int32_t));
+        if (pipe && pipe_samp && !q4) {   // slot 1 untuk pipa sampling (slot 0 = buffer di atas)
+            ps_logits[0] = b_logits; ps_t64i[0] = b_top64_ids; ps_t64v[0] = b_top64_vals; ps_t64f[0] = b_top64_flag;
+            ps_logits[1] = mkbuf(size_t(vocab) * 2);
+            ps_t64i[1] = mkbuf(64 * sizeof(int32_t)); ps_t64v[1] = mkbuf(64 * sizeof(float)); ps_t64f[1] = mkbuf(sizeof(int32_t));
+        }
         b_part_ml    = mkbuf(size_t(MAX_M) * n_heads * ATTN_MAX_BLK * 2 * sizeof(float));
         b_part_o     = mkbuf(size_t(MAX_M) * n_heads * ATTN_MAX_BLK * head_dim * sizeof(float));
 
@@ -3051,6 +3100,14 @@ struct Qwen35Engine {
                     [e setBuffer:b_top64_flag offset:0 atIndex:4];
                     [e dispatchThreadgroups:MTLSizeMake(HM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
+                if (pipe_sample && pipe_out && pso_sample_pp) {   // 1.8.6.dev3: tebakan sampel → token masukan langkah berikutnya
+                    bar(e);
+                    set_pso(e, pso_sample_pp);
+                    [e setBuffer:b_top64_ids offset:0 atIndex:0]; [e setBuffer:b_top64_vals offset:0 atIndex:1];
+                    [e setBytes:&pipe_sp length:sizeof(pipe_sp) atIndex:2];
+                    [e setBuffer:b_ring offset:pipe_out_off atIndex:3];
+                    [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                }
             } else if (argmax2 && pso_am1 && pso_am2 && b_am_v && HM <= MAX_M && am_chunks > 1) {
                 set_pso(e, pso_am1);
                 [e setBuffer:b_logits offset:0 atIndex:0]; [e setBuffer:b_am_v offset:0 atIndex:1];
@@ -3837,6 +3894,68 @@ static SpecStats generate_adaptive(
             }
             continue;
         }
+        if (eng.pipe_samp_ready() && do_sample && M == 1 && !rep_active(rp) && rem >= 2) {
+            // 1.8.6.dev3: rantai sampling berpipa. GPU menebak token tiap langkah (sample_top64_pp) supaya langkah berikutnya
+            // bisa dikirim lebih dulu; CPU mengambil sampel yang SAMA seperti loop biasa (rng asli, top-64 yang sama) dan
+            // membuang langkah berikutnya bila tebakannya beda. rng hanya diintip (salinan), tidak pernah dimajukan di sini
+            // selain oleh sample_categorical → urutan undian identik dengan jalur tanpa pipa.
+            auto peek_u = [&](int k) -> float {
+                std::mt19937 r2 = rng;
+                r2.discard(static_cast<unsigned long long>(k));
+                return std::generate_canonical<float, std::numeric_limits<float>::digits>(r2);
+            };
+            auto mk_sp = [&](float u) {
+                SampleParams sp{}; sp.temperature = sc.temperature; sp.top_p = sc.top_p; sp.top_k = sc.top_k;
+                sp.min_p = sc.min_p; sp.u = u; return sp;
+            };
+            auto want_draft_after = [&]() -> bool {
+                const int o = (max_spec > 0) ? sfx.match_order() : 0;
+                if (!o) return false;
+                const int km = (oa.A[o] + oa.R[o] < 1.0) ? std::min(max_spec, g_explore_k) : max_spec;
+                return choose_best_k(oa.alpha(o), cost, km) > 0;
+            };
+            auto cpu_sample = [&](int slot_, int32_t& guess) -> int32_t {
+                guess = eng.pipe_wait_s(slot_, t64_ids, t64_vals);
+                float probs[64];
+                build_target_probs(t64_vals, sc, probs);
+                return sample_categorical(t64_ids, probs, rng);   // satu undian, sama dengan loop biasa
+            };
+            auto emit = [&](int32_t tok) {
+                st.steps++;
+                eng.cached_ids.push_back(nxt); pos += 1;
+                st.tokens.push_back(tok); sfx.push(tok); nxt = tok;
+                if (stream_stdout) { printf("{\"tok\":%d}\n", tok); fflush(stdout); }
+            };
+            int slot = 0;
+            eng.pipe_submit_s(&nxt, 0, pos, slot, mk_sp(peek_u(0)));
+            while (true) {
+                const bool chain = int(st.tokens.size()) + 1 < max_tokens && pos + 1 < eng.max_seq - 9;
+                if (chain) eng.pipe_submit_s(nullptr, slot, pos + 1, slot ^ 1, mk_sp(peek_u(1)));   // undian langkah berikutnya
+                int32_t guess = 0;
+                const int32_t tok = cpu_sample(slot, guess);
+                emit(tok);
+                if (!chain) break;
+                const bool stop = (!ignore_eos && eng.is_eos(tok)) || int(st.tokens.size()) >= max_tokens
+                               || g_cancel.load(std::memory_order_relaxed);
+                if (stop) { eng.pipe_discard(slot ^ 1); break; }
+                if (tok != guess) {                                   // tebakan GPU meleset: buang, kirim ulang dengan token CPU
+                    eng.pipe_s_miss++;
+                    eng.pipe_discard(slot ^ 1);
+                    eng.pipe_submit_s(&nxt, 0, pos, slot ^ 1, mk_sp(peek_u(0)));
+                    slot ^= 1;
+                    continue;
+                }
+                eng.pipe_s_hit++;
+                const bool draft_next = want_draft_after();
+                slot ^= 1;
+                if (draft_next) {                                     // selesaikan langkah yang sedang jalan, lalu ke loop biasa
+                    int32_t g2 = 0;
+                    emit(cpu_sample(slot, g2));
+                    break;
+                }
+            }
+            continue;
+        }
         eng.run_step_m(batch, M, pos, out_ids, true, rp, nullptr, do_sample, t64_ids, t64_vals);
         st.steps++;
 
@@ -4548,6 +4667,27 @@ int main(int argc, char** argv) {
                 while (same < lim2 && seq[0][same] == seq[1][same]) ++same;
                 printf("▸ Sampling A/B top-64 (seed 42, M=1, terbaik dari 2): 1 tahap %.2f | 2 tahap %.2f tok/s (%+.1f%%, identik %d/%d)\n",
                        tps[0], tps[1], 100.0 * (tps[1] / std::max(tps[0], 1e-9) - 1.0), same, lim2);
+            }
+            if (eng.pipe_samp_ready()) {   // 1.8.6.dev3 (BIHABA_PIPE_SAMPLE=1): sampling tanpa pipa vs berpipa, seed 42, M=1
+                std::vector<int32_t> seq[2]; double tps[2] = {0, 0};
+                const bool sv = eng.pipe_samp;
+                long hit = 0, miss = 0;
+                for (int v = 0; v < 2; ++v) {
+                    eng.pipe_samp = (v == 1); double best = 0;
+                    const long h0 = eng.pipe_s_hit, m0 = eng.pipe_s_miss;
+                    for (int r = 0; r < 3; ++r) {
+                        SpecStats g = generate_adaptive(eng, prompt_user2, sys_len, bench_toks, 0, sc_samp, cost, false, true);
+                        const int n = std::max(0, int(g.tokens.size()) - 1);
+                        best = std::max(best, n * 1000.0 / std::max(g.decode_ms, 0.01)); seq[v] = g.tokens;
+                    }
+                    if (v == 1) { hit = eng.pipe_s_hit - h0; miss = eng.pipe_s_miss - m0; }
+                    tps[v] = best;
+                }
+                eng.pipe_samp = sv;
+                int same = 0; const int lim2 = int(std::min(seq[0].size(), seq[1].size()));
+                while (same < lim2 && seq[0][same] == seq[1][same]) ++same;
+                printf("▸ Sampling berpipa (seed 42, M=1, terbaik dari 3): tanpa pipa %.2f | berpipa %.2f tok/s (%+.1f%%, identik %d/%d, tebakan GPU %ld/%ld)\n",
+                       tps[0], tps[1], 100.0 * (tps[1] / std::max(tps[0], 1e-9) - 1.0), same, lim2, hit, hit + miss);
             }
             return 0;
         }

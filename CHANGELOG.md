@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Pipelined decode for sampled chat (opt-in `BIHABA_PIPE_SAMPLE=1`, not yet measured)
+- **Why:** the pipelined decode (1.8.6.dev2, below) only covers greedy decoding, and everyday chat samples (temperature 0.6 by default, 0.8 for Bihaba Modular packages), so it gets none of the +3.9% (9B) / +8.1% (MoE). The next step needs the sampled token before the CPU has drawn it.
+- **How:** the GPU *guesses* the token. A one-thread kernel, `sample_top64_pp`, runs the same filter as `build_target_probs` (temperature, top-k, min-p, top-p) over the top-64 and picks with `u`, the next draw of a *copy* of the CPU's `mt19937`, so `r = total · u` as in `uniform_real_distribution(0, total)`. The next step is submitted with that guess. The CPU then samples exactly as before, with its own `rng`, from the same top-64. If the two tokens differ (GPU `exp` versus libm at a cumulative boundary, or the top-64 flag forcing `cpu_top64`), the next step is thrown away through the ping-pong state and submitted again with the CPU's token. **The emitted token always comes from the unchanged CPU path,** so answers with a seed stay identical to the normal loop; the `rng` is only peeked, never advanced, outside `sample_categorical`.
+- Logits and top-64 get a second slot (0.5 MB), because step N+1 overwrites them before the CPU reads step N's.
+- **Scope:** as the greedy pipe (M=1, no repetition penalty, not Qwen4, not images). When n-gram speculation has a draft, the in-flight step is finished and the normal loop takes over.
+- **Checked off the Mac:** the kernel's arithmetic, compiled as C++ against a copy of the CPU sampler with libstdc++ `mt19937`, chose the same token in 200,000 of 200,000 random top-64 rows (temperature 0.6, top-p 0.95, top-k 40, min-p 0.05). Offline test: `SampleParams` has the same fields in the same order on host and Metal.
+- **Bench:** with `BIHABA_PIPE_SAMPLE=1` a new line compares sampling with and without the pipe (seed 42, best of 3): `Sampling berpipa … tanpa pipa X | berpipa Y tok/s (identik N/N, tebakan GPU hit/total)`. `identik` must be full; the guess rate shows how often a step was thrown away.
+
 ### Bihaba Modular, step 6b (P6b): parallel best-of-k (transformer engine)
 - **Basis (measured in P6):** a decode step with M=4 rows costs 3.94 ms against 3.36 ms for M=1, an ideal potential of 3.41× (threshold set beforehand: ≥ 2.0×).
 - **Design without new Metal kernels:**
