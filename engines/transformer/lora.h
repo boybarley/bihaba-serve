@@ -64,14 +64,16 @@ struct LoraCard {
         NSString* sb = mlx ? @".lora_b" : @".b";
         if (!(scale > 0.0f)) { err = mlx ? "adapter mlx-lm butuh skala (--card nama=path,skala)" : "metadata tanpa scale"; return false; }
 
-        auto read_f32 = [&](NSDictionary* info, size_t expect_elems, id<MTLBuffer>& out) -> bool {
+        // Mengembalikan buffer (nil = gagal, err terisi). Bukan parameter referensi: di ARC, `id<…>&` disimpulkan
+        // __autoreleasing sehingga tidak bisa diikat ke anggota __strong (LoraMod::a/b).
+        auto read_f32 = [&](NSDictionary* info, size_t expect_elems) -> id<MTLBuffer> {
             NSArray* offs = info[@"data_offsets"];
             const uint64_t s = [offs[0] unsignedLongLongValue], e = [offs[1] unsignedLongLongValue];
-            if (e - s != expect_elems * 4) { err = "ukuran data tensor tidak cocok dengan bentuknya"; return false; }
-            out = [dev newBufferWithLength:std::max<size_t>(e - s, 16) options:MTLResourceStorageModeShared];
-            if (!out || pread(fd, [out contents], e - s, off_t(data0 + s)) != ssize_t(e - s)) { err = "gagal membaca data tensor"; return false; }
-            bytes += e - s;
-            return true;
+            if (e - s != expect_elems * 4) { err = "ukuran data tensor tidak cocok dengan bentuknya"; return nil; }
+            id<MTLBuffer> out = [dev newBufferWithLength:std::max<size_t>(size_t(e - s), 16) options:MTLResourceStorageModeShared];
+            if (!out || pread(fd, [out contents], size_t(e - s), off_t(data0 + s)) != ssize_t(e - s)) { err = "gagal membaca data tensor"; return nil; }
+            bytes += size_t(e - s);
+            return out;
         };
 
         for (NSString* kn in h) {
@@ -99,7 +101,10 @@ struct LoraCard {
             LoraMod& m = L[size_t(layer)][size_t(ki)];
             if (m.a) { err = "modul ganda: " + mpath; return false; }
             m.din = din; m.dout = dout; m.rank = r;
-            if (!read_f32(ia, size_t(din) * size_t(r), m.a) || !read_f32(ib, size_t(r) * size_t(dout), m.b)) return false;
+            m.a = read_f32(ia, size_t(din) * size_t(r));
+            if (!m.a) return false;
+            m.b = read_f32(ib, size_t(r) * size_t(dout));
+            if (!m.b) return false;
             ++n_mod;
             first = (first < 0) ? layer : std::min(first, layer);
             last = std::max(last, layer);
