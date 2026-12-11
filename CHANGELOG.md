@@ -1,6 +1,28 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Bihaba Modular cards, step 1: loader, validation, base fingerprint, golden check of the base
+- **Context:** Bihaba Modular is one frozen base plus LoRA "cards" (format `bihaba-card/1`, the contract in bihaba-trainer's `CARD_FORMAT.md`). The first release is a qwen3 0.36B bf16 base with a `coding` card (rank 16, scale 2, 133 modules on layers 9–27), plus golden numbers that serving must reproduce.
+- **`python/bihaba_serve/cards.py`** (standard library only):
+  - **Reads banks, native cards and mlx-lm adapters.** Rank, layers and modules come from the tensors, never from `meta.json`: the next card may be rank 64 or touch other layers. Differences with `meta.json` are reported.
+  - **Refuses** an A without its B, a non-F32 tensor, a rank that differs between modules, an unknown format, or a card whose `base_hash` differs from its bank.
+  - **`base_hash`** is computed exactly as in CARD_FORMAT §4: files sorted by name, then each file's name followed by all its bytes. The result is cached per (path, size, mtime), because hashing 0.6 GB takes 1–2 s.
+  - **`check_card_for_base`** refuses a card trained on a different base, and warns about a 4-bit base.
+  - Checked against the real tensor names and shapes of the release: 133 modules, layers 9–27, no differences with `meta.json`, and the mlx-lm adapter has the same modules.
+- **`scripts/cek_kartu.py`:**
+  1. validates the bank and the mlx-lm adapter;
+  2. checks that our `base_hash` matches the one in `meta.json`, which proves both sides use the same definition;
+  3. runs the golden check in base mode: the engine without a card, greedy 48 tokens from the golden token ids, with and without speculation.
+
+  This must pass before the card kernel: if the base already differs, runtime and merged are ambiguous.
+- **Note on the golden criterion:** in the golden data, the trainer's own runtime and merged modes already differ by 0.25–0.31 in the logits, from bf16 rounding order. Our activations and summation order differ from MLX, so a mismatch at a near-tie position is allowed if the gap between the top two tokens there is smaller than that error.
+- **Offline tests:**
+  - shapes read from the tensors, including rank 64 on layers 3, 5 and 20;
+  - four kinds of invalid card;
+  - bank notes and refusals;
+  - mlx-lm adapter with and without its scale;
+  - the base_hash definition, cache, recomputation after a change, refusal on mismatch, and the 4-bit warning.
+
 ### Live speech-to-text no longer slows down other users' chat (GPU budget for captions)
 - **Measured** with the new `scripts/cek_beban.py` on Bihaba MoE, chat decode tok/s next to each load:
 

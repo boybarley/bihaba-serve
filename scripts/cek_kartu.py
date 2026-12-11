@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Uji kartu Bihaba Modular terhadap golden (bihaba-golden/1). Tanpa server; engine dijalankan langsung.
+
+  python3 scripts/cek_kartu.py [--modular ~/models/Bihaba-Modular-1-0.3B-preview-modular] [--mode base]
+
+Tahap sekarang (P0/P1):
+  1. Bank + kartu dibaca dan divalidasi (rank/layer/modul dari tensor), adapter mlx-lm dibaca sebagai pembanding.
+  2. base_hash dihitung sesuai CARD_FORMAT §4 dan dibandingkan dengan meta.json (juga membuktikan definisi hash kita
+     sama dengan milik trainer).
+  3. Mode base: engine TANPA kartu, greedy 48 token untuk tiap prompt golden (token id dari golden, tanpa templat),
+     dibandingkan dengan golden modes.base. Dijalankan dua kali: dengan spekulasi (bawaan server) dan tanpa.
+Mode runtime/merged menyusul setelah kernel kartu ada di engine.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "python"))
+from bihaba_serve import cards as C              # noqa: E402
+from bihaba_serve.daemon import EngineDaemon     # noqa: E402
+from bihaba_serve.detector import detect_model   # noqa: E402
+
+
+def cut_at_stop(ids, stops):
+    out = []
+    for t in ids:
+        out.append(t)
+        if t in stops:
+            break
+    return out
+
+
+def compare(got, ref):
+    n = 0
+    while n < min(len(got), len(ref)) and got[n] == ref[n]:
+        n += 1
+    return n
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--modular", default="~/models/Bihaba-Modular-1-0.3B-preview-modular")
+    ap.add_argument("--golden", default=None, help="folder golden (bawaan: <modular>/golden/golden-<kartu>)")
+    ap.add_argument("--mode", default="base", choices=["base"])
+    a = ap.parse_args()
+    root = Path(a.modular).expanduser()
+    ok = True
+
+    # 1) bank + kartu
+    bank = C.load_bank(root / "cards")
+    print(f"▸ bank {bank.path}: format {bank.meta.get('format')}, kartu {list(bank.cards)}")
+    for c in bank.cards.values():
+        print(f"  ✓ {c.summary()}")
+    for n in bank.notes:
+        print(f"  ! {n}")
+    for d in sorted((root / "cards-mlx").glob("*")) if (root / "cards-mlx").exists() else []:
+        try:
+            m = C.load_card(d)
+            nat = bank.cards.get(m.name.split("-")[0])
+            same = nat is not None and set(nat.modules) == set(m.modules) and nat.rank == m.rank
+            print(f"  ✓ mlx-lm {m.summary()}" + (" — modul & rank sama dengan kartu native" if same else ""))
+        except C.CardError as exc:
+            print(f"  ✗ mlx-lm {d.name}: {exc}")
+            ok = False
+
+    # 2) base_hash
+    base = root / "base"
+    t0 = time.monotonic()
+    got = C.base_hash(base, use_cache=False)
+    dt = time.monotonic() - t0
+    want = bank.meta.get("base_hash")
+    match = got == want
+    print(f"▸ base_hash {got[:23]}… ({dt:.1f} s) {'✓ cocok dengan meta.json' if match else '✗ BEDA dari ' + str(want)}")
+    ok &= match
+    for c in bank.cards.values():
+        try:
+            for w in C.check_card_for_base(c, base):
+                print(f"  ! {w}")
+        except C.CardError as exc:
+            print(f"  ✗ {exc}")
+            ok = False
+
+    # 3) golden mode base
+    gdir = Path(a.golden).expanduser() if a.golden else root / "golden" / f"golden-{next(iter(bank.cards))}"
+    g = json.loads((gdir / "golden.json").read_text())
+    stops = set(g["decoding"].get("stop_ids") or [])
+    max_new = int(g["decoding"].get("max_new", 48))
+    info = detect_model(base)
+    print(f"▸ golden {gdir.name}: {len(g['prompts'])} prompt, greedy {max_new}, mode {a.mode}; "
+          f"engine {info.engine}, model_type {info.model_type}")
+    for spec in (7, 0):
+        d = EngineDaemon(info, ROOT, max_spec=spec, session_cache=False)
+        try:
+            print(f"  ── spekulasi {'aktif (k≤7)' if spec else 'mati'}")
+            for p in g["prompts"]:
+                ref = g["modes"][a.mode][p["id"]]["greedy"]
+                raw, st = [], {}
+                for ev in d.stream_prompt_ids(list(p["ids"]), max_tokens=max_new, temperature=0.0, seed=0):
+                    if ev.get("done"):
+                        raw, st = ev.get("raw_ids") or [], ev.get("stats") or {}
+                    elif "error" in ev:
+                        print(f"  ✗ {p['id']}: {ev['error']}")
+                got_ids = cut_at_stop(raw, stops)[:max_new]
+                n = compare(got_ids, ref)
+                same = got_ids == ref
+                ok &= same
+                tps = st.get("decode_tps") or st.get("tps")
+                line = (f"  {'✓' if same else '✗'} {p['id']:12} {n}/{len(ref)} token sama"
+                        + (f", decode {tps:.0f} tok/s" if tps else ""))
+                if not same:
+                    line += f" — beda di posisi {n}: kita {got_ids[n:n + 4]} vs golden {ref[n:n + 4]}"
+                print(line)
+        finally:
+            d.close()
+    print("LULUS" if ok else "GAGAL")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

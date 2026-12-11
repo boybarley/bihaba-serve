@@ -598,6 +598,158 @@ class TestPartialBudget(unittest.TestCase):
         self.assertIn("gate.busy", (root / "voice.py").read_text())     # asisten suara
 
 
+def _write_st(path, tensors: dict, meta: dict | None = None):
+    """Tulis safetensors kecil (stdlib): tensors = {nama: (dtype, shape)}, isi nol."""
+    import json as _j, struct as _s
+    size = {"F32": 4, "BF16": 2, "F16": 2}
+    hdr, off = {}, 0
+    for k, (dt, shape) in tensors.items():
+        n = size[dt]
+        for d in shape:
+            n *= d
+        hdr[k] = {"dtype": dt, "shape": list(shape), "data_offsets": [off, off + n]}
+        off += n
+    if meta is not None:
+        hdr["__metadata__"] = {k: (v if isinstance(v, str) else _j.dumps(v)) for k, v in meta.items()}
+    hb = _j.dumps(hdr).encode()
+    with open(path, "wb") as f:
+        f.write(_s.pack("<Q", len(hb)) + hb + b"\0" * off)
+
+
+class TestCards(unittest.TestCase):
+    """Kartu Bihaba Modular (bihaba-card/1): rank/layer/modul dari tensor, validasi, base_hash, adapter mlx-lm."""
+
+    def _card(self, path, layers, rank=16, keys=("q_proj", "down_proj"), meta=None, dtype="F32", drop=None):
+        dims = {"q_proj": (896, 896), "k_proj": (896, 128), "down_proj": (2560, 896), "gate_proj": (896, 2560)}
+        t = {}
+        for l in layers:
+            for k in keys:
+                grp = "mlp" if k in ("down_proj", "gate_proj", "up_proj") else "self_attn"
+                din, dout = dims[k]
+                pth = f"model.layers.{l}.{grp}.{k}"
+                t[pth + ".a"] = (dtype, (din, rank))
+                t[pth + ".b"] = (dtype, (rank, dout))
+        if drop:
+            t.pop(drop)
+        m = {"format": "bihaba-card/1", "domain": Path(path).stem, "version": "v1", "rank": str(rank),
+             "scale": "2.0", "base_hash": "sha256:abc", "crown_start": str(layers[0])}
+        m.update(meta or {})
+        _write_st(path, t, m)
+
+    def test_native_card_reads_shape_from_tensors(self):
+        import tempfile
+        from bihaba_serve import cards as C
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "coding.safetensors"
+            self._card(p, range(9, 28))
+            c = C.load_card(p)
+            self.assertEqual((c.name, c.kind, c.rank, c.scale, c.version), ("coding", "native", 16, 2.0, "v1"))
+            self.assertEqual(c.layers, list(range(9, 28)))
+            self.assertEqual(c.keys, ["down_proj", "q_proj"])
+            m = c.modules["model.layers.9.mlp.down_proj"]
+            self.assertEqual((m.layer, m.key, m.din, m.dout), (9, "down_proj", 2560, 896))
+            self.assertIn("layer 9–27", c.summary())
+            p2 = Path(td) / "indo.safetensors"                    # kartu berikutnya: rank 64, layer lain
+            self._card(p2, [3, 5, 20], rank=64, keys=("k_proj", "gate_proj"))
+            c2 = C.load_card(p2)
+            self.assertEqual((c2.rank, c2.layers, c2.keys), (64, [3, 5, 20], ["gate_proj", "k_proj"]))
+            self.assertIn("layer 3,5,20", c2.summary())
+
+    def test_invalid_cards_are_refused(self):
+        import tempfile
+        from bihaba_serve import cards as C
+        with tempfile.TemporaryDirectory() as td:
+            cases = {
+                "pasangan": dict(drop="model.layers.9.self_attn.q_proj.b"),
+                "dtype": dict(dtype="BF16"),
+                "metarank": dict(meta={"rank": "8"}),
+                "format": dict(meta={"format": "bihaba-card/2"}),
+            }
+            for name, kw in cases.items():
+                p = Path(td) / f"{name}.safetensors"
+                self._card(p, [9, 10], **kw)
+                with self.assertRaises(C.CardError, msg=name):
+                    C.load_card(p)
+            p = Path(td) / "campur.safetensors"                   # rank tidak seragam
+            _write_st(p, {"model.layers.9.self_attn.q_proj.a": ("F32", (896, 16)),
+                          "model.layers.9.self_attn.q_proj.b": ("F32", (16, 896)),
+                          "model.layers.10.self_attn.q_proj.a": ("F32", (896, 32)),
+                          "model.layers.10.self_attn.q_proj.b": ("F32", (32, 896))}, {"scale": "2.0"})
+            with self.assertRaises(C.CardError):
+                C.load_card(p)
+
+    def test_bank_notes_and_mlx_adapter(self):
+        import json as _j
+        import tempfile
+        from bihaba_serve import cards as C
+        with tempfile.TemporaryDirectory() as td:
+            bank = Path(td) / "cards"
+            bank.mkdir()
+            self._card(bank / "coding.safetensors", range(9, 12))
+            (bank / "meta.json").write_text(_j.dumps({"format": "bihaba-card/1", "base_hash": "sha256:abc",
+                                                      "crown_start": 8, "rank": 16, "scale": 2.0,
+                                                      "keys": ["q_proj", "down_proj"], "domains": ["coding"]}))
+            b = C.load_bank(bank)
+            self.assertEqual(list(b.cards), ["coding"])
+            self.assertTrue(any("crown_start 8" in n for n in b.notes))   # meta beda dari tensor: dicatat
+            (bank / "meta.json").write_text(_j.dumps({"format": "bihaba-card/1", "base_hash": "sha256:lain",
+                                                      "domains": ["coding"]}))
+            with self.assertRaises(C.CardError):                         # hash kartu ≠ hash bank
+                C.load_bank(bank)
+            (bank / "meta.json").write_text(_j.dumps({"format": "bihaba-card/1", "domains": ["coding", "indo"]}))
+            with self.assertRaises(C.CardError):                         # kartu tercantum tetapi tidak ada
+                C.load_bank(bank)
+            ad = Path(td) / "coding-adapter"
+            ad.mkdir()
+            _write_st(ad / "adapters.safetensors", {"model.layers.9.self_attn.q_proj.lora_a": ("F32", (896, 16)),
+                                                    "model.layers.9.self_attn.q_proj.lora_b": ("F32", (16, 896))})
+            with self.assertRaises(C.CardError):                         # tanpa skala
+                C.load_card(ad)
+            (ad / "adapter_config.json").write_text(_j.dumps({"lora_parameters": {"rank": 16, "scale": 2.0}}))
+            m = C.load_card(ad)
+            self.assertEqual((m.kind, m.rank, m.scale, m.layers, m.base_hash), ("mlx", 16, 2.0, [9], None))
+
+    def test_base_hash_definition_cache_and_refusal(self):
+        import hashlib
+        import json as _j
+        import os
+        import tempfile
+        import time as _t
+        from bihaba_serve import cards as C
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "base"
+            base.mkdir()
+            (base / "model-00002.safetensors").write_bytes(b"dua" * 1000)
+            (base / "model-00001.safetensors").write_bytes(b"satu" * 1000)
+            (base / "config.json").write_text(_j.dumps({"model_type": "qwen3"}))
+            h = hashlib.sha256()
+            for n in ("model-00001.safetensors", "model-00002.safetensors"):   # urut nama; nama lalu byte
+                h.update(n.encode())
+                h.update((base / n).read_bytes())
+            want = "sha256:" + h.hexdigest()
+            old = os.environ.get("BIHABA_CACHE_DIR")
+            os.environ["BIHABA_CACHE_DIR"] = str(Path(td) / "cache")
+            try:
+                self.assertEqual(C.base_hash(base), want)
+                self.assertTrue((Path(td) / "cache" / "base_hash.json").exists())
+                self.assertEqual(C.base_hash(base), want)                # dari cache
+                _t.sleep(0.01)
+                (base / "model-00002.safetensors").write_bytes(b"DUA" * 1000)   # isi berubah → hash dihitung ulang
+                self.assertNotEqual(C.base_hash(base), want)
+                card = C.Card("coding", Path("x"), "native", 16, 2.0, {}, base_hash=want)
+                with self.assertRaises(C.CardError):
+                    C.check_card_for_base(card, base)
+                card.base_hash = C.base_hash(base)
+                self.assertEqual(C.check_card_for_base(card, base), [])
+                (base / "config.json").write_text(_j.dumps({"quantization": {"bits": 4, "group_size": 64}}))
+                self.assertTrue(any("4-bit" in w for w in C.check_card_for_base(card, base)))
+            finally:
+                if old is None:
+                    os.environ.pop("BIHABA_CACHE_DIR", None)
+                else:
+                    os.environ["BIHABA_CACHE_DIR"] = old
+
+
 class TestPreemptGate(unittest.TestCase):
     def test_voice_preempts_and_chat_resumes_first(self):
         import time as _t
