@@ -132,6 +132,9 @@ def main() -> None:
                        help="Wajibkan 'Authorization: Bearer <key>' (atau env BIHABA_API_KEY)")
     p_srv.add_argument("--cors", default=None, help="Aktifkan CORS untuk origin ini, mis. '*' atau 'http://localhost:3000'")
     p_srv.add_argument("--state-dir", default=None, help="Folder tempat POST /v1/state/bake boleh menyimpan .tstate")
+    p_srv.add_argument("--cards-dir", default=None,
+                       help="Bank kartu Bihaba Modular (meta.json + <kartu>.safetensors). Satu-satunya folder tempat "
+                            "POST /v1/cards/load boleh memuat kartu. Bawaan: <model>/cards bila ada")
     p_srv.add_argument("--session-cache", action="store_true",
                        help="Paksa cache sesi AKTIF untuk semua model (default: aktif untuk Qwen3.5/MoE, mati untuk model transformer)")
     p_srv.add_argument("--no-session-cache", action="store_true",
@@ -309,7 +312,7 @@ def main() -> None:
         sys_text = Path(args.system_file).expanduser().read_text() if args.system_file else None
         pool = ModelPool(
             repo, default_model=args.model, models_dir=args.models_dir, asr_model=args.asr_model,
-            tts_model=args.tts_model,
+            tts_model=args.tts_model, cards_dir=args.cards_dir,
             rep_penalty=args.rep_penalty, enable_thinking=args.thinking,
             top_k_moe=args.top_k, max_spec=args.spec, max_seq=args.max_seq,
             load_state=args.load_state, default_temp=args.temp, prefill_chunk=args.prefill_chunk,

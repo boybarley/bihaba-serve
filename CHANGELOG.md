@@ -1,6 +1,27 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Bihaba Modular cards, step 5 (P5a): API
+- **Modular package detected as one model.** `<root>/base/config.json` + `<root>/cards/meta.json` gives name = package folder, engine = base, bank = `cards/`. `scan_models_dir` finds it too. A normal model with `<model>/cards/meta.json` also gets a bank.
+- **Cards per request, without reloading the engine:**
+  - model alias `X+card[+card]`, case-insensitive;
+  - field `cards`, either `{name: α}` (α 0–4, 0 = off) or `[names]`;
+  - the two can be combined.
+  - Validation happens *before* the queue (an unloaded card, a bad α, or `auto` gets 400). `auto`, the domain router, is not yet supported and says so.
+- **Routes:** `GET /v1/cards`, `POST /v1/cards/load|unload|merge|unmerge`, `DELETE /v1/cards/<name>`. `/v1/models` lists the aliases `X+card` and `X+card@merged`. `bihaba_stats` carries `cards` and `card_mode` (runtime | merged).
+- **Merged variant is separate.** `@merged` is a different engine instance. When a merged variant is active and a request asks for the base, the base comes back (a separate hot-swap); the base weights are never changed. Bug found by a test: the old "same name → active engine" shortcut would have served the merged variant to a request for the base name. That shortcut is removed.
+- **Safety:**
+  - load by *name* only (`[A-Za-z0-9_.-]`), with the card file required to be inside the bank folder (`..` and symlinks out are refused);
+  - the bank folder is `--cards-dir` or `<model>/cards`;
+  - load, unload and merge from the network require `--api-key` (403);
+  - a card for a different base is refused (`base_hash`).
+- **Card changes are safe for running requests.**
+  - Every change reinstalls the engine *through the queue gate* plus gen_lock, so it never closes an engine that is answering.
+  - A generation paused by preemption sees the engine change and stops with a clear message.
+  - The new engine is started *before* the old one is closed; if it fails, the old one keeps serving and the card state is rolled back.
+- **The session cache keys on the card set and α**, both in matching and in the LRU key.
+- Tests: `TestCardsAPI` (9). `scripts/cek_kartu_api.py`: end-to-end on the real model (alias == field, base → card → base, unload/load, merge/unmerge, 400 paths).
+
 ### Bihaba Modular cards, step 4 (P4): fused card path for decode (target: runtime overhead ≤ 10–15%)
 - **Measured after P3** (`cek_kartu.py`, M1 Max): runtime 216 tok/s against 362 merged, a 40% overhead. P3 adds 14 dispatches and 4 barriers to each of the 19 crown layers, and the base has about 8 barriers per layer. A 0.36B model is overhead-bound, so the barriers dominate, not the arithmetic.
 - **Four new kernels** (`kernels.metal`). The old kernels are not changed at all, so the path without a card stays bit-identical:

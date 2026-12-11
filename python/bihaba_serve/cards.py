@@ -269,3 +269,21 @@ def check_card_for_base(card: Card, base_dir: str | Path, use_cache: bool = True
         warns.append(f"base {bits}-bit: model Bihaba Modular rusak di {bits}-bit kecuali kartunya dilatih di atas base "
                      f"{bits}-bit itu sendiri (base_hash berbeda)")
     return warns
+
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def bank_card(root: str | Path, name: str) -> Card:
+    """Kartu `name` dari bank di `root` untuk dimuat lewat API. Hanya nama (bukan path) yang diterima dari klien, dan
+    berkas kartunya harus benar-benar berada di dalam `root` (symlink/'..' yang keluar dari folder ditolak)."""
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        raise CardError("nama kartu tidak valid (huruf, angka, _ . -; maks 64)")
+    root_r = Path(root).expanduser().resolve()
+    bank = load_bank(root_r)
+    c = bank.cards.get(name)
+    if c is None:
+        raise CardError(f"kartu {name!r} tidak ada di bank (tersedia: {', '.join(bank.cards)})")
+    if not c.path.resolve().is_relative_to(root_r):
+        raise CardError(f"berkas kartu {name!r} berada di luar folder kartu yang diizinkan")
+    return c

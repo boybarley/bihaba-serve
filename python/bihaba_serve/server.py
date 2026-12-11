@@ -2,7 +2,7 @@
 Zero-Dependency OpenAI-Compatible HTTP Server (Python Stdlib Only).
 Endpoints: /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WebSocket) | /v1/audio/assistant (WebSocket)
            | /v1/audio/speech (stream) | /v1/audio/voices
-           | /v1/services | /v1/models | /v1/state/bake | /health
+           | /v1/services | /v1/models | /v1/cards | /v1/state/bake | /health
 
 Keamanan (default aman untuk laptop di jaringan publik):
   • bind 127.0.0.1 kecuali --host diubah; --api-key wajib bila dibuka ke jaringan;
@@ -12,6 +12,7 @@ Keamanan (default aman untuk laptop di jaringan publik):
 from __future__ import annotations
 
 import hmac
+import urllib.parse
 import json
 import re
 import select
@@ -101,12 +102,44 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
         def do_POST(self):
             self._mx_run(self._post_gated)
 
-        def _post_gated(self):
+        def do_DELETE(self):
+            self._mx_run(lambda: self._post_gated(self._do_DELETE))
+
+        def _cards_admin_ok(self) -> bool:
+            """Ubah kartu (muat/lepas/lebur) memasang ulang engine: wajib API key bila server terbuka ke jaringan."""
+            if not self._authorized():
+                return False
+            if not api_key and host not in ("127.0.0.1", "localhost", "::1"):
+                self._send_json(403, {"error": {"message": "mengubah kartu dari jaringan butuh --api-key", "type": "forbidden"}})
+                return False
+            return True
+
+        def _cards_call(self, fn, *a, **kw):
+            from .cards import CardError
+            try:
+                self._send_json(200, fn(*a, **kw))
+            except (CardError, ValueError, TypeError) as exc:
+                self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+            except RuntimeError as exc:          # engine gagal start dengan konfigurasi kartu baru (yang lama tetap)
+                self._send_json(500, {"error": {"message": str(exc), "type": "engine_error"}})
+
+        def _do_DELETE(self):
+            path = self.path.split("?", 1)[0]
+            if path.startswith("/v1/cards/") and hasattr(pool, "cards_unload"):
+                if not self._cards_admin_ok():
+                    return
+                q = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+                name = urllib.parse.unquote(path[len("/v1/cards/"):])
+                self._cards_call(pool.cards_unload, name, model=(q.get("model") or [None])[0])
+                return
+            self._send_json(404, {"error": {"message": "not found"}})
+
+        def _post_gated(self, fn=None):
             """Penolakan gerbang engine (gate.Busy) dilempar sebelum header apa pun terkirim → jawab 429/503 + Retry-After.
             Klien yang putus selama antre (gate.Cancelled) tidak dijawab; dicatat 499 seperti nginx."""
             from .gate import Busy, Cancelled
             try:
-                self._do_POST()
+                (fn or self._do_POST)()
             except Busy as exc:
                 self._send_json(exc.status, {"error": {"message": exc.message, "type": "server_busy", "code": exc.code}},
                                 headers={"Retry-After": str(exc.retry_after)})
@@ -286,6 +319,10 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                                  "catalog": list(getattr(pool, "catalog", {}) or {})}
                 self._send_json(200, out)
                 return
+            if self.path.split("?", 1)[0] == "/v1/cards" and hasattr(pool, "cards_list"):
+                q = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+                self._cards_call(pool.cards_list, (q.get("model") or [None])[0])
+                return
             if self.path == "/v1/services":
                 svc = pool.services() if hasattr(pool, "services") else []
                 self._send_json(200, {"object": "list", "data": svc,
@@ -300,6 +337,9 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     {"id": name, "object": "model", "owned_by": "bihaba-serve", "engine": info.engine,
                      "arch": info.model_type, "task": "transcription"}
                     for name, info in getattr(pool, 'asr_catalog', {}).items()
+                ] + [
+                    {"object": "model", "owned_by": "bihaba-serve", **a}
+                    for a in (pool.model_aliases() if hasattr(pool, "model_aliases") else [])
                 ]
                 self._send_json(200, {"object": "list", "data": data})
             else:
@@ -541,6 +581,21 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 self._send_json(200 if res.get("baked") else 400, res)
                 return
 
+            if self.path in ("/v1/cards/load", "/v1/cards/merge", "/v1/cards/unmerge", "/v1/cards/unload") \
+                    and hasattr(pool, "cards_load"):
+                if not self._cards_admin_ok():
+                    return
+                m = req.get("model")
+                if self.path == "/v1/cards/load":
+                    self._cards_call(pool.cards_load, req.get("name"), req.get("scale"), model=m)
+                elif self.path == "/v1/cards/unload":
+                    self._cards_call(pool.cards_unload, req.get("name"), model=m)
+                elif self.path == "/v1/cards/merge":
+                    self._cards_call(pool.cards_merge, req.get("name"), req.get("alpha", 1.0), model=m)
+                else:
+                    self._cards_call(pool.cards_unmerge, model=m)
+                return
+
             if self.path != "/v1/chat/completions":
                 self._send_json(404, {"error": {"message": "not found"}})
                 return
@@ -567,6 +622,21 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             except (TypeError, ValueError):
                 self._send_json(400, {"error": {"message": "parameter sampling tidak valid"}})
                 return
+            # Kartu Bihaba Modular: alias model ('X+coding') + field 'cards' — divalidasi sebelum masuk antrean
+            try:
+                req_cards = pool.request_cards(req.get("model"), req.get("cards")) if hasattr(pool, "request_cards") else {}
+            except ValueError as exc:
+                self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                return
+            if req_cards:
+                gen_kw["cards"] = req_cards
+
+            def card_stats(st: dict, daemon) -> None:
+                lebur = dict(getattr(daemon, "variant", (None, ()))[1] or ())
+                if lebur:
+                    st["cards"], st["card_mode"] = lebur, "merged"
+                elif req_cards:
+                    st["cards"], st["card_mode"] = dict(req_cards), "runtime"
             stream = bool(req.get("stream", False))
             cid = f"chatcmpl-bihaba-{int(time.time() * 1000)}"
             created = int(time.time())
@@ -599,6 +669,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                             else:
                                 st = ev["stats"]
                                 st["queue_ms"] = round(getattr(daemon, "queue_ms", 0.0) or 0.0, 1)
+                                card_stats(st, daemon)
                                 chunk = {"id": cid, "object": "chat.completion.chunk", "created": created,
                                          "model": daemon.model_name,
                                          "choices": [{"index": 0, "delta": {}, "finish_reason": st.get("finish_reason", "stop")}],
@@ -630,6 +701,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                         self._send_json(400, {"error": {"message": err, "type": "invalid_request_error"}})
                         return
                     st["queue_ms"] = round(getattr(daemon, "queue_ms", 0.0) or 0.0, 1)
+                    card_stats(st, daemon)
                     self._mx.update(tokens_in=st.get("prompt_tokens"), tokens_out=st.get("tokens"), tps=st.get("tps"))
                     self._send_json(200, {
                         "id": cid, "object": "chat.completion", "created": created, "model": daemon.model_name,
@@ -648,7 +720,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
     if len(pool.catalog) > 1:
         print(f"   Catalog: {', '.join(pool.catalog.keys())} (hot-swap enabled)")
     print(f"   UI     : http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/  ← buka di browser")
-    print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WS) | /v1/audio/assistant (WS) | /v1/audio/speech | /v1/audio/voices | /v1/services | /v1/models | /v1/state/bake | /v1/state/clear | /health")
+    print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WS) | /v1/audio/assistant (WS) | /v1/audio/speech | /v1/audio/voices | /v1/services | /v1/models | /v1/cards | /v1/state/bake | /v1/state/clear | /health")
     if getattr(pool, "tts_spec", None):
         print(f"   TTS    : {pool.tts_spec} (dimuat saat sintesis pertama)")
     if getattr(pool, 'asr_catalog', {}):

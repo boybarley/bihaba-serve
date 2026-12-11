@@ -292,6 +292,32 @@ Every `/v1/*` request is recorded once it finishes, apart from the UI's own poll
 
 Measured on M1 Max with Qwen3-ASR-1.7B (BF16): files run at 16–23× real time with WER 0–0.6% on the test clips (`scripts/cek_asr_api.py`); live, a final arrives 0.6–0.7 s after a pause, and the joined finals have the same WER as the file path (`scripts/cek_asr_live.py`).
 
+### Bihaba Modular cards (LoRA)
+
+A Bihaba Modular package (`<model>/base` + `<model>/cards`) is served as one model. At startup, every card in the bank whose `base_hash` matches the base is loaded. A card can be switched on per request with no reload:
+
+```zsh
+curl localhost:8090/v1/chat/completions -d '{"model":"Bihaba-Modular-1-0.3B-preview-modular+coding","messages":[...]}'
+curl localhost:8090/v1/chat/completions -d '{"cards":{"coding":0.7},"messages":[...]}'   # alpha 0–4
+```
+
+| Route | Purpose |
+|---|---|
+| `GET /v1/cards` | Bank cards: rank, layers, loaded, merged, base match |
+| `POST /v1/cards/load` `{"name","scale"?}` | Load a card from the bank (name only, never a path) |
+| `DELETE /v1/cards/<name>` | Unload a card |
+| `POST /v1/cards/merge` `{"name","alpha"}` | Build a separate merged variant `<model>+<card>@merged` (fastest decode; the base is never changed) |
+| `POST /v1/cards/unmerge` | Drop the merged variant |
+
+**Safety.**
+- Cards load only from the bank folder, which is `--cards-dir` or `<model>/cards`. Paths that escape that folder are refused.
+- Changing cards from the network requires `--api-key`.
+- A card for a different base is refused.
+- The session cache keys on the card set and alpha.
+- When a card change fails, the old engine keeps serving.
+
+**Speed** (M1 Max, 0.36B base, decode): base 364 tok/s; one runtime card 302 tok/s (17.5% overhead with the fused kernels); merged variant 366 tok/s. Checks: `scripts/cek_kartu.py` (golden) and `scripts/cek_kartu_api.py` (API).
+
 ## Testing every build
 
 ```zsh

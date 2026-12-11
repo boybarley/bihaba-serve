@@ -248,6 +248,7 @@ class EngineDaemon:
             cmd += ["--merge", f"{name}:{float(alpha)}"]
         self.cards = [c[0] for c in (cards or [])]
         self.merged = dict(merge or {})
+        self.variant = (model_info.name, tuple(sorted(self.merged.items())))   # ModelPool menimpa (nama, set lebur)
 
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
                                      env=engine_env(bin_path))
@@ -495,7 +496,7 @@ class EngineDaemon:
             lru = self._sessions = OrderedDict()
         return lru
 
-    def _session_prompt(self, messages: list[dict], key: list[tuple[str, str]]):
+    def _session_prompt(self, messages: list[dict], key: list[tuple[str, str]], csig: tuple = ()):
         """Giliran lanjutan dari percakapan yang sama → id token PERSIS giliran lalu + ekor baru.
 
         1.8.1.dev7: bukan hanya percakapan terakhir — LRU beberapa percakapan (tab lain, pengguna lain). Kebenaran
@@ -510,6 +511,8 @@ class EngineDaemon:
         best = None
         for k, s in lru.items():
             n = len(s["key"])
+            if s.get("cards", ()) != csig:       # set kartu + α beda → state engine beda (kunci sesi P5)
+                continue
             if len(key) > n and key[:n] == s["key"] and (best is None or n > len(best[1]["key"])):
                 best = (k, s)
         if best is None:
@@ -535,7 +538,8 @@ class EngineDaemon:
             kwargs["images"] = images
         use_sess = self.session_cache and chatml and not self.enable_thinking
         key = _msg_key(messages) if use_sess else []
-        hit = self._session_prompt(messages, key) if use_sess else None
+        csig = tuple(sorted((str(k), float(v)) for k, v in (kwargs.get("cards") or {}).items()))
+        hit = self._session_prompt(messages, key, csig) if use_sess else None
         if hit:
             prompt_ids, prefix_len, hit_key = hit
         else:
@@ -562,14 +566,15 @@ class EngineDaemon:
                     raw = raw[:-1]
                 # Engine menyimpan prompt + raw[:-1] (token terakhir belum jadi input). Giliran berikut diawali
                 # <|im_end|> → id sesi = prompt + raw + <|im_end|>, selalu memuat state engine sebagai prefix.
-                new = {"key": key + [("assistant", _norm_assistant("".join(text)))],
+                new = {"key": key + [("assistant", _norm_assistant("".join(text)))], "cards": csig,
                        "ids": prompt_ids + raw + [self._im_end], "prefix_len": prefix_len,
                        "vision": bool(images) or bool(getattr(self, "info", None) and self.info.vision)}
                 lru = self._sess_lru()
                 if hit:
                     lru.pop(hit_key, None)          # giliran lama percakapan ini sudah tergantikan
-                lru[tuple(new["key"])] = new
-                lru.move_to_end(tuple(new["key"]))
+                lk = (csig, tuple(new["key"]))
+                lru[lk] = new
+                lru.move_to_end(lk)
                 while len(lru) > self.SESSION_LRU:
                     lru.popitem(last=False)
                 self._sess = new
@@ -628,9 +633,14 @@ class ModelPool:
         models_dir: str | None = None,
         asr_model: str | None = None,
         tts_model: str | None = None,
+        cards_dir: str | None = None,
         **daemon_kwargs,
     ):
         self.repo_root = repo_root
+        # 1.8.6.dev2 (P5): kartu Bihaba Modular per model: {"root", "loaded": {nama: (path, skala|None)},
+        # "merge": {nama: α}, "warnings": [...]}. Folder kartu yang diizinkan: --cards-dir, selain itu <model>/cards.
+        self.cards_dir = Path(cards_dir).expanduser().resolve() if cards_dir else None
+        self.card_state: dict[str, dict] = {}
         self.daemon_kwargs = daemon_kwargs
         self.pool_lock = threading.Lock()
         # Satu engine = satu GPU stream. Lock ini dipegang selama swap DAN selama satu request penuh, sehingga
@@ -670,10 +680,10 @@ class ModelPool:
             if getattr(info, "asr", False):
                 raise ValueError(f"{info.name} adalah model speech-to-text; pakai --asr-model, bukan --model")
             self.catalog[info.name] = info
-            self.active = EngineDaemon(info, repo_root, **daemon_kwargs)
+            self.active = self._spawn(info, merged=False)
         elif self.catalog:
             first_info = next(iter(self.catalog.values()))
-            self.active = EngineDaemon(first_info, repo_root, **daemon_kwargs)
+            self.active = self._spawn(first_info, merged=False)
         else:
             raise ValueError("Provide either --model <path> or --models-dir <dir> with compatible models.")
 
@@ -857,14 +867,263 @@ class ModelPool:
     def get_daemon(self, requested_model: str | None = None) -> EngineDaemon:
         with self.gen_lock, self.pool_lock:
             self.total_requests += 1
-            if not requested_model or (self.active and requested_model == self.active.model_name):
+            if not requested_model:
                 return self.active
-            if requested_model in self.catalog:
-                print(f"▸ Hot-swapping model -> {requested_model} ...")
-                if self.active:
-                    self.active.close()
-                kw = dict(self.daemon_kwargs)
-                kw["load_state"] = None
-                self.active = EngineDaemon(self.catalog[requested_model], self.repo_root, **kw)
+            # (Tanpa jalan pintas 'nama sama → engine aktif': nama base saat varian lebur aktif harus kembali ke base.)
+            name, _cards, merged = self.parse_model(requested_model)
+            if name is None:
                 return self.active
+            if merged and not self.card_state.get(name, {}).get("merge"):
+                merged = False                    # varian lebur sudah dilepas → layani base (request divalidasi di server)
+            want = (name, self._merge_sig(name) if merged else ())
+            if self.active and getattr(self.active, "variant", None) == want:
+                return self.active
+            print(f"▸ Hot-swapping model -> {name}{' (varian lebur)' if merged else ''} ...")
+            if self.active:
+                self.active.close()
+            self.active = self._spawn(self.catalog[name], merged=merged, load_state=None)
             return self.active
+
+    # ── kartu Bihaba Modular (P5) ────────────────────────────────────────────────────────────────────────────────
+    MERGED_SUFFIX = "@merged"
+
+    def _cards_root(self, info: ModelInfo) -> Path | None:
+        if info.engine != "transformer":      # engine lain belum punya jalur kartu
+            return None
+        return self.cards_dir or getattr(info, "cards_dir", None)
+
+    def _card_st(self, info: ModelInfo) -> dict:
+        """Status kartu model (dibuat saat pertama dipakai): semua kartu bank yang lolos cek base_hash dimuat."""
+        st = self.card_state.get(info.name)
+        if st is not None:
+            return st
+        st = {"root": self._cards_root(info), "loaded": {}, "merge": {}, "warnings": []}
+        self.card_state[info.name] = st
+        if st["root"] is None:
+            return st
+        from . import cards as C
+        try:
+            bank = C.load_bank(st["root"])
+        except (C.CardError, OSError, ValueError) as exc:
+            st["warnings"].append(f"bank kartu tidak terbaca: {exc}")
+            return st
+        for c in bank.cards.values():
+            try:
+                c = C.bank_card(st["root"], c.name)
+                st["warnings"] += C.check_card_for_base(c, info.path)
+                st["loaded"][c.name] = (str(c.path), None)
+            except C.CardError as exc:
+                st["warnings"].append(str(exc))
+        for w in st["warnings"]:
+            print(f"  ⚠ kartu: {w}")
+        return st
+
+    def _merge_sig(self, name: str) -> tuple:
+        return tuple(sorted(self.card_state.get(name, {}).get("merge", {}).items()))
+
+    def _spawn(self, info: ModelInfo, merged: bool, **override) -> EngineDaemon:
+        st = self._card_st(info)
+        kw = dict(self.daemon_kwargs)
+        kw.update(override)
+        if st["loaded"]:
+            kw["cards"] = [(n, p, sc) for n, (p, sc) in st["loaded"].items()]
+        if merged and st["merge"]:
+            kw["merge"] = dict(st["merge"])
+        d = EngineDaemon(info, self.repo_root, **kw)
+        d.variant = (info.name, tuple(sorted(st["merge"].items())) if merged and st["merge"] else ())
+        return d
+
+    def parse_model(self, requested: str | None) -> tuple[str | None, list[str], bool]:
+        """'X' | 'X+kartu[+kartu]' | 'X+kartu@merged' → (nama katalog, kartu alias, varian lebur?). Nama tidak dikenal →
+        (None, [], False). Huruf besar/kecil diabaikan (alias 'bihaba-modular-...+coding')."""
+        if not requested:
+            return None, [], False
+        r = str(requested)
+        if r in self.catalog:
+            return r, [], False
+        merged = r.lower().endswith(self.MERGED_SUFFIX)
+        if merged:
+            r = r[: -len(self.MERGED_SUFFIX)]
+        base, *cards = r.split("+")
+        name = next((k for k in self.catalog if k.lower() == base.lower()), None)
+        return (name, cards, merged) if name else (None, [], False)
+
+    def request_cards(self, requested: str | None, field) -> dict:
+        """Kartu untuk satu request: alias model ('X+coding' → coding α 1) digabung field 'cards'
+        ({"coding": 0.7} | ["coding"]). {} = tanpa kartu. ValueError → 400 (sebelum masuk antrean)."""
+        name, alias, merged = self.parse_model(requested)
+        if name is None:
+            act = self.active
+            name = act.model_name if act else None
+            merged = bool(act and getattr(act, "variant", (None, ()))[1])
+        if field in (None, {}, []) and not alias:
+            return {}
+        if field == "auto":
+            raise ValueError("cards: 'auto' (router domain) belum didukung — sebutkan kartunya, mis. {\"coding\": 1}")
+        info = self.catalog.get(name) if name else None
+        st = self._card_st(info) if info else {"loaded": {}, "merge": {}}
+        if merged:
+            raise ValueError("varian lebur tidak menerima kartu per request (kartunya sudah dilebur ke bobot); "
+                             "pakai model tanpa '@merged' untuk bongkar-pasang")
+        out: dict[str, float] = {c: 1.0 for c in alias}
+        if isinstance(field, list):
+            out.update({str(c): 1.0 for c in field})
+        elif isinstance(field, dict):
+            for k, v in field.items():
+                try:
+                    a = float(v)
+                except (TypeError, ValueError):
+                    raise ValueError(f"cards[{k!r}]: alpha harus angka") from None
+                if not (0.0 <= a <= 4.0):
+                    raise ValueError(f"cards[{k!r}]: alpha harus di 0–4")
+                out[str(k)] = a
+        elif field is not None:
+            raise ValueError("cards harus objek {nama: alpha} atau list nama")
+        unknown = [c for c in out if c not in st["loaded"]]
+        if unknown:
+            avail = ", ".join(st["loaded"]) or "tidak ada"
+            raise ValueError(f"kartu tidak termuat: {', '.join(unknown)} (termuat: {avail})")
+        return {k: v for k, v in out.items() if v != 0.0}
+
+    @contextmanager
+    def _admin(self):
+        """Operasi kartu memasang ulang engine: lewat gerbang (antre seperti chat) + gen_lock, sehingga tidak pernah
+        menutup engine yang sedang menjawab; generasi yang sedang dijeda preemption melihat engine berganti dan
+        berhenti dengan pesan jelas (lihat _Preempt.pause)."""
+        with self.gate.slot("chat", "admin:cards", None, None):
+            with self.gen_lock, self.pool_lock:
+                yield
+
+    def _model_for_cards(self, model: str | None) -> ModelInfo:
+        name = self.parse_model(model)[0] if model else (self.active.model_name if self.active else None)
+        info = self.catalog.get(name) if name else None
+        if info is None:
+            raise ValueError(f"model tidak dikenal: {model}")
+        if self._cards_root(info) is None:
+            raise ValueError(f"model {info.name} tidak mendukung kartu (butuh engine transformer + folder kartu; "
+                             "jalankan dengan --cards-dir atau pakai paket Bihaba Modular)")
+        return info
+
+    def _respawn_if_active(self, info: ModelInfo) -> None:
+        """Pasang engine baru DULU, baru tutup yang lama: kalau engine baru gagal (mis. kartu rusak), yang lama tetap."""
+        act = self.active
+        if act is None or act.model_name != info.name:
+            return
+        merged = bool(getattr(act, "variant", (None, ()))[1]) and bool(self.card_state[info.name]["merge"])
+        new = self._spawn(info, merged=merged, load_state=None)
+        act.close()
+        self.active = new
+
+    def cards_list(self, model: str | None = None) -> dict:
+        from . import cards as C
+        info = self._model_for_cards(model)
+        st = self._card_st(info)
+        data = []
+        try:
+            bank = C.load_bank(st["root"])
+            bank_cards = bank.cards
+        except (C.CardError, OSError, ValueError) as exc:
+            bank_cards = {}
+            st["warnings"].append(f"bank kartu tidak terbaca: {exc}")
+        for name, c in bank_cards.items():
+            ent = {"id": name, "rank": c.rank, "scale": c.scale, "layers": [c.layers[0], c.layers[-1]] if c.layers else [],
+                   "modules": len(c.modules), "keys": c.keys, "bytes": c.nbytes, "version": c.version,
+                   "loaded": name in st["loaded"], "merged_alpha": st["merge"].get(name),
+                   "alias": f"{info.name}+{name}"}
+            try:
+                ent["warnings"] = C.check_card_for_base(c, info.path)
+                ent["base_ok"] = True
+            except C.CardError as exc:
+                ent["base_ok"], ent["warnings"] = False, [str(exc)]
+            data.append(ent)
+        act = self.active
+        return {"object": "list", "model": info.name, "data": data,
+                "merged": dict(st["merge"]),
+                "active_variant": "merged" if act and act.model_name == info.name and act.variant[1] else "runtime",
+                "limits": {"alpha": [0.0, 4.0], "decode_fused": "base bf16, M ≤ 8"}}
+
+    def cards_load(self, name: str, scale=None, model: str | None = None) -> dict:
+        from . import cards as C
+        info = self._model_for_cards(model)
+        if scale is not None:
+            scale = float(scale)
+            if not (0.0 < scale <= 64.0):
+                raise ValueError("scale harus di (0, 64]")
+        with self._admin():
+            st = self._card_st(info)
+            c = C.bank_card(st["root"], name)               # CardError → 400
+            warns = C.check_card_for_base(c, info.path)
+            old = dict(st["loaded"])
+            st["loaded"][c.name] = (str(c.path), scale)
+            try:
+                self._respawn_if_active(info)
+            except Exception:
+                st["loaded"] = old
+                raise
+        return {"loaded": c.name, "rank": c.rank, "scale": scale or c.scale, "warnings": warns}
+
+    def cards_unload(self, name: str, model: str | None = None) -> dict:
+        info = self._model_for_cards(model)
+        with self._admin():
+            st = self._card_st(info)
+            if name not in st["loaded"]:
+                raise ValueError(f"kartu {name!r} tidak termuat")
+            old_l, old_m = dict(st["loaded"]), dict(st["merge"])
+            st["loaded"].pop(name)
+            st["merge"].pop(name, None)
+            try:
+                self._respawn_if_active(info)
+            except Exception:
+                st["loaded"], st["merge"] = old_l, old_m
+                raise
+        return {"unloaded": name}
+
+    def cards_merge(self, name: str, alpha=1.0, model: str | None = None) -> dict:
+        """Varian lebur TERPISAH (W' = W + skala·α·(A·B)ᵀ) — base bersama tidak pernah diubah; varian ini menjadi model
+        '<base>+<kartu>@merged' dan langsung aktif. Satu varian lebur per model."""
+        info = self._model_for_cards(model)
+        a = float(alpha)
+        if not (0.0 < a <= 4.0):
+            raise ValueError("alpha harus di (0, 4]")
+        with self._admin():
+            st = self._card_st(info)
+            if name not in st["loaded"]:
+                raise ValueError(f"kartu {name!r} tidak termuat")
+            old = dict(st["merge"])
+            st["merge"] = {name: a}
+            try:
+                new = self._spawn(info, merged=True, load_state=None)
+            except Exception:
+                st["merge"] = old
+                raise
+            if self.active:
+                self.active.close()
+            self.active = new
+        return {"merged": name, "alpha": a, "model": f"{info.name}+{name}{self.MERGED_SUFFIX}"}
+
+    def cards_unmerge(self, model: str | None = None) -> dict:
+        info = self._model_for_cards(model)
+        with self._admin():
+            st = self._card_st(info)
+            old = dict(st["merge"])
+            st["merge"] = {}
+            act = self.active
+            if act and act.model_name == info.name and act.variant[1]:
+                try:
+                    new = self._spawn(info, merged=False, load_state=None)
+                except Exception:
+                    st["merge"] = old
+                    raise
+                act.close()
+                self.active = new
+        return {"unmerged": list(old)}
+
+    def model_aliases(self) -> list[dict]:
+        """Alias kartu untuk /v1/models: 'X+kartu' (runtime) dan 'X+kartu@merged' (varian lebur)."""
+        out = []
+        for name, st in self.card_state.items():
+            for c in st["loaded"]:
+                out.append({"id": f"{name}+{c}", "parent": name, "cards": {c: 1.0}, "mode": "runtime"})
+            for c, a in st["merge"].items():
+                out.append({"id": f"{name}+{c}{self.MERGED_SUFFIX}", "parent": name, "cards": {c: a}, "mode": "merged"})
+        return out

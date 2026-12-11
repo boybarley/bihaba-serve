@@ -1460,6 +1460,227 @@ class TestGate(unittest.TestCase):
         self.assertEqual((pos, got), ([1], [1]))
 
 
+class _CardD:
+    """EngineDaemon tiruan untuk tes kartu P5: mencatat argumen start + kwargs generasi."""
+    fail = False
+    made: list = []
+
+    def __init__(self, info, repo, **kw):
+        if _CardD.fail:
+            raise RuntimeError("engine gagal start (tiruan)")
+        self.info, self.kw, self.model_name, self.closed, self.seen = info, kw, info.name, False, []
+        self.arch, self.active_top_k, self.max_seq, self.baked_toks, self.max_spec = "qwen3", 0, 4096, 0, 7
+        _CardD.made.append(self)
+
+    def close(self):
+        self.closed = True
+
+    def stream_tokens(self, messages, **kw):
+        self.seen.append(kw)
+        yield {"delta": "ok"}
+        yield {"done": True, "stats": {"prompt_tokens": 3, "tokens": 1, "tps": 1.0, "finish_reason": "stop"}}
+
+
+class TestCardsAPI(unittest.TestCase):
+    """P5: paket modular terdeteksi, kartu per request (alias + field cards), muat/lepas/lebur lewat pool & HTTP,
+    keamanan path, kunci sesi menyertakan kartu."""
+
+    def setUp(self):
+        from bihaba_serve import cards as C, daemon as D
+        self.td = tempfile.TemporaryDirectory()
+        self._env = os.environ.get("BIHABA_CACHE_DIR")
+        os.environ["BIHABA_CACHE_DIR"] = self.td.name + "/cache"
+        root = self.root = Path(self.td.name) / "Bihaba-Modular-1-0.3B-preview-modular"
+        (root / "base").mkdir(parents=True)
+        (root / "cards").mkdir()
+        (root / "base" / "config.json").write_text(json.dumps({"model_type": "qwen3", "num_hidden_layers": 28,
+                                                                "hidden_size": 896}))
+        _write_st(root / "base" / "model.safetensors", {"w": ("BF16", (4, 4))})
+        bh = C.base_hash(root / "base")
+        for dom in ("coding", "indo"):
+            _write_st(root / "cards" / f"{dom}.safetensors",
+                      {"model.layers.9.self_attn.q_proj.a": ("F32", (896, 16)),
+                       "model.layers.9.self_attn.q_proj.b": ("F32", (16, 896))},
+                      {"format": "bihaba-card/1", "rank": "16", "scale": "2.0", "base_hash": bh})
+        (root / "cards" / "meta.json").write_text(json.dumps({"format": "bihaba-card/1", "base_hash": bh,
+                                                               "domains": ["coding", "indo"]}))
+        self._orig = D.EngineDaemon
+        D.EngineDaemon = _CardD
+        _CardD.fail, _CardD.made = False, []
+        self._out = sys.stdout
+        sys.stdout = io.StringIO()
+        self.pool = D.ModelPool(Path("."), default_model=str(root))
+
+    def tearDown(self):
+        from bihaba_serve import daemon as D
+        D.EngineDaemon = self._orig
+        sys.stdout = self._out
+        if self._env is None:
+            os.environ.pop("BIHABA_CACHE_DIR", None)
+        else:
+            os.environ["BIHABA_CACHE_DIR"] = self._env
+        self.td.cleanup()
+
+    def test_modular_package_detected(self):
+        from bihaba_serve.detector import detect_model, scan_models_dir
+        info = detect_model(self.root)
+        self.assertEqual((info.name, info.engine, info.path.name), (self.root.name, "transformer", "base"))
+        self.assertEqual(info.cards_dir, self.root / "cards")
+        self.assertIn(self.root.name, scan_models_dir(self.root.parent))
+
+    def test_autoload_and_request_cards(self):
+        p, X = self.pool, self.root.name
+        a = p.active
+        self.assertEqual(sorted(n for n, _, _ in a.kw["cards"]), ["coding", "indo"])   # bank dimuat saat start
+        self.assertNotIn("merge", a.kw)
+        self.assertEqual(p.request_cards(None, None), {})
+        self.assertEqual(p.request_cards(f"{X}+coding", None), {"coding": 1.0})
+        self.assertEqual(p.request_cards(X.lower() + "+coding", {"indo": 0.5}), {"coding": 1.0, "indo": 0.5})
+        self.assertEqual(p.request_cards(None, ["indo"]), {"indo": 1.0})
+        self.assertEqual(p.request_cards(None, {"coding": 0}), {})                    # α 0 = mati
+        for bad in ({"nope": 1}, {"coding": 5}, {"coding": "x"}, "auto", 3):
+            with self.assertRaises(ValueError, msg=bad):
+                p.request_cards(None, bad)
+        self.assertIs(p.get_daemon(f"{X}+coding"), a)                               # alias: engine sama, tanpa swap
+        ids = [m["id"] for m in p.model_aliases()]
+        self.assertIn(f"{X}+coding", ids)
+
+    def test_merge_is_separate_variant_and_unmerge(self):
+        p, X = self.pool, self.root.name
+        rt = p.active
+        r = p.cards_merge("coding", 0.5)
+        self.assertEqual(r["model"], f"{X}+coding@merged")
+        m = p.active
+        self.assertTrue(rt.closed)
+        self.assertEqual(m.kw["merge"], {"coding": 0.5})
+        self.assertEqual(m.variant, (X, (("coding", 0.5),)))
+        with self.assertRaises(ValueError):                         # varian lebur: tanpa kartu per request
+            p.request_cards(f"{X}+coding@merged", {"indo": 1})
+        self.assertIs(p.get_daemon(f"{X}+coding@merged"), m)
+        back = p.get_daemon(X)                                      # base diminta → engine runtime, bukan yang lebur
+        self.assertIsNot(back, m)
+        self.assertNotIn("merge", back.kw)
+        self.assertEqual(p.get_daemon(f"{X}+coding@merged").kw["merge"], {"coding": 0.5})
+        p.cards_unmerge()
+        self.assertEqual(p.active.variant, (X, ()))
+        self.assertEqual(p.card_state[X]["merge"], {})
+
+    def test_load_unload_and_failed_respawn_keeps_old(self):
+        p = self.pool
+        p.cards_unload("indo")
+        self.assertEqual([n for n, _, _ in p.active.kw["cards"]], ["coding"])
+        with self.assertRaises(ValueError):
+            p.request_cards(None, {"indo": 1})
+        old = p.active
+        _CardD.fail = True
+        with self.assertRaises(RuntimeError):
+            p.cards_load("indo")
+        self.assertIs(p.active, old)                                # engine lama tetap melayani
+        self.assertFalse(old.closed)
+        self.assertNotIn("indo", p.card_state[self.root.name]["loaded"])
+        _CardD.fail = False
+        p.cards_load("indo", scale=1.5)
+        self.assertIn(("indo", str(self.root / "cards" / "indo.safetensors"), 1.5), p.active.kw["cards"])
+
+    def test_card_path_security(self):
+        from bihaba_serve import cards as C
+        for bad in ("../coding", "/etc/passwd", "a/b", "", ".hidden", "x" * 65):
+            with self.assertRaises(C.CardError, msg=bad):
+                C.bank_card(self.root / "cards", bad)
+        out = Path(self.td.name) / "luar"
+        out.mkdir()
+        (out / "evil.safetensors").write_bytes((self.root / "cards" / "coding.safetensors").read_bytes())
+        (self.root / "cards" / "evil.safetensors").symlink_to(out / "evil.safetensors")
+        meta = json.loads((self.root / "cards" / "meta.json").read_text())
+        meta["domains"].append("evil")
+        (self.root / "cards" / "meta.json").write_text(json.dumps(meta))
+        with self.assertRaises(C.CardError):                       # symlink keluar folder kartu → ditolak
+            C.bank_card(self.root / "cards", "evil")
+
+    def test_card_mismatched_base_refused(self):
+        from bihaba_serve import cards as C
+        _write_st(self.root / "cards" / "indo.safetensors",
+                  {"model.layers.9.self_attn.q_proj.a": ("F32", (896, 16)),
+                   "model.layers.9.self_attn.q_proj.b": ("F32", (16, 896))},
+                  {"format": "bihaba-card/1", "rank": "16", "scale": "2.0", "base_hash": "sha256:lain"})
+        meta = json.loads((self.root / "cards" / "meta.json").read_text())
+        meta.pop("base_hash")
+        (self.root / "cards" / "meta.json").write_text(json.dumps(meta))
+        p = self.pool
+        p.cards_unload("indo")
+        with self.assertRaises(C.CardError):
+            p.cards_load("indo")
+
+    def test_session_key_includes_cards(self):
+        from collections import OrderedDict
+        d = object.__new__(self._orig)
+        d._sessions = OrderedDict()
+        key = [("user", "hai")]
+        d._sessions[((("coding", 1.0),), tuple(key + [("assistant", "x")]))] = {
+            "key": key + [("assistant", "x")], "ids": [1, 2], "prefix_len": 0, "cards": (("coding", 1.0),)}
+        msgs = [{"role": "user", "content": "hai"}, {"role": "assistant", "content": "x"}, {"role": "user", "content": "lagi"}]
+        k2 = key + [("assistant", "x"), ("user", "lagi")]
+        self.assertIsNone(d._session_prompt(msgs, k2, ()))                    # tanpa kartu ≠ sesi berkartu
+        self.assertIsNone(d._session_prompt(msgs, k2, (("coding", 0.5),)))     # α beda ≠ sesi lama
+        from types import SimpleNamespace
+        d.tok, d.enable_thinking = SimpleNamespace(template="chatml", encode_raw=lambda t: [9]), False
+        hit = d._session_prompt(msgs, k2, (("coding", 1.0),))                 # set kartu + α sama → lanjut sesi
+        self.assertEqual(hit[0][:2], [1, 2])
+
+    def test_http_routes(self):
+        import socket, time
+        X = self.root.name
+        s_ = socket.socket(); s_.bind(("127.0.0.1", 0)); port = s_.getsockname()[1]; s_.close()
+        threading.Thread(target=srv.run_server, args=(self.pool, "127.0.0.1", port), daemon=True).start()
+        base = f"http://127.0.0.1:{port}"
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(base + "/health", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.05)
+
+        def call(method, path, body=None):
+            r = urllib.request.Request(base + path, method=method,
+                                       data=json.dumps(body).encode() if body is not None else None)
+            try:
+                with urllib.request.urlopen(r, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+
+        st, js = call("GET", "/v1/cards")
+        self.assertEqual(st, 200)
+        self.assertEqual({c["id"]: c["loaded"] for c in js["data"]}, {"coding": True, "indo": True})
+        self.assertTrue(all(c["base_ok"] for c in js["data"]))
+        st, js = call("POST", "/v1/cards/load", {"name": "../coding"})
+        self.assertEqual(st, 400)
+        st, js = call("DELETE", "/v1/cards/indo")
+        self.assertEqual((st, js), (200, {"unloaded": "indo"}))
+        st, js = call("POST", "/v1/chat/completions", {"model": f"{X}+indo", "messages": [{"role": "user", "content": "a"}]})
+        self.assertEqual(st, 400)                                   # kartu tidak termuat → 400 sebelum antre
+        st, js = call("POST", "/v1/chat/completions", {"model": f"{X}+coding", "cards": {"coding": 0.7},
+                                                      "messages": [{"role": "user", "content": "a"}]})
+        self.assertEqual(st, 200)
+        self.assertEqual(self.pool.active.seen[-1]["cards"], {"coding": 0.7})
+        self.assertEqual((js["bihaba_stats"]["cards"], js["bihaba_stats"]["card_mode"]), ({"coding": 0.7}, "runtime"))
+        st, js = call("POST", "/v1/cards/merge", {"name": "coding", "alpha": 1})
+        self.assertEqual(st, 200)
+        st, js = call("GET", "/v1/models")
+        self.assertIn(f"{X}+coding@merged", [m["id"] for m in js["data"]])
+        st, js = call("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "a"}]})
+        self.assertEqual(js["bihaba_stats"]["card_mode"], "merged")
+        self.assertNotIn("cards", self.pool.active.seen[-1])
+
+    def test_network_card_changes_need_api_key(self):
+        sv = (Path(__file__).resolve().parents[1] / "python/bihaba_serve/server.py").read_text()
+        self.assertIn('if not api_key and host not in ("127.0.0.1", "localhost", "::1"):', sv)
+        self.assertIn("def _cards_admin_ok", sv)
+        for route in ('"/v1/cards/load"', "def _do_DELETE"):
+            i = sv.index(route)
+            self.assertIn("_cards_admin_ok()", sv[i:i + 600])
+
+
 class TestQueueHTTP(unittest.TestCase):
     """429 + Retry-After saat antrean penuh; klien yang putus selagi antre tidak memakai engine."""
 

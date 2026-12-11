@@ -28,11 +28,23 @@ class ModelInfo:
     hidden_size: int = 0
     vision: bool = False  # engine qwen35 + vision_config + bobot vision ada di model (1.7.6)
     asr: bool = False     # speech-to-text (Qwen3-ASR): dipakai /v1/audio/transcriptions, bukan chat (1.8.5.dev7)
+    cards_dir: Path | None = None   # 1.8.6.dev2: bank kartu Bihaba Modular (<model>/cards/meta.json), bila ada
+
+
+def _modular_base(p: Path) -> Path | None:
+    """Paket Bihaba Modular: <root>/base/config.json + <root>/cards/meta.json → folder base-nya."""
+    b = p / "base"
+    return b if (b / "config.json").exists() and (p / "cards" / "meta.json").exists() else None
 
 
 def detect_model(model_path: str | Path) -> ModelInfo:
     p = Path(model_path).expanduser().resolve()
     cfg_path = p / "config.json"
+    mb = None if cfg_path.exists() else _modular_base(p)
+    if mb is not None:            # paket modular: model = base, nama = folder paket, bank kartu = <root>/cards
+        info = detect_model(mb)
+        info.name, info.cards_dir = p.name, p / "cards"
+        return info
     if not cfg_path.exists():
         raise FileNotFoundError(f"No config.json found in {p}")
 
@@ -64,6 +76,7 @@ def detect_model(model_path: str | Path) -> ModelInfo:
         )
 
     return ModelInfo(
+        cards_dir=(p / "cards") if (p / "cards" / "meta.json").exists() else None,
         name=p.name,
         path=p,
         model_type=mtype,
@@ -93,9 +106,10 @@ def scan_models_dir(models_dir: str | Path, engine_filter: str | None = None) ->
     if not root.is_dir():
         return found
     for child in sorted(root.iterdir()):
-        if not child.is_dir() or not (child / "config.json").exists():
+        if not child.is_dir():
             continue
-        if not list(child.glob("*.safetensors")):
+        wdir = child if (child / "config.json").exists() else _modular_base(child)
+        if wdir is None or not list(wdir.glob("*.safetensors")):
             continue
         try:
             info = detect_model(child)
