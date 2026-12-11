@@ -1628,7 +1628,7 @@ class TestBestOfParallel(unittest.TestCase):
         mm = (Path(__file__).resolve().parents[1] / "engines/transformer/main.mm").read_text()
         for frag in ("static bool generate_branches(", "bool br_begin(int k, int P, int len)",
                      'req[@"branches"]', "branches_unavailable", "id<MTLBuffer> __strong& kc",
-                     "if (br_n == 0) {                                         // mode biasa"):
+                     "if (br_n == 0) {                                         // mode biasa", "toks.resize(static_cast<size_t>(k));"):
             self.assertIn(frag, mm)
 
 

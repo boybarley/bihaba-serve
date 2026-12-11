@@ -2093,7 +2093,8 @@ static bool generate_branches(TransformerEngine& eng, const std::vector<int32_t>
     bs.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp0).count();
     if (!eng.br_begin(k, pos, pos + max_tokens + 1)) return false;
 
-    std::vector<std::vector<int32_t>> toks(size_t(k));
+    std::vector<std::vector<int32_t>> toks;   // (bukan toks(size_t(k)): most vexing parse → dibaca deklarasi fungsi)
+    toks.resize(static_cast<size_t>(k));
     std::vector<int> live;
     int consumed0 = 0;                                  // input yang masuk KV cabang 0 (= cache utama)
     for (int m = 0; m < k; ++m) {
