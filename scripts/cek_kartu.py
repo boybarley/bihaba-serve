@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 from bihaba_serve import cards as C              # noqa: E402
-from bihaba_serve.daemon import EngineDaemon     # noqa: E402
+from bihaba_serve.daemon import EngineDaemon, engine_env, find_engine_binary   # noqa: E402
 from bihaba_serve.detector import detect_model   # noqa: E402
 
 
@@ -99,9 +99,54 @@ def main():
             print(f"  ✗ {exc}")
             ok = False
 
-    # 3) golden mode base
     gdir = Path(a.golden).expanduser() if a.golden else root / "golden" / f"golden-{next(iter(bank.cards))}"
     g = json.loads((gdir / "golden.json").read_text())
+
+    # 3) engine memuat kartu (P1 sisi engine) — hasil harus sama dengan pembacaan Python
+    import subprocess
+    binp = find_engine_binary("transformer", ROOT)
+
+    def engine(*extra):
+        r = subprocess.run([str(binp), str(base), *extra], capture_output=True, text=True, env=engine_env(binp), timeout=300)
+        rows = [json.loads(ln) for ln in r.stdout.splitlines() if ln.startswith("{")]
+        return r.returncode, rows, r.stderr
+
+    for c in bank.cards.values():
+        rc, rows, err = engine("--card", f"{c.name}={c.path}", "--card-check")
+        row = next((x for x in rows if x.get("card") == c.name), None)
+        want = {"modules": len(c.modules), "rank": c.rank, "first": c.layers[0], "last": c.layers[-1]}
+        got = {k: row.get(k) for k in want} if row else None
+        same = rc == 0 and got == want and abs(row.get("scale", 0) - c.scale) < 1e-6
+        print(f"▸ engine memuat kartu {c.name}: " + (f"✓ {got}, scale {row['scale']:g}" if same
+              else f"✗ rc {rc}, engine {got}, python {want}\n{err[-600:]}"))
+        ok &= same
+
+    # 4) kernel kartu vs vektor golden (P2)
+    kn = g.get("kernel") or {}
+    gst = gdir / "golden.safetensors"
+    if kn and gst.exists():
+        mod = kn["module"]
+        layer = int(mod.split("layers.")[1].split(".")[0])
+        key = mod.rsplit(".", 1)[-1]
+        mult = float(kn.get("scale", 1.0)) * float(kn.get("alpha", 1.0))
+        rc, rows, err = engine("--lora-test", str(gst), "--lora-layer", str(layer), "--lora-key", key, "--lora-mult", str(mult))
+        r = next((x for x in rows if x.get("lora_test")), None)
+        if rc != 0 or not r:
+            print(f"▸ kernel kartu: ✗ engine gagal (rc {rc})\n{err[-800:]}")
+            ok = False
+        else:
+            # golden tersimpan bf16 (8 bit mantisa): 1 ulp di |y| maks = y_max·2^-7. Toleransi 2 ulp.
+            tol = max(0.01, 2 * r["y_max"] * 2 ** -7)
+            k_ok = r["err_delta"] <= tol and r["err_lora"] <= r["err_base"] + tol
+            print(f"▸ kernel kartu {mod} (M={r['M']}, K={r['K']}, rank {r['R']}, N={r['N']}, mult {r['mult']:g}): "
+                  f"{'✓' if k_ok else '✗'} galat suku kartu {r['err_delta']:.4f} (besar suku kartu maks {r['delta_max']:.3f}), "
+                  f"y_base {r['err_base']:.4f}, y_lora {r['err_lora']:.4f}; toleransi {tol:.4f} (2 ulp bf16 di |y| {r['y_max']:.2f}); "
+                  f"acuan trainer {kn.get('self_check_max_abs_err', '?')}")
+            ok &= k_ok
+    else:
+        print("▸ kernel kartu: golden tanpa vektor kernel — dilewati")
+
+    # 5) golden mode base
     stops = set(g["decoding"].get("stop_ids") or [])
     max_new = int(g["decoding"].get("max_new", 48))
     info = detect_model(base)

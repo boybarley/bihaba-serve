@@ -2366,3 +2366,40 @@ kernel void silu_mul(device const half* g [[buffer(0)]], device const half* u [[
     const float a = float(g[i]);
     out[i] = half((a / (1.0f + exp(-a))) * float(u[i]));
 }
+
+// ─── 1.8.6.dev2: kartu Bihaba Modular (LoRA, format bihaba-card/1) ───────────────────────────────────────────────
+// Rumus kartu (CARD_FORMAT §3): y = W·x + Σ_j scale·α_j · ((float32(x) · A_j) · B_j), A: (in, rank), B: (rank, out),
+// keduanya f32 row-major seperti di berkas kartu. Dua langkah kecil:
+//   lora_down  : t[m, t_off + r] = mult · Σ_k x[m, k] · A[k, r]           (mult = scale·α; f32)
+//   lora_up_add: out[m, n] = half(out[m, n] + Σ_r t[m, t_off + r] · B[r, n])  (ditambahkan ke keluaran matmul base)
+// lora_down hanya membaca x, jadi boleh jalan bersamaan dengan matmul base dari x yang sama (tanpa barrier tambahan).
+struct LoraParams { int M; int K; int R; int N; int t_stride; int t_off; float mult; };
+
+kernel void lora_down(device const half* x [[buffer(0)]], device const float* A [[buffer(1)]],
+                      device float* t [[buffer(2)]], constant LoraParams& p [[buffer(3)]],
+                      uint2 tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    // threadgroup 256 = 8 simdgroup; simdgroup sg menghitung satu kolom r untuk satu baris m (reduksi atas k)
+    const int m = int(tg.y);
+    const int r = int(tg.x) * 8 + int(sg);
+    if (m >= p.M || r >= p.R) return;
+    device const half* xr = x + ulong(m) * ulong(p.K);
+    float acc = 0.0f;
+    for (int k = int(lane); k < p.K; k += 32) acc += float(xr[k]) * A[ulong(k) * ulong(p.R) + ulong(r)];
+    acc = simd_sum(acc);
+    if (lane == 0) t[ulong(m) * ulong(p.t_stride) + ulong(p.t_off + r)] = acc * p.mult;
+}
+
+kernel void lora_up_add(device const float* t [[buffer(0)]], device const float* B [[buffer(1)]],
+                        device half* out [[buffer(2)]], constant LoraParams& p [[buffer(3)]],
+                        uint2 gid [[thread_position_in_grid]])
+{
+    const int n = int(gid.x), m = int(gid.y);
+    if (n >= p.N || m >= p.M) return;
+    device const float* tr = t + ulong(m) * ulong(p.t_stride) + ulong(p.t_off);
+    float acc = 0.0f;
+    for (int r = 0; r < p.R; ++r) acc += tr[r] * B[ulong(r) * ulong(p.N) + ulong(n)];
+    device half* o = out + ulong(m) * ulong(p.N) + ulong(n);
+    *o = half(float(*o) + acc);
+}

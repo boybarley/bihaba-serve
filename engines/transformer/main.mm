@@ -16,6 +16,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "../residency.h"
+#include "lora.h"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -427,6 +428,9 @@ struct TransformerEngine {
     bool has_dense = false;
     id<MTLComputePipelineState> pso_dmv[4][2] = {{nil, nil}, {nil, nil}, {nil, nil}, {nil, nil}}, pso_dmm[2] = {nil, nil};
     id<MTLComputePipelineState> pso_embed_bf16 = nil, pso_silu_mul = nil;
+    // 1.8.6.dev2: kartu Bihaba Modular (lora.h). Kartu dimuat dengan --card; tanpa kartu, jalur ini tidak tersentuh.
+    id<MTLComputePipelineState> pso_lora_down = nil, pso_lora_up = nil;
+    std::vector<LoraCard> cards;
     id<MTLBuffer> b_dg = nil, b_du = nil;
     id<MTLComputePipelineState> pso_qmv1[9], pso_qmv1_add[9];
     id<MTLComputePipelineState> pso_qmvm[9], pso_qmvm_add[9], pso_sw[9];
@@ -797,6 +801,8 @@ struct TransformerEngine {
             pso_silu_mul   = make_pso(dev, lib, "silu_mul", false, bf);
         }
         pso_rms           = make_pso(dev, lib, "rms_norm",                false, bf);
+        pso_lora_down     = make_pso(dev, lib, "lora_down",               false, bf);
+        pso_lora_up       = make_pso(dev, lib, "lora_up_add",             false, bf);
         pso_null          = make_pso(dev, lib, "null_kernel",             false, bf);
         pso_rep           = make_pso(dev, lib, "apply_rep_penalty_rows",  false, bf);
         pso_qmm4_mmaP     = make_pso(dev, lib, "qmm_4b_mmaP",             false, bf);
@@ -1042,6 +1048,50 @@ struct TransformerEngine {
             [e setBuffer:outp offset:ooff atIndex:4]; [e setBytes:&p length:sizeof(p) atIndex:5];
             [e dispatchThreadgroups:MTLSizeMake(NSUInteger((qt.N + 63) / 64), NSUInteger((M + 63) / 64), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
+    }
+
+    // ─── kartu (LoRA): t = mult·(x·A) lalu out += t·B. Struktur sama dengan LoraParams di kernels.metal. ───
+    struct LoraParamsH { int M, K, R, N, t_stride, t_off; float mult; };
+    void enc_lora_down(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> x, NSUInteger x_off, int K,
+                       id<MTLBuffer> A, int R, id<MTLBuffer> t, int t_stride, int t_off, float mult) {
+        LoraParamsH p{M, K, R, 0, t_stride, t_off, mult};
+        set_pso(e, pso_lora_down);
+        [e setBuffer:x offset:x_off atIndex:0]; [e setBuffer:A offset:0 atIndex:1];
+        [e setBuffer:t offset:0 atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger((R + 7) / 8), NSUInteger(M), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    void enc_lora_up(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> t, int t_stride, int t_off,
+                     id<MTLBuffer> B, int R, int N, id<MTLBuffer> out, NSUInteger out_off) {
+        LoraParamsH p{M, 0, R, N, t_stride, t_off, 1.0f};
+        set_pso(e, pso_lora_up);
+        [e setBuffer:t offset:0 atIndex:0]; [e setBuffer:B offset:0 atIndex:1];
+        [e setBuffer:out offset:out_off atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
+        [e dispatchThreads:MTLSizeMake(NSUInteger(N), NSUInteger(M), 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+    const QTensor* lora_target(int l, int key) const {
+        const auto& L = layers[size_t(l)];
+        switch (key) {
+            case LK_Q: return &L.q;   case LK_K: return &L.k;   case LK_V: return &L.v;   case LK_O: return &L.o;
+            case LK_GATE: return &L.gate; case LK_UP: return &L.up; case LK_DOWN: return &L.down;
+        }
+        return nullptr;
+    }
+    // Kartu harus cocok dengan bentuk bobot base: din = K, dout = N untuk setiap modul yang disentuh.
+    bool add_card(LoraCard&& c, std::string& err) {
+        for (int l = 0; l < n_layers; ++l)
+            for (int k = 0; k < LK_N; ++k) {
+                const LoraMod& m = c.L[size_t(l)][size_t(k)];
+                if (!m.a) continue;
+                const QTensor* q = lora_target(l, k);
+                if (!q || m.din != q->K || m.dout != q->N) {
+                    err = "kartu " + c.name + ": layer " + std::to_string(l) + " " + LORA_KEY_NAMES[k] + " berbentuk (" +
+                          std::to_string(m.din) + "→" + std::to_string(m.dout) + "), base (" + std::to_string(q ? q->K : -1) +
+                          "→" + std::to_string(q ? q->N : -1) + ")";
+                    return false;
+                }
+            }
+        cards.push_back(std::move(c));
+        return true;
     }
 
     void enc_qmv(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> inp, const QTensor& qt, id<MTLBuffer> outp,
@@ -1625,6 +1675,69 @@ static SpecStats generate_adaptive(
 
 #include "audio.h"   // 1.8.5.dev4: encoder audio Qwen3-ASR (hanya dipakai untuk model ASR)
 
+// 1.8.6.dev2: uji kernel kartu terhadap vektor golden (bihaba-golden/1): x (M×K, BF16), A, B (f32), y_base, y_lora
+// (BF16). y_base = W·x dengan W modul base (layer, kunci); y_lora = y_base + mult·((x·A)·B). Mencetak satu baris JSON.
+static int lora_kernel_test(TransformerEngine& eng, const std::string& file, int layer, const std::string& key, float mult) {
+    std::string err, dt;
+    std::vector<int64_t> shx, sha, shb, shy, shl;
+    std::vector<uint8_t> x, a, b, yb, yl;
+    if (!lora_st_read(file, "kernel.x", dt, shx, x, err) || dt != "BF16" ||
+        !lora_st_read(file, "kernel.a", dt, sha, a, err) || dt != "F32" ||
+        !lora_st_read(file, "kernel.b", dt, shb, b, err) || dt != "F32" ||
+        !lora_st_read(file, "kernel.y_base", dt, shy, yb, err) || dt != "BF16" ||
+        !lora_st_read(file, "kernel.y_lora", dt, shl, yl, err) || dt != "BF16") {
+        fprintf(stderr, "✗ lora-test: %s (dtype %s)\n", err.c_str(), dt.c_str()); return 1;
+    }
+    const int ki = lora_key_index(key);
+    if (ki < 0 || layer < 0 || layer >= eng.n_layers) { fprintf(stderr, "✗ lora-test: modul %d/%s tidak dikenal\n", layer, key.c_str()); return 1; }
+    const QTensor& W = *eng.lora_target(layer, ki);
+    const int M = int(shx[0]), K = int(shx[1]), R = int(sha[1]), N = int(shb[1]);
+    if (K != W.K || N != W.N || int(sha[0]) != K || int(shb[0]) != R || int(shy[0]) != M || int(shy[1]) != N) {
+        fprintf(stderr, "✗ lora-test: bentuk tidak cocok (x %dx%d, A %lldx%d, B %dx%d, W %d→%d)\n", M, K,
+                (long long)sha[0], R, int(shb[0]), N, W.K, W.N); return 1;
+    }
+    id<MTLDevice> dev = eng.dev;
+    id<MTLBuffer> bx = [dev newBufferWithLength:size_t(M) * K * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> by = [dev newBufferWithLength:size_t(M) * N * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ba = [dev newBufferWithBytes:a.data() length:a.size() options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bb = [dev newBufferWithBytes:b.data() length:b.size() options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bt = [dev newBufferWithLength:size_t(M) * R * 4 options:MTLResourceStorageModeShared];
+    {   uint16_t* h = (uint16_t*)[bx contents]; const uint16_t* src = (const uint16_t*)x.data();
+        for (int i = 0; i < M * K; ++i) h[i] = f32_to_f16_bits(bf16_to_f32(src[i])); }
+    auto half_at = [](id<MTLBuffer> buf, int i) -> float { __fp16 v; memcpy(&v, (const char*)[buf contents] + size_t(i) * 2, 2); return float(v); };
+    auto run = [&](bool lora) {
+        id<MTLCommandBuffer> cb = [eng.queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!lora) eng.enc_qmv(e, M, bx, W, by, false);
+        else {
+            eng.enc_lora_down(e, M, bx, 0, K, ba, R, bt, R, 0, mult);
+            eng.bar(e);
+            eng.enc_lora_up(e, M, bt, R, 0, bb, R, N, by, 0);
+        }
+        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    };
+    run(false);
+    std::vector<float> ours_base(size_t(M) * N), ours_lora(size_t(M) * N);
+    for (int i = 0; i < M * N; ++i) ours_base[size_t(i)] = half_at(by, i);
+    run(true);                                   // by += lora (di atas y_base kita)
+    for (int i = 0; i < M * N; ++i) ours_lora[size_t(i)] = half_at(by, i);
+    const uint16_t* gb = (const uint16_t*)yb.data(); const uint16_t* gl = (const uint16_t*)yl.data();
+    double e_base = 0, e_lora = 0, e_delta = 0, d_max = 0, y_max = 0;
+    for (int i = 0; i < M * N; ++i) {
+        const double g0 = bf16_to_f32(gb[i]), g1 = bf16_to_f32(gl[i]);
+        const double o0 = ours_base[size_t(i)], o1 = ours_lora[size_t(i)];
+        e_base  = std::max(e_base,  std::fabs(o0 - g0));
+        e_lora  = std::max(e_lora,  std::fabs(o1 - g1));
+        e_delta = std::max(e_delta, std::fabs((o1 - o0) - (g1 - g0)));
+        d_max   = std::max(d_max,   std::fabs(g1 - g0));
+        y_max   = std::max(y_max,   std::fabs(g0));
+    }
+    printf("{\"lora_test\":true,\"module\":\"%d.%s\",\"M\":%d,\"K\":%d,\"R\":%d,\"N\":%d,\"mult\":%g,"
+           "\"err_base\":%.6f,\"err_lora\":%.6f,\"err_delta\":%.6f,\"delta_max\":%.6f,\"y_max\":%.6f}\n",
+           layer, key.c_str(), M, K, R, N, mult, e_base, e_lora, e_delta, d_max, y_max);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     {   // SA_RESTART: read() stdin & write() stdout yang terinterupsi dilanjutkan, bukan gagal EINTR
@@ -1640,11 +1753,21 @@ int main(int argc, char** argv) {
         std::string model_path = argv[1], state_path = "", audio_test, audio_oracle, asr_wav, asr_ids;
         int asr_max_tokens = 4096;
         bool daemon_mode = false, willneed = false;
+        std::vector<std::string> card_args;            // 1.8.6.dev2: --card nama=path[,skala] (boleh berulang)
+        bool card_check = false;
+        std::string lora_test, lora_key = "q_proj";
+        int lora_layer = 9; float lora_mult = 2.0f;
         int bench_toks = 0, max_spec = 7, req_max_seq = 4096, prefill_chunk = 128;
         SamplingConfig def_sc;
         for (int i = 2; i < argc; ++i) {
             if (strcmp(argv[i], "--daemon") == 0) daemon_mode = true;
             else if (strcmp(argv[i], "--willneed") == 0) willneed = true;
+            else if (strcmp(argv[i], "--card") == 0 && i + 1 < argc) card_args.push_back(argv[++i]);
+            else if (strcmp(argv[i], "--card-check") == 0) card_check = true;
+            else if (strcmp(argv[i], "--lora-test") == 0 && i + 1 < argc) lora_test = argv[++i];
+            else if (strcmp(argv[i], "--lora-layer") == 0 && i + 1 < argc) lora_layer = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--lora-key") == 0 && i + 1 < argc) lora_key = argv[++i];
+            else if (strcmp(argv[i], "--lora-mult") == 0 && i + 1 < argc) lora_mult = float(atof(argv[++i]));
             else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) bench_toks = atoi(argv[++i]);
             else if (strcmp(argv[i], "--spec") == 0 && i + 1 < argc) max_spec = std::min(7, std::max(0, atoi(argv[++i])));
             else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) req_max_seq = atoi(argv[++i]);
@@ -1665,6 +1788,27 @@ int main(int argc, char** argv) {
         TransformerEngine eng;
         eng.prefill_chunk = prefill_chunk;
         if (!eng.load(model_path, willneed, req_max_seq)) return 1;
+        for (const std::string& ca : card_args) {      // nama=path[,skala]
+            const size_t eq = ca.find('=');
+            if (eq == std::string::npos) { fprintf(stderr, "✗ --card butuh nama=path[,skala]: %s\n", ca.c_str()); return 1; }
+            std::string nm = ca.substr(0, eq), fp = ca.substr(eq + 1);
+            float sc = 0.0f;
+            const size_t cm = fp.rfind(',');
+            if (cm != std::string::npos) { sc = float(atof(fp.c_str() + cm + 1)); fp = fp.substr(0, cm); }
+            LoraCard c;
+            std::string err;
+            if (!c.load(eng.dev, nm, fp, eng.n_layers, sc)) { fprintf(stderr, "✗ kartu %s: %s\n", nm.c_str(), c.err.c_str()); return 1; }
+            const int n_mod = c.n_mod, rank = c.rank, first = c.first, last = c.last; const float scale = c.scale;
+            const size_t bytes = c.bytes;
+            if (!eng.add_card(std::move(c), err)) { fprintf(stderr, "✗ %s\n", err.c_str()); return 1; }
+            fprintf(stderr, "▸ kartu %s: %d modul, rank %d, layer %d–%d, scale %g, %.1f MB\n", nm.c_str(), n_mod, rank, first, last,
+                    scale, bytes / 1e6);
+            if (card_check)
+                printf("{\"card\":\"%s\",\"modules\":%d,\"rank\":%d,\"first\":%d,\"last\":%d,\"scale\":%g,\"bytes\":%zu}\n",
+                       nm.c_str(), n_mod, rank, first, last, scale, bytes);
+        }
+        if (card_check) return 0;
+        if (!lora_test.empty()) return lora_kernel_test(eng, lora_test, lora_layer, lora_key, lora_mult);
         if (!asr_wav.empty()) {   // 1.8.5.dev5: uji ASR ujung-ke-ujung (prompt id dari skrip Python, keluaran id JSON)
             std::vector<int32_t> ids;
             {   FILE* f = fopen(asr_ids.c_str(), "r"); int v;

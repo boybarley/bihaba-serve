@@ -750,6 +750,26 @@ class TestCards(unittest.TestCase):
                     os.environ["BIHABA_CACHE_DIR"] = old
 
 
+class TestLoraEngineContract(unittest.TestCase):
+    """Kartu di engine transformer: kernel ada, struct parameter C++ = Metal, argumen CLI tersedia."""
+
+    def test_params_struct_matches_metal(self):
+        import re
+        root = Path(__file__).resolve().parents[1]
+        k = (root / "engines/transformer/kernels.metal").read_text()
+        m = (root / "engines/transformer/main.mm").read_text()
+        self.assertIn("kernel void lora_down(", k)
+        self.assertIn("kernel void lora_up_add(", k)
+        metal = re.search(r"struct LoraParams \{([^}]*)\}", k).group(1)
+        host = re.search(r"struct LoraParamsH \{([^}]*)\}", m).group(1)
+        norm = lambda body: re.findall(r"(int|float)\s+([\w\s,]+?);", body)   # noqa: E731
+        flat = lambda body: [(t, n.strip()) for t, ns in norm(body) for n in ns.split(",")]   # noqa: E731
+        self.assertEqual(flat(metal), flat(host))
+        for arg in ("--card", "--card-check", "--lora-test", "--lora-layer", "--lora-key", "--lora-mult"):
+            self.assertIn(f'"{arg}"', m)
+        self.assertIn('#include "lora.h"', m)
+
+
 class TestPreemptGate(unittest.TestCase):
     def test_voice_preempts_and_chat_resumes_first(self):
         import time as _t

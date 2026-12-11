@@ -1,6 +1,27 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Bihaba Modular cards, step 2 (P2): card kernel in the transformer engine, tested against golden vectors
+- **First measured** with `cek_kartu.py`: the transformer engine, unchanged, reproduces golden base mode exactly (48/48, 33/33, 8/8 tokens, with and without speculation). `base_hash` matches. So the base path needs no change, and every later difference comes from the card. Base decode bf16: 360–380 tok/s.
+- **Two kernels** (`kernels.metal`):
+  - `lora_down`: t = scale·α·(x·A) in f32, one simdgroup per output column with a reduction over the input;
+  - `lora_up_add`: out += t·B, added to the base matmul output.
+
+  `lora_down` only reads x, so it can run alongside the base matmul on the same x without an extra barrier.
+- **`engines/transformer/lora.h`:**
+  - reads native cards (`.a`/`.b`, scale from the metadata) and mlx-lm adapters (`.lora_a`/`.lora_b`, scale passed with `--card name=path,scale`);
+  - rank, layers and modules are read from the tensor names, whatever their prefix;
+  - A and B are copied to GPU buffers;
+  - refuses a missing pair, a dtype other than F32, a rank that differs between modules, an unknown module, a layer outside the model, or a duplicate module.
+- **Engine:**
+  - `--card name=path[,scale]` (repeatable) loads cards at startup, and `add_card` checks that each module's shape matches the base weight (din = K, dout = N);
+  - `--card-check` prints a summary;
+  - `--lora-test golden.safetensors --lora-layer L --lora-key k --lora-mult s` computes y_base = W·x with the base weight and y_lora = y_base + card, and compares both with the golden vectors. It also compares the card term on its own, (y_lora − y_base), so the card kernel's error is not hidden by the rounding of the base matmul.
+
+  Nothing in generation changes yet; the cards are not used by requests until step 3.
+- **`cek_kartu.py`** adds two steps: the engine loads the card with the same modules, rank, layers and scale that Python reads; and the kernel is compared with the golden vectors, within 2 bf16 ulps of the largest |y|, because the golden vectors are stored as bf16.
+- **Offline tests:** the parameter struct is the same in C++ and Metal (fields in the same order and type), and the kernels and CLI arguments are present. The Metal kernels were also syntax-checked as C++ with stub headers; they have not been compiled for Metal here.
+
 ### Bihaba Modular cards, step 1: loader, validation, base fingerprint, golden check of the base
 - **Context:** Bihaba Modular is one frozen base plus LoRA "cards" (format `bihaba-card/1`, the contract in bihaba-trainer's `CARD_FORMAT.md`). The first release is a qwen3 0.36B bf16 base with a `coding` card (rank 16, scale 2, 133 modules on layers 9–27), plus golden numbers that serving must reproduce.
 - **`python/bihaba_serve/cards.py`** (standard library only):
