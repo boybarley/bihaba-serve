@@ -216,6 +216,8 @@ class EngineDaemon:
         default_temp: float = 0.0,
         prefill_chunk: int | None = None,
         session_cache: bool | None = None,   # None = ikut kebijakan kelas model (SESSION_CACHE_BY_ENGINE)
+        cards: list | None = None,            # 1.8.6.dev2: [(nama, path, skala|None)] kartu Bihaba Modular (sudah divalidasi)
+        merge: dict | None = None,            #             {nama: alpha} → varian lebur (W' = W + skala·α·(A·B)ᵀ)
     ):
         self.info = model_info
         self.session_cache = SESSION_CACHE_BY_ENGINE.get(model_info.engine, False) if session_cache is None else session_cache
@@ -240,6 +242,12 @@ class EngineDaemon:
             cmd += ["--top-k", str(top_k_moe)]
         if load_state:
             cmd += ["--state", str(Path(load_state).expanduser().resolve())]
+        for name, cpath, cscale in (cards or []):
+            cmd += ["--card", f"{name}={Path(cpath).expanduser().resolve()}" + (f",{cscale}" if cscale else "")]
+        for name, alpha in (merge or {}).items():
+            cmd += ["--merge", f"{name}:{float(alpha)}"]
+        self.cards = [c[0] for c in (cards or [])]
+        self.merged = dict(merge or {})
 
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
                                      env=engine_env(bin_path))
@@ -336,6 +344,7 @@ class EngineDaemon:
         snap_end: bool = False,
         audio: str | None = None,
         audio_pad_id: int | None = None,
+        cards: dict | None = None,
     ):
         # Sesuaikan max_tokens dengan sisa konteks (seperti API OpenAI): percakapan panjang tidak gagal hanya
         # karena max_tokens default terlalu besar. Gagal hanya bila prompt sendiri tidak muat.
@@ -369,6 +378,8 @@ class EngineDaemon:
                 payload["audio_pad_id"] = int(audio_pad_id)
         if snap_end:
             payload["snap_end"] = True   # engine qwen35: simpan state akhir giliran ke LRU checkpoint (engine lain mengabaikan)
+        if cards:
+            payload["cards"] = {str(k): float(v) for k, v in cards.items()}   # kartu aktif + alpha (engine transformer)
 
         stop_seqs = [s for s in (stop or []) if s]
         # Preemption: hanya bila hasilnya tidak bergantung pada titik sela — tanpa seed (determinisme), tanpa gambar/audio

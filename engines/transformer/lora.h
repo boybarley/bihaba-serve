@@ -8,6 +8,7 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <Accelerate/Accelerate.h>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -35,6 +36,9 @@ struct LoraCard {
     std::string name, path, err;
     float scale = 0.0f;
     int rank = 0, n_mod = 0, first = -1, last = -1;
+    int roff = 0;                  // offset kolom kartu ini di buffer t (diisi lora_finalize)
+    bool merged = false;           // dilebur ke bobot saat start (--merge): tidak dipakai lagi di runtime
+    float merged_alpha = 0.0f;
     size_t bytes = 0;
     std::vector<std::array<LoraMod, LK_N>> L;   // [layer][kunci]
 
@@ -135,4 +139,23 @@ static bool lora_st_read(const std::string& file, const char* name, std::string&
     data.resize(e0 - s0);
     if (pread(fd, data.data(), e0 - s0, off_t(8 + hlen + s0)) != ssize_t(e0 - s0)) { err = "gagal membaca data"; return false; }
     return true;
+}
+
+// bf16 dengan pembulatan ke genap terdekat (sama dengan astype(bfloat16) di MLX).
+static inline uint16_t lora_f32_to_bf16(float f) {
+    uint32_t x = 0; memcpy(&x, &f, 4);
+    if ((x & 0x7f800000u) == 0x7f800000u) return uint16_t(x >> 16);   // inf/NaN
+    x += 0x7fffu + ((x >> 16) & 1u);
+    return uint16_t(x >> 16);
+}
+
+static inline std::string lora_json_esc(const std::string& in) {
+    std::string o;
+    for (char ch : in) {
+        if (ch == '"' || ch == '\\') { o += '\\'; o += ch; }
+        else if (ch == '\n') o += "\\n";
+        else if (static_cast<unsigned char>(ch) < 0x20) o += ' ';
+        else o += ch;
+    }
+    return o;
 }

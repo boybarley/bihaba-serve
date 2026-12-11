@@ -57,7 +57,6 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--modular", default="~/models/Bihaba-Modular-1-0.3B-preview-modular")
     ap.add_argument("--golden", default=None, help="folder golden (bawaan: <modular>/golden/golden-<kartu>)")
-    ap.add_argument("--mode", default="base", choices=["base"])
     ap.add_argument("--toleransi", type=float, default=0.35,
                     help="beda token di posisi dengan selisih top1-top2 golden di bawah ini = nyaris seri (sah). "
                          "Acuan: runtime vs merged milik trainer sendiri berselisih logit 0,25–0,31")
@@ -146,46 +145,70 @@ def main():
     else:
         print("▸ kernel kartu: golden tanpa vektor kernel — dilewati")
 
-    # 5) golden mode base
+    # 5) golden: base / runtime (bongkar pasang) / lebur
     stops = set(g["decoding"].get("stop_ids") or [])
     max_new = int(g["decoding"].get("max_new", 48))
     info = detect_model(base)
-    print(f"▸ golden {gdir.name}: {len(g['prompts'])} prompt, greedy {max_new}, mode {a.mode}; "
-          f"engine {info.engine}, model_type {info.model_type}")
-    for spec in (7, 0):
-        d = EngineDaemon(info, ROOT, max_spec=spec, session_cache=False)
-        try:
-            print(f"  ── spekulasi {'aktif (k≤7)' if spec else 'mati'}")
-            for p in g["prompts"]:
-                entry = g["modes"][a.mode][p["id"]]
-                ref = entry["greedy"]
-                margins = find_margins(entry)
-                raw, st = [], {}
-                for ev in d.stream_prompt_ids(list(p["ids"]), max_tokens=max_new, temperature=0.0, seed=0):
-                    if ev.get("done"):
-                        raw, st = ev.get("raw_ids") or [], ev.get("stats") or {}
-                    elif "error" in ev:
-                        print(f"  ✗ {p['id']}: {ev['error']}")
-                got_ids = cut_at_stop(raw, stops)[:max_new]
-                n = compare(got_ids, ref)
-                same = got_ids == ref
-                mg = margins[n] if (not same and margins and n < len(margins)) else None
-                near = mg is not None and mg < a.toleransi
-                ok &= same or near
-                tps = st.get("decode_tps") or st.get("tps")
-                mark = "✓" if same else ("~" if near else "✗")
-                line = (f"  {mark} {p['id']:12} {n}/{len(ref)} token sama"
-                        + (f", decode {tps:.0f} tok/s" if tps else ""))
-                if not same:
-                    line += f" — beda di posisi {n}: kita {got_ids[n:n + 4]} vs golden {ref[n:n + 4]}"
-                    if mg is not None:
-                        line += (f"; selisih top1-top2 golden di sana {mg:.3f} "
-                                 + ("< toleransi → nyaris seri, sah" if near else "≥ toleransi → BUG, bukan pembulatan"))
-                    elif margins is None:
-                        line += "; golden tanpa top1_top2_margin (perlu golden v0.8.2+)"
-                print(line)
-        finally:
-            d.close()
+    card0 = next(iter(bank.cards.values()))
+    print(f"▸ golden {gdir.name}: {len(g['prompts'])} prompt, greedy {max_new}; engine {info.engine}, model_type {info.model_type}")
+    speed = {}
+
+    def check(d, p, mode, cards_req):
+        """Satu generasi greedy, dibandingkan dengan golden modes[mode]; kembali (lulus, tok/s)."""
+        entry = g["modes"][mode][p["id"]]
+        ref, margins = entry["greedy"], find_margins(entry)
+        raw, st = [], {}
+        for ev in d.stream_prompt_ids(list(p["ids"]), max_tokens=max_new, temperature=0.0, seed=0, cards=cards_req):
+            if ev.get("done"):
+                raw, st = ev.get("raw_ids") or [], ev.get("stats") or {}
+            elif "error" in ev:
+                print(f"    ✗ {p['id']} ({mode}): {ev['error']}")
+                return False, None
+        got_ids = cut_at_stop(raw, stops)[:max_new]
+        n = compare(got_ids, ref)
+        same = got_ids == ref
+        mg = margins[n] if (not same and margins and n < len(margins)) else None
+        near = mg is not None and mg < a.toleransi
+        tps = st.get("decode_tps") or st.get("tps")
+        mark = "✓" if same else ("~" if near else "✗")
+        line = f"    {mark} {p['id']:12} {mode:8} {n}/{len(ref)} token sama" + (f", decode {tps:.0f} tok/s" if tps else "")
+        if not same:
+            line += f" — beda di posisi {n}: kita {got_ids[n:n + 4]} vs golden {ref[n:n + 4]}"
+            if mg is not None:
+                line += f"; selisih top1-top2 golden {mg:.3f} " + ("< toleransi → nyaris seri, sah" if near else "≥ toleransi → BUG")
+        print(line)
+        if tps:
+            speed.setdefault(mode, []).append(tps)
+        return same or near, tps
+
+    variants = [
+        ("A. engine tanpa kartu", {}, [("base", None)]),
+        (f"B. kartu {card0.name} termuat (bongkar pasang per request)", {"cards": [(card0.name, card0.path, None)]},
+         [("base", None), ("runtime", {card0.name: 1.0}), ("base", None)]),
+        (f"C. varian lebur {card0.name} (α 1)", {"cards": [(card0.name, card0.path, None)], "merge": {card0.name: 1.0}},
+         [("merged", None)]),
+    ]
+    for title, kw, seq in variants:
+        if any(m not in g["modes"] for m, _ in seq):
+            print(f"  ── {title}: golden tanpa mode {[m for m, _ in seq]} — dilewati")
+            continue
+        for spec in (7, 0):
+            print(f"  ── {title}, spekulasi {'aktif' if spec else 'mati'}")
+            d = EngineDaemon(info, ROOT, max_spec=spec, session_cache=False, **kw)
+            try:
+                for p in g["prompts"]:
+                    for mode, cards_req in seq:
+                        good, _ = check(d, p, mode, cards_req)
+                        ok &= good
+            finally:
+                d.close()
+    if speed:
+        med = {m: sorted(v)[len(v) // 2] for m, v in speed.items()}
+        line = ", ".join(f"{m} {v:.0f}" for m, v in med.items())
+        print(f"▸ decode median (tok/s): {line}")
+        if "runtime" in med and "merged" in med:
+            print(f"  overhead kartu runtime vs lebur: {(1 - med['runtime'] / med['merged']) * 100:.1f}% "
+                  f"(target P4 ≤ 10–15%; ini kernel belum difusi)")
     print("LULUS" if ok else "GAGAL")
     sys.exit(0 if ok else 1)
 

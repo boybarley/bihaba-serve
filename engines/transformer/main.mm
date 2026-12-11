@@ -431,6 +431,15 @@ struct TransformerEngine {
     // 1.8.6.dev2: kartu Bihaba Modular (lora.h). Kartu dimuat dengan --card; tanpa kartu, jalur ini tidak tersentuh.
     id<MTLComputePipelineState> pso_lora_down = nil, pso_lora_up = nil;
     std::vector<LoraCard> cards;
+    // Kartu aktif untuk request ini (field "cards"). mult = scale·α. lora_sig = sidik set aktif (0 = tanpa kartu):
+    // KV live (live_sig) dan ram_snap (snap_sig) hanya dipakai ulang bila dihitung dengan set kartu yang SAMA.
+    struct LoraActive { int card; float mult; };
+    std::vector<LoraActive> lora_act;
+    std::vector<uint8_t> lora_layer_on;
+    uint64_t lora_sig = 0, live_sig = 0, snap_sig = 0;
+    id<MTLBuffer> b_lora_t = nil;  // MAX_P × lora_lt float
+    int lora_lt = 0, lora_rsum = 0;
+    std::vector<id<MTLBuffer>> merged_bufs;
     id<MTLBuffer> b_dg = nil, b_du = nil;
     id<MTLComputePipelineState> pso_qmv1[9], pso_qmv1_add[9];
     id<MTLComputePipelineState> pso_qmvm[9], pso_qmvm_add[9], pso_sw[9];
@@ -798,8 +807,8 @@ struct TransformerEngine {
             }
             pso_dmm[0] = make_pso(dev, lib, "dmm_bf16", false, bf); pso_dmm[1] = make_pso(dev, lib, "dmm_bf16_add", false, bf);
             pso_embed_bf16 = make_pso(dev, lib, "embed_lookup_bf16", false, bf);
-            pso_silu_mul   = make_pso(dev, lib, "silu_mul", false, bf);
         }
+        pso_silu_mul      = make_pso(dev, lib, "silu_mul", false, bf);   // juga jalur kartu pada base terkuantisasi
         pso_rms           = make_pso(dev, lib, "rms_norm",                false, bf);
         pso_lora_down     = make_pso(dev, lib, "lora_down",               false, bf);
         pso_lora_up       = make_pso(dev, lib, "lora_up_add",             false, bf);
@@ -1093,6 +1102,126 @@ struct TransformerEngine {
         cards.push_back(std::move(c));
         return true;
     }
+    // Setelah semua kartu dimuat: buffer t (satu blok kolom per kunci × Σ rank) dan buffer gate/up terpisah.
+    void lora_finalize() {
+        if (cards.empty()) return;
+        lora_rsum = 0;
+        for (auto& c : cards) { c.roff = lora_rsum; lora_rsum += c.rank; }
+        lora_lt = LK_N * lora_rsum;
+        b_lora_t = [dev newBufferWithLength:size_t(MAX_P) * size_t(lora_lt) * sizeof(float) options:MTLResourceStorageModeShared];
+        if (!b_dg) b_dg = [dev newBufferWithLength:size_t(MAX_P) * size_t(dense_inter) * 2 options:MTLResourceStorageModeShared];
+        if (!b_du) b_du = [dev newBufferWithLength:size_t(MAX_P) * size_t(dense_inter) * 2 options:MTLResourceStorageModeShared];
+        lora_layer_on.assign(size_t(n_layers), 0);
+    }
+    // Field "cards" request → kartu aktif. Kosong/tidak ada = tanpa kartu (jalur base apa adanya).
+    bool set_active_cards(NSDictionary* rc, std::string& err) {
+        lora_act.clear();
+        uint64_t sig = 0;
+        if (rc && ![rc isKindOfClass:[NSDictionary class]]) { err = "cards harus objek {nama: alpha}"; return false; }
+        if (rc && [rc count]) {
+            for (NSString* k in rc) {
+                bool found = false;
+                for (auto& c : cards) if (c.name == [k UTF8String]) found = true;
+                if (!found) { err = std::string("kartu tidak dimuat di engine ini: ") + [k UTF8String]; return false; }
+            }
+            for (size_t i = 0; i < cards.size(); ++i) {
+                LoraCard& c = cards[i];
+                NSNumber* a = rc[[NSString stringWithUTF8String:c.name.c_str()]];
+                if (!a) continue;
+                const float alpha = [a floatValue];
+                if (!std::isfinite(alpha)) { err = "alpha tidak sah untuk " + c.name; return false; }
+                if (c.merged) {
+                    if (std::fabs(alpha - c.merged_alpha) > 1e-6f) {
+                        err = "kartu " + c.name + " sudah dilebur dengan alpha " + std::to_string(c.merged_alpha) +
+                              "; varian lebur tidak bisa mengubahnya";
+                        return false;
+                    }
+                    continue;
+                }
+                if (alpha == 0.0f) continue;
+                lora_act.push_back({int(i), c.scale * alpha});
+                uint32_t ab = 0; memcpy(&ab, &alpha, 4);
+                sig = fnv1a(sig ? sig : 1469598103934665603ULL, &i, sizeof(i));
+                sig = fnv1a(sig, &ab, sizeof(ab));
+            }
+        }
+        lora_sig = sig;
+        if (!lora_layer_on.empty()) {
+            std::fill(lora_layer_on.begin(), lora_layer_on.end(), 0);
+            for (const auto& la : lora_act)
+                for (int l = 0; l < n_layers; ++l)
+                    for (int k = 0; k < LK_N; ++k)
+                        if (cards[size_t(la.card)].L[size_t(l)][size_t(k)].a) lora_layer_on[size_t(l)] = 1;
+        }
+        return true;
+    }
+    // x·A untuk kunci-kunci yang membaca x yang sama (kolom t berbeda → boleh bersamaan).
+    void lora_down_keys(id<MTLComputeCommandEncoder> e, int M, int l, id<MTLBuffer> x, int K, std::initializer_list<int> keys) {
+        for (const auto& la : lora_act) {
+            const LoraCard& c = cards[size_t(la.card)];
+            for (int k : keys) {
+                const LoraMod& m = c.L[size_t(l)][size_t(k)];
+                if (m.a) enc_lora_down(e, M, x, 0, K, m.a, m.rank, b_lora_t, lora_lt, k * lora_rsum + c.roff, la.mult);
+            }
+        }
+    }
+    // out += t·B. Keluaran berbeda per kunci → bersamaan; antar kartu ke keluaran yang sama → barrier (baca-tulis).
+    void lora_up_keys(id<MTLComputeCommandEncoder> e, int M, int l, std::initializer_list<std::pair<int, id<MTLBuffer>>> ko) {
+        bool first = true;
+        for (const auto& la : lora_act) {
+            const LoraCard& c = cards[size_t(la.card)];
+            bool any = false;
+            for (const auto& kv : ko) if (c.L[size_t(l)][size_t(kv.first)].a) any = true;
+            if (!any) continue;
+            if (!first) bar(e);
+            first = false;
+            for (const auto& kv : ko) {
+                const LoraMod& m = c.L[size_t(l)][size_t(kv.first)];
+                if (m.a) enc_lora_up(e, M, b_lora_t, lora_lt, kv.first * lora_rsum + c.roff, m.b, m.rank, m.dout, kv.second, 0);
+            }
+        }
+    }
+    // Mode lebur (--merge): W' = bf16(W + scale·α·(A·B)ᵀ) sekali saat start (CARD_FORMAT §3), hanya base bf16 untuk saat
+    // ini (base terkuantisasi butuh kuantisasi ulang → galat; diukur dulu). Bobot base asli (mmap) tidak diubah:
+    // modul yang dilebur menunjuk ke buffer baru. Engine ini lalu menjadi "varian lebur" (alias model terpisah).
+    bool merge_card(const std::string& nm, float alpha, std::string& err) {
+        LoraCard* c = nullptr;
+        for (auto& x : cards) if (x.name == nm) c = &x;
+        if (!c) { err = "kartu untuk --merge tidak dimuat: " + nm; return false; }
+        for (int l = 0; l < n_layers; ++l) {
+            auto& Lm = layers[size_t(l)];
+            QTensor* targets[LK_N] = {&Lm.q, &Lm.k, &Lm.v, &Lm.o, &Lm.gate, &Lm.up, &Lm.down};
+            for (int k = 0; k < LK_N; ++k) {
+                const LoraMod& m = c->L[size_t(l)][size_t(k)];
+                if (!m.a) continue;
+                QTensor* q = targets[k];
+                if (q->bits != 16) { err = "lebur saat ini hanya untuk base bf16 (layer " + std::to_string(l) + " " +
+                                           LORA_KEY_NAMES[k] + " " + std::to_string(q->bits) + "-bit)"; return false; }
+                const int N = q->N, K = q->K, R = m.rank;
+                std::vector<float> D(size_t(N) * size_t(K));          // D = (A·B)ᵀ = Bᵀ·Aᵀ, N×K row-major
+                cblas_sgemm(CblasRowMajor, CblasTrans, CblasTrans, N, K, R, 1.0f,
+                            (const float*)[m.b contents], N, (const float*)[m.a contents], R, 0.0f, D.data(), K);
+                const uint16_t* W = (const uint16_t*)((const char*)[q->w_buf contents] + q->w);
+                id<MTLBuffer> nb = [dev newBufferWithLength:size_t(N) * size_t(K) * 2 options:MTLResourceStorageModeShared];
+                uint16_t* o = (uint16_t*)[nb contents];
+                const float s = c->scale * alpha;
+                for (size_t i = 0; i < size_t(N) * size_t(K); ++i) o[i] = lora_f32_to_bf16(bf16_to_f32(W[i]) + s * D[i]);
+                q->w_buf = q->s_buf = q->b_buf = nb;
+                q->w = q->s = q->b = 0;
+                merged_bufs.push_back(nb);
+            }
+        }
+        c->merged = true; c->merged_alpha = alpha;
+        // Bobot berubah → sidik model ikut berubah, agar .tstate yang di-bake dari base tidak dimuat ke varian lebur.
+        model_fp = fnv1a(model_fp, nm.data(), nm.size());
+        model_fp = fnv1a(model_fp, &alpha, sizeof(alpha));
+        return true;
+    }
+
+    bool lora_has(int l, int k) const {
+        for (const auto& la : lora_act) if (cards[size_t(la.card)].L[size_t(l)][size_t(k)].a) return true;
+        return false;
+    }
 
     void enc_qmv(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> inp, const QTensor& qt, id<MTLBuffer> outp,
                  bool add_res, int in_row = 0, int out_row = 0) {
@@ -1170,10 +1299,16 @@ struct TransformerEngine {
         bar(e);
 
         // Concurrent Q, K, V projections!
+        const bool lo = !lora_act.empty() && lora_layer_on[size_t(l)];   // kartu aktif di layer ini (1.8.6.dev2)
         enc_qmv(e, M, b_xn, L.q, b_q, false);
         enc_qmv(e, M, b_xn, L.k, b_k, false);
         enc_qmv(e, M, b_xn, L.v, b_v, false);
+        if (lo) lora_down_keys(e, M, l, b_xn, dim, {LK_Q, LK_K, LK_V});
         bar(e);
+        if (lo && (lora_has(l, LK_Q) || lora_has(l, LK_K) || lora_has(l, LK_V))) {
+            lora_up_keys(e, M, l, {{LK_Q, b_q}, {LK_K, b_k}, {LK_V, b_v}});   // sebelum q/k-norm + RoPE
+            bar(e);
+        }
 
         TrRopeParams rp{M, n_heads, n_kv_heads, head_dim, pos, max_seq, L.has_qkv_bias ? 1 : 0, L.has_qk_norm ? 1 : 0, rms_eps};
         set_pso(e, pso_qk_rope);
@@ -1222,7 +1357,9 @@ struct TransformerEngine {
         }
 
         enc_qmv(e, M, b_att, L.o, b_x, true);
+        if (lo) lora_down_keys(e, M, l, b_att, L.o.K, {LK_O});
         bar(e);
+        if (lo && lora_has(l, LK_O)) { lora_up_keys(e, M, l, {{LK_O, b_x}}); bar(e); }
 
         set_pso(e, pso_rms);
         [e setBuffer:b_x offset:0 atIndex:0]; [e setBuffer:L.post_norm.buf offset:L.post_norm.off atIndex:1];
@@ -1230,10 +1367,27 @@ struct TransformerEngine {
         [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         bar(e);
 
-        enc_swiglu(e, M, b_xn, L.gate, L.up, b_dense_h);
+        if (lo && (lora_has(l, LK_GATE) || lora_has(l, LK_UP))) {
+            // Kartu di gate/up: proyeksi terpisah (tanpa swiglu terfusi) agar suku kartu masuk SEBELUM silu.
+            enc_qmv(e, M, b_xn, L.gate, b_dg, false);
+            enc_qmv(e, M, b_xn, L.up, b_du, false);
+            lora_down_keys(e, M, l, b_xn, dim, {LK_GATE, LK_UP});
+            bar(e);
+            lora_up_keys(e, M, l, {{LK_GATE, b_dg}, {LK_UP, b_du}});
+            bar(e);
+            const uint32_t n = uint32_t(M) * uint32_t(L.gate.N);
+            set_pso(e, pso_silu_mul);
+            [e setBuffer:b_dg offset:0 atIndex:0]; [e setBuffer:b_du offset:0 atIndex:1];
+            [e setBuffer:b_dense_h offset:0 atIndex:2]; [e setBytes:&n length:sizeof(n) atIndex:3];
+            [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            enc_swiglu(e, M, b_xn, L.gate, L.up, b_dense_h);
+        }
         bar(e);
         enc_qmv(e, M, b_dense_h, L.down, b_x, true);
+        if (lo) lora_down_keys(e, M, l, b_dense_h, L.down.K, {LK_DOWN});
         bar(e);
+        if (lo && lora_has(l, LK_DOWN)) { lora_up_keys(e, M, l, {{LK_DOWN, b_x}}); bar(e); }
     }
 
     // head_last_only: lm_head + argmax/top-64 hanya untuk baris terakhir (prefill). Hasil di indeks 0.
@@ -1460,13 +1614,15 @@ struct TransformerEngine {
     int32_t prefill_incremental(const std::vector<int32_t>& pids, int prefix_len, int& pos_out, int& reused_out,
                                 bool want_top64 = false, int32_t* last_top64_ids = nullptr, float* last_top64_vals = nullptr) {
         // Pure KV-Cache Transformer supports arbitrary-length LCP reuse directly (no DeltaNet rewind constraint!)
+        if (live_sig != lora_sig) cached_ids.clear();   // KV live dihitung dengan set kartu lain → tidak dipakai ulang
+        live_sig = lora_sig;
         size_t lcp_live = 0;
         while (lcp_live < cached_ids.size() && lcp_live < pids.size() && cached_ids[lcp_live] == pids[lcp_live]) lcp_live++;
         size_t lcp_snap = 0;
-        if (ram_snap.valid()) {
+        if (ram_snap.valid() && snap_sig == lora_sig) {
             while (lcp_snap < ram_snap.ids.size() && lcp_snap < pids.size() && ram_snap.ids[lcp_snap] == pids[lcp_snap]) lcp_snap++;
         }
-        bool hit_snap = (ram_snap.valid() && lcp_snap == ram_snap.ids.size() && lcp_snap > 0 && lcp_snap < pids.size());
+        bool hit_snap = (ram_snap.valid() && snap_sig == lora_sig && lcp_snap == ram_snap.ids.size() && lcp_snap > 0 && lcp_snap < pids.size());
 
         size_t start = 0;
         if (lcp_live > 0 && lcp_live < pids.size() && (!hit_snap || lcp_live >= lcp_snap)) {
@@ -1485,6 +1641,7 @@ struct TransformerEngine {
             prefill_range(pids, start, size_t(prefix_len), pos, false, false, nullptr, nullptr, nullptr);
             std::vector<int32_t> pfx_ids(pids.begin(), pids.begin() + prefix_len);
             capture_snapshot(ram_snap, pfx_ids, pos);
+            snap_sig = lora_sig;
             start = size_t(prefix_len);
         }
         prefill_range(pids, start, pids.size(), pos, true, want_top64, &out_tok, last_top64_ids, last_top64_vals);
@@ -1754,6 +1911,7 @@ int main(int argc, char** argv) {
         int asr_max_tokens = 4096;
         bool daemon_mode = false, willneed = false;
         std::vector<std::string> card_args;            // 1.8.6.dev2: --card nama=path[,skala] (boleh berulang)
+        std::vector<std::string> merge_args;           //             --merge nama[:alpha] (varian lebur)
         bool card_check = false;
         std::string lora_test, lora_key = "q_proj";
         int lora_layer = 9; float lora_mult = 2.0f;
@@ -1764,6 +1922,7 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--willneed") == 0) willneed = true;
             else if (strcmp(argv[i], "--card") == 0 && i + 1 < argc) card_args.push_back(argv[++i]);
             else if (strcmp(argv[i], "--card-check") == 0) card_check = true;
+            else if (strcmp(argv[i], "--merge") == 0 && i + 1 < argc) merge_args.push_back(argv[++i]);
             else if (strcmp(argv[i], "--lora-test") == 0 && i + 1 < argc) lora_test = argv[++i];
             else if (strcmp(argv[i], "--lora-layer") == 0 && i + 1 < argc) lora_layer = atoi(argv[++i]);
             else if (strcmp(argv[i], "--lora-key") == 0 && i + 1 < argc) lora_key = argv[++i];
@@ -1806,6 +1965,17 @@ int main(int argc, char** argv) {
             if (card_check)
                 printf("{\"card\":\"%s\",\"modules\":%d,\"rank\":%d,\"first\":%d,\"last\":%d,\"scale\":%g,\"bytes\":%zu}\n",
                        nm.c_str(), n_mod, rank, first, last, scale, bytes);
+        }
+        eng.lora_finalize();
+        for (const std::string& ma : merge_args) {      // nama[:alpha]
+            const size_t cl = ma.find(':');
+            const std::string nm = ma.substr(0, cl);
+            const float al = (cl == std::string::npos) ? 1.0f : float(atof(ma.c_str() + cl + 1));
+            std::string err;
+            const auto tm0 = std::chrono::high_resolution_clock::now();
+            if (!eng.merge_card(nm, al, err)) { fprintf(stderr, "✗ %s\n", err.c_str()); return 1; }
+            fprintf(stderr, "▸ kartu %s dilebur (alpha %g) dalam %.0f ms\n", nm.c_str(), al,
+                    std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tm0).count());
         }
         if (card_check) return 0;
         if (!lora_test.empty()) return lora_kernel_test(eng, lora_test, lora_layer, lora_key, lora_mult);
@@ -2135,8 +2305,11 @@ int main(int argc, char** argv) {
             for (auto& mf : eng.mapped_files) {
                 if (mf.mtl_buf) rb.push_back(mf.mtl_buf);
             }
-            for (auto* v : {&eng.k_caches, &eng.v_caches})
+            for (auto* v : {&eng.k_caches, &eng.v_caches, &eng.merged_bufs})
                 for (id<MTLBuffer> b : *v) if (b) rb.push_back(b);
+            for (const auto& c : eng.cards)                      // kartu (A/B) + buffer kerjanya
+                for (const auto& row : c.L) for (const auto& m : row) { if (m.a) rb.push_back(m.a); if (m.b) rb.push_back(m.b); }
+            if (eng.b_lora_t) rb.push_back(eng.b_lora_t);
             if (g_rset.start(eng.dev, rb))
                 fprintf(stderr, "▸ residency: %d buffer, %.1f GB dijaga ter-wire GPU hingga %.0f s setelah request terakhir\n",
                         g_rset.n, g_rset.bytes / 1e9, g_rset.keep_s);
@@ -2152,6 +2325,13 @@ int main(int argc, char** argv) {
                 NSData* reqData = [NSData dataWithBytes:line.data() length:line.size()];
                 NSDictionary* req = [NSJSONSerialization JSONObjectWithData:reqData options:0 error:nil];
                 if (!req) continue;
+                {   // 1.8.6.dev2: set kartu aktif berlaku PER REQUEST (termasuk bake): tidak terbawa dari request sebelumnya.
+                    std::string cerr;
+                    if (!eng.set_active_cards(req[@"cards"], cerr)) {
+                        printf("{\"done\":true,\"baked\":false,\"error\":\"%s\",\"tokens\":0}\n", lora_json_esc(cerr).c_str());
+                        fflush(stdout); continue;
+                    }
+                }
 
                 NSString* cmd = req[@"cmd"];
                 if (cmd && [cmd isEqualToString:@"clear_state"]) {
@@ -2177,6 +2357,7 @@ int main(int argc, char** argv) {
                     eng.reset_states(); int pos = 0;
                     eng.prefill_range(pids, 0, pids.size(), pos, false, false, nullptr, nullptr, nullptr);
                     eng.capture_snapshot(eng.ram_snap, pids, pos);
+                    eng.live_sig = eng.snap_sig = eng.lora_sig;   // KV & snapshot ini dihitung dengan set kartu request ini
                     bool saved = out_p.empty() ? true : eng.save_snapshot_file(eng.ram_snap, out_p);
                     double bms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tb0).count();
                     printf("{\"baked\":%s,\"tokens\":%d,\"mb\":%.1f,\"ms\":%.1f}\n", saved ? "true" : "false", pos, eng.ram_snap.bytes() / 1e6, bms);

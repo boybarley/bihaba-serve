@@ -769,6 +769,47 @@ class TestLoraEngineContract(unittest.TestCase):
             self.assertIn(f'"{arg}"', m)
         self.assertIn('#include "lora.h"', m)
 
+    def test_runtime_and_merge_contract(self):
+        root = Path(__file__).resolve().parents[1]
+        m = (root / "engines/transformer/main.mm").read_text()
+        # kartu dipasang PER REQUEST, sebelum perintah apa pun (bake/clear/generate) → tidak terbawa dari request lalu
+        i_set = m.index('eng.set_active_cards(req[@"cards"]')
+        i_cmd = m.index('NSString* cmd = req[@"cmd"];')
+        self.assertLess(i_set, i_cmd)
+        self.assertIn("if (live_sig != lora_sig) cached_ids.clear();", m)      # KV live hanya untuk set kartu yang sama
+        self.assertIn("snap_sig == lora_sig", m)                               # ram_snap juga
+        self.assertIn('"--merge"', m)
+        self.assertIn("if (q->bits != 16)", m)                                  # lebur: hanya base bf16 dulu
+        self.assertIn("const bool lo = !lora_act.empty() && lora_layer_on[size_t(l)];", m)   # tanpa kartu: jalur lama
+
+    def test_daemon_passes_cards(self):
+        import subprocess
+        import tempfile
+        from bihaba_serve.daemon import EngineDaemon
+        with tempfile.TemporaryDirectory() as td:
+            rec = Path(td) / "req.jsonl"
+            eng = ("import sys, json\n"
+                   f"rec = open({str(rec)!r}, 'a')\n"
+                   "for line in sys.stdin:\n"
+                   "    rec.write(line); rec.flush()\n"
+                   "    print(json.dumps({'tok': 5}), flush=True)\n"
+                   "    print(json.dumps({'done': True, 'tokens': 0}), flush=True)\n")
+            d = object.__new__(EngineDaemon)
+            d.proc = subprocess.Popen([sys.executable, "-c", eng], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      text=True, bufsize=1)
+            d.lock = threading.Lock()
+            d.tok = _Tok()
+            d.default_temp, d.default_rep_pen, d.baked_toks = 0.0, 1.0, 0
+            d.can_cancel = d.can_yield = False
+            try:
+                list(d.stream_prompt_ids([1, 2], max_tokens=2, cards={"coding": 1}))
+                list(d.stream_prompt_ids([1, 2], max_tokens=2))
+            finally:
+                d.proc.stdin.close(); d.proc.wait(5); d.proc.stdout.close()
+            reqs = [json.loads(x) for x in rec.read_text().splitlines()]
+            self.assertEqual(reqs[0]["cards"], {"coding": 1.0})
+            self.assertNotIn("cards", reqs[1])                                  # tanpa kartu: field tidak dikirim
+
 
 class TestPreemptGate(unittest.TestCase):
     def test_voice_preempts_and_chat_resumes_first(self):

@@ -1,6 +1,36 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Bihaba Modular cards, step 3 (P3): cards in generation (runtime, hot swap per request) and merged variant
+- **Runtime:** a request's `cards` field (`{"name": alpha}`) selects the active cards for that request only.
+  - The selection is set at the start of every request, including bake and clear, so a card never carries over from the previous request.
+  - With no card active, or on a layer the card does not touch, `enc_layer` is exactly the old path.
+- **Where the card enters `enc_layer`:**
+  - **q/k/v:** `x·A` alongside the three base projections, then `+t·B` before q/k-norm and RoPE;
+  - **o and down:** `x·A` alongside the base matmul, then `+t·B` into the residual;
+  - **gate/up:** separate projections in that case, instead of the fused swiglu, so the card term goes in before silu. This also works on a quantized base.
+
+  Two cards are added one after the other into the same output, with a barrier between them, because each is a read-modify-write.
+- **Reuse is safe when cards change.** Each card set has a signature (`lora_sig`). Live KV (`live_sig`) and the baked prefix (`snap_sig`) are reused only when they were computed with the same set, so KV computed under another card is never reused. Stem sharing (layers below `crown_start` keyed by tokens only) is a later optimization, as agreed with the trainer.
+- **Merged variant (`--merge name[:alpha]`):** W' = bf16(W + scale·α·(A·B)ᵀ), computed once at startup with Accelerate and rounded to the nearest even number, like MLX `astype(bfloat16)`. Only the merged modules point to new buffers; the mmap base is untouched.
+  - The model fingerprint changes too, so a `.tstate` baked from the base is not loaded into the merged variant.
+  - A request on a merged variant that asks for a different alpha is refused.
+  - Only a bf16 base for now; a quantized base would need requantization, to be measured first.
+- **Residency** also keeps the card A/B buffers, the work buffer and the merged weights wired.
+- **Python:** `EngineDaemon(cards=[(name, path, scale)], merge={name: alpha})` and `stream_prompt_ids(cards={...})`. The `cards` field is sent only when a card is active. The server API (`/v1/cards`, per-request cards, model alias) is step 5.
+- **`cek_kartu.py`** checks three engine variants against golden, with and without speculation:
+  - no card → base;
+  - a card loaded, with base → runtime → base on the same daemon per prompt, which checks hot swapping and that KV does not leak between card sets;
+  - merged → merged.
+
+  It also prints median decode per mode and the runtime overhead against merged, as the starting point for P4.
+- **Offline tests:**
+  - the card selection is set before any command;
+  - the signature guards on KV and snapshot;
+  - the merge is limited to a bf16 base;
+  - the old path when no card is active;
+  - `cards` is in the payload only when given.
+
 ### Bihaba Modular cards, step 2 (P2): card kernel in the transformer engine, tested against golden vectors
 - **First measured** with `cek_kartu.py`: the transformer engine, unchanged, reproduces golden base mode exactly (48/48, 33/33, 8/8 tokens, with and without speculation). `base_hash` matches. So the base path needs no change, and every later difference comes from the card. Base decode bf16: 360–380 tok/s.
 - **Two kernels** (`kernels.metal`):
