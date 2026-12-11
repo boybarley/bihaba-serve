@@ -1761,6 +1761,7 @@ struct TransformerEngine {
         }
     }
 
+    bool fork_next = false;   // P6: diset per request dari payload "fork"
     int32_t prefill_incremental(const std::vector<int32_t>& pids, int prefix_len, int& pos_out, int& reused_out,
                                 bool want_top64 = false, int32_t* last_top64_ids = nullptr, float* last_top64_vals = nullptr) {
         // Pure KV-Cache Transformer supports arbitrary-length LCP reuse directly (no DeltaNet rewind constraint!)
@@ -1768,6 +1769,10 @@ struct TransformerEngine {
         live_sig = lora_sig;
         size_t lcp_live = 0;
         while (lcp_live < cached_ids.size() && lcp_live < pids.size() && cached_ids[lcp_live] == pids[lcp_live]) lcp_live++;
+        // P6 (best-of-k, opt-in 'fork'): prompt sama persis dengan awalan KV live → proses ulang token terakhir saja
+        // (butuh logitnya). Tanpa flag: perilaku lama (prefill penuh) → regenerate biasa tetap identik bit.
+        if (fork_next && lcp_live == pids.size() && lcp_live > 1) lcp_live = pids.size() - 1;
+        fork_next = false;
         size_t lcp_snap = 0;
         if (ram_snap.valid() && snap_sig == lora_sig) {
             while (lcp_snap < ram_snap.ids.size() && lcp_snap < pids.size() && ram_snap.ids[lcp_snap] == pids[lcp_snap]) lcp_snap++;
@@ -2467,8 +2472,11 @@ int main(int argc, char** argv) {
             if (g_rset.start(eng.dev, rb))
                 fprintf(stderr, "▸ residency: %d buffer, %.1f GB dijaga ter-wire GPU hingga %.0f s setelah request terakhir\n",
                         g_rset.n, g_rset.bytes / 1e9, g_rset.keep_s);
-            printf("{\"ready\":true,\"cancel\":true,\"version\":\"1.1\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":0,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d}\n",
-                   eng.arch_name.c_str(), eng.model_dir.c_str(), max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk);
+            // fork: P6 best-of-k (KV prompt dipakai ulang); step_ms: biaya satu langkah decode untuk M = 1, 2, 4, 8 baris
+            // (terukur saat start) — dasar keputusan decode paralel untuk best-of-k.
+            printf("{\"ready\":true,\"cancel\":true,\"fork\":true,\"version\":\"1.1\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":0,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d,\"step_ms\":[%.3f,%.3f,%.3f,%.3f]}\n",
+                   eng.arch_name.c_str(), eng.model_dir.c_str(), max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk,
+                   cost[1], cost[2], cost[4], cost[8]);
             fflush(stdout);
             std::string line;
             std::unique_ptr<AudioTower> audio_tower;   // 1.8.5.dev7: encoder audio dimuat saat permintaan audio pertama
@@ -2578,6 +2586,7 @@ int main(int argc, char** argv) {
                 if (req[@"min_p"])       sc.min_p       = [req[@"min_p"] floatValue];
                 if (req[@"rep_penalty"]) sc.rep_pen     = [req[@"rep_penalty"] floatValue];
                 if (req[@"seed"])        sc.seed        = uint32_t([req[@"seed"] unsignedIntValue]);
+                eng.fork_next = [req[@"fork"] boolValue];   // P6 best-of-k: kandidat ke-2.. memakai ulang KV prompt
                 g_req_fresh_oa = req[@"seed"] != nil;
 
                 g_cancel.store(false, std::memory_order_relaxed);

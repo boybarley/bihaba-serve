@@ -635,6 +635,24 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 return
             if req_cards:
                 gen_kw["cards"] = req_cards
+            # P6 best-of-k: 'n' kandidat (1–8). best_of_check TIDAK dijalankan di server (kode model tidak pernah
+            # dieksekusi di proses server): klien memilih/menguji kandidat sendiri, atau lewat proses ber-sandbox terpisah.
+            if req.get("best_of_check") is not None:
+                self._send_json(400, {"error": {"message": "best_of_check tidak dijalankan di server (kode dari model tidak "
+                                                           "pernah dieksekusi di sini). Minta n kandidat lalu uji di klien / sandbox.",
+                                                "type": "invalid_request_error"}})
+                return
+            try:
+                n_cand = int(req.get("n") or 1)
+            except (TypeError, ValueError):
+                n_cand = 0
+            if not 1 <= n_cand <= 8:
+                self._send_json(400, {"error": {"message": "n harus 1–8", "type": "invalid_request_error"}})
+                return
+            if n_cand > 1 and req.get("stream"):
+                self._send_json(400, {"error": {"message": "n > 1 belum didukung untuk stream; kirim tanpa stream",
+                                                "type": "invalid_request_error"}})
+                return
 
             def card_stats(st: dict, daemon) -> None:
                 lebur = dict(getattr(daemon, "variant", (None, ()))[1] or ())
@@ -648,6 +666,29 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
 
             with self._session(req) as daemon:
                 self._mx = {"model": daemon.model_name, "queue_ms": getattr(daemon, "queue_ms", None)}
+                if n_cand > 1:
+                    t_all = time.monotonic()
+                    cands = daemon.complete_n(messages, n_cand, **gen_kw)
+                    if cands and "error" in cands[-1]:
+                        self._send_json(400, {"error": {"message": cands[-1]["error"], "type": "invalid_request_error"}})
+                        return
+                    st = dict(cands[0]["stats"])
+                    st["queue_ms"] = round(getattr(daemon, "queue_ms", 0.0) or 0.0, 1)
+                    st["n"], st["total_ms"] = n_cand, round((time.monotonic() - t_all) * 1000.0, 1)
+                    st["candidates"] = [{k: c["stats"].get(k) for k in ("tokens", "tps", "prefill_ms", "reused", "finish_reason",
+                                                                       "loop_guard")} for c in cands]
+                    card_stats(st, daemon)
+                    comp = sum(int(c["stats"].get("tokens", 0) or 0) for c in cands)
+                    self._mx.update(tokens_in=st.get("prompt_tokens"), tokens_out=comp, tps=st.get("tps"))
+                    self._send_json(200, {
+                        "id": cid, "object": "chat.completion", "created": created, "model": daemon.model_name,
+                        "choices": [{"index": i, "message": {"role": "assistant", "content": c["text"]},
+                                     "finish_reason": c["stats"].get("finish_reason", "stop")} for i, c in enumerate(cands)],
+                        "usage": {"prompt_tokens": st.get("prompt_tokens", 0), "completion_tokens": comp,
+                                  "total_tokens": st.get("prompt_tokens", 0) + comp},
+                        "bihaba_stats": st,
+                    })
+                    return
                 if stream:
                     self.send_response(200)
                     self._send_cors()

@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Bihaba Modular, step 6 (P6, sequential stage): best-of-k (`n`)
+- **`n` (1–8) in `/v1/chat/completions`**, non-stream: n candidates in `choices[i]`.
+  - A request with seed s gives s, s+1, … (repeatable); without a seed each candidate is random.
+  - `bihaba_stats.candidates` holds per-candidate tokens / tok/s / prefill / reused, plus `n` and `total_ms`.
+  - `usage.completion_tokens` is the total over all candidates.
+  - `stream` with n > 1 gets 400 (not yet).
+- **`best_of_check` is refused with 400 and a reason.** Model code is never executed in the server process (agreed at the start). The client tests candidates itself, or uses a separate sandboxed process.
+- **Transformer engine `fork` (opt-in):** when the prompt equals the start of the live KV exactly, only the last token is reprocessed, so candidates 2.. need no full prefill.
+  - Without the flag the old behaviour is untouched, so an ordinary regenerate stays bit-identical; reprocessing the last token as a one-row decode can shift its logits slightly.
+  - The ready line reports `fork` and `step_ms` (decode step cost for M = 1, 2, 4, 8), the basis for the parallel-decode decision.
+  - qwen35 already has a checkpoint at the assistant header (`ckpt_at`); `fork` is ignored there.
+- **`scripts/cek_bestof.py`** measures fork correctness (reused = prompt − 1), the time for best-of-k with and without fork, and the parallel-decode potential from `step_ms`. Thresholds were set before measuring: ideal_4 ≥ 2.0× → parallel decode is worth building; otherwise the sequential path is final.
+- Tests: `TestBestOfK` (2) plus HTTP (n = 3 → seeds 5/6/7, fork F/T/T, usage; n = 9 / stream + n / best_of_check → 400).
+
 ### Bihaba Modular, step 7 (P7): per-model sampling defaults and loop guard
 - **Default sampling per model, only for Bihaba Modular packages.** Values come from `base/generation_config.json` (temperature / top_p / top_k / min_p). Any that are missing fall back to the values agreed with the modular conversation: 0.8 / 0.8 / 20.
   - Order: request → `--temp` if you set it (its default is now "not set") → model default → old default.

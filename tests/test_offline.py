@@ -1525,6 +1525,49 @@ class TestModelDefaultsLoopGuard(unittest.TestCase):
             self.assertEqual(model_gen_defaults(NS(path=Path(td) / "tidak-ada", modular=True)), MODULAR_SAMPLING)
 
 
+FAKE_FORK_ENGINE = r'''
+import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    print(json.dumps({"tok": 3 + (req.get("seed") or 0) % 5}), flush=True)
+    print(json.dumps({"done": True, "tokens": 0, "seed": req.get("seed"), "fork": req.get("fork", False)}), flush=True)
+'''
+
+
+@unittest.skipIf(os.name == "nt", "butuh pipe POSIX")
+class TestBestOfK(unittest.TestCase):
+    """P6: n kandidat berurutan; kandidat ke-2.. meminta engine memakai ulang KV prompt ('fork'), seed s, s+1, …"""
+
+    def _d(self, can_fork):
+        import subprocess
+        from bihaba_serve.daemon import EngineDaemon
+        d = object.__new__(EngineDaemon)
+        d.proc = subprocess.Popen([sys.executable, "-c", FAKE_FORK_ENGINE], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, bufsize=1)
+        d.lock, d.tok, d.can_cancel, d.can_fork = threading.Lock(), _Tok(), False, can_fork
+        d.default_temp, d.default_rep_pen, d.baked_toks = 0.8, 1.0, 0
+        d.stream_tokens = lambda messages, **kw: d.stream_prompt_ids([1, 2], **kw)
+        self.addCleanup(lambda: (d.proc.kill(), d.proc.wait(), d.proc.stdin.close(), d.proc.stdout.close()))
+        return d
+
+    def test_seeds_and_fork(self):
+        c = self._d(True).complete_n([{"role": "user", "content": "x"}], 3, seed=7, max_tokens=4)
+        self.assertEqual([(x["stats"]["seed"], x["stats"]["fork"]) for x in c], [(7, False), (8, True), (9, True)])
+        self.assertEqual(len({x["text"] for x in c}), 3)                       # seed beda → kandidat beda
+        c = self._d(False).complete_n([{"role": "user", "content": "x"}], 2, max_tokens=4)
+        self.assertEqual([x["stats"]["fork"] for x in c], [False, False])        # engine tanpa fork: tidak dikirim
+        self.assertEqual([x["stats"]["seed"] for x in c], [None, None])          # tanpa seed: acak per kandidat
+
+    def test_engine_fork_is_opt_in(self):
+        mm = (Path(__file__).resolve().parents[1] / "engines/transformer/main.mm").read_text()
+        self.assertIn("if (fork_next && lcp_live == pids.size() && lcp_live > 1) lcp_live = pids.size() - 1;", mm)
+        self.assertIn("fork_next = false;", mm)                                  # direset tiap request
+        self.assertIn('eng.fork_next = [req[@"fork"] boolValue];', mm)
+
+
+from bihaba_serve.daemon import EngineDaemon as _RealEngineDaemon   # noqa: E402
+
+
 class _CardD:
     """EngineDaemon tiruan untuk tes kartu P5: mencatat argumen start + kwargs generasi."""
     fail = False
@@ -1539,6 +1582,8 @@ class _CardD:
 
     def close(self):
         self.closed = True
+
+    complete_n = _RealEngineDaemon.complete_n     # kelas asli (EngineDaemon modul ditukar selama tes kartu)
 
     def stream_tokens(self, messages, **kw):
         self.seen.append(kw)
@@ -1740,6 +1785,16 @@ class TestCardsAPI(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(self.pool.active.seen[-1]["cards"], {"coding": 0.7})
         self.assertEqual((js["bihaba_stats"]["cards"], js["bihaba_stats"]["card_mode"]), ({"coding": 0.7}, "runtime"))
+        st, js = call("POST", "/v1/chat/completions", {"model": f"{X}+coding", "n": 3, "seed": 5,
+                                                      "messages": [{"role": "user", "content": "a"}]})
+        self.assertEqual((st, len(js["choices"]), [c["index"] for c in js["choices"]]), (200, 3, [0, 1, 2]))
+        self.assertEqual([k.get("seed") for k in self.pool.active.seen[-3:]], [5, 6, 7])
+        self.assertEqual([k.get("fork") for k in self.pool.active.seen[-3:]], [False, True, True])
+        self.assertEqual((js["bihaba_stats"]["n"], len(js["bihaba_stats"]["candidates"])), (3, 3))
+        self.assertEqual(js["usage"]["completion_tokens"], 3)
+        for bad in ({"n": 9}, {"n": 2, "stream": True}, {"best_of_check": "python"}):
+            st, _ = call("POST", "/v1/chat/completions", dict(bad, messages=[{"role": "user", "content": "a"}]))
+            self.assertEqual(st, 400, bad)
         st, js = call("POST", "/v1/cards/merge", {"name": "coding", "alpha": 1})
         self.assertEqual(st, 200)
         st, js = call("GET", "/v1/models")

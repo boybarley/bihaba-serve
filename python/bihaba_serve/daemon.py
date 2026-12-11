@@ -273,6 +273,8 @@ class EngineDaemon:
         self.max_seq = int(meta.get("max_seq", max_seq))
         self.can_cancel = bool(meta.get("cancel", False))   # engine lama tanpa handler SIGUSR1 → jangan kirim sinyal
         self.can_yield = bool(meta.get("yield", False))     # SIGUSR2: berhenti + simpan state (preemption antar giliran)
+        self.can_fork = bool(meta.get("fork", False))       # P6: best-of-k memakai ulang KV prompt
+        self.step_ms = list(meta.get("step_ms") or [])      # biaya langkah decode M = 1, 2, 4, 8 (dasar keputusan batch)
         self.preempt = None                                 # kait dari ModelPool.session: .should() / .pause() → bool
         self._im_end = self.tok.token_id("<|im_end|>")
 
@@ -351,6 +353,7 @@ class EngineDaemon:
         audio: str | None = None,
         audio_pad_id: int | None = None,
         cards: dict | None = None,
+        fork: bool = False,
     ):
         # Sesuaikan max_tokens dengan sisa konteks (seperti API OpenAI): percakapan panjang tidak gagal hanya
         # karena max_tokens default terlalu besar. Gagal hanya bila prompt sendiri tidak muat.
@@ -392,6 +395,8 @@ class EngineDaemon:
             payload["snap_end"] = True   # engine qwen35: simpan state akhir giliran ke LRU checkpoint (engine lain mengabaikan)
         if cards:
             payload["cards"] = {str(k): float(v) for k, v in cards.items()}   # kartu aktif + alpha (engine transformer)
+        if fork and getattr(self, "can_fork", False):
+            payload["fork"] = True   # P6: kandidat best-of-k ke-2.. — engine memakai ulang KV prompt (proses ulang 1 token)
 
         stop_seqs = [s for s in (stop or []) if s]
         # Preemption: hanya bila hasilnya tidak bergantung pada titik sela — tanpa seed (determinisme), tanpa gambar/audio
@@ -539,6 +544,27 @@ class EngineDaemon:
         _, tail = format_messages(messages[len(s["key"]):], template=self.tok.template,
                                   enable_thinking=self.enable_thinking, vision=s.get("vision", False))
         return s["ids"] + self.tok.encode_raw("\n" + tail), s["prefix_len"], k
+
+    def complete_n(self, messages: list[dict], n: int, **kwargs) -> list[dict]:
+        """P6 best-of-k: n kandidat untuk satu prompt — berurutan, kandidat ke-2.. memakai ulang KV prompt ('fork').
+        Seed: request ber-seed s → s, s+1, … (bisa diulang); tanpa seed → acak per kandidat. Kembali: list
+        {"text", "stats"} atau {"error"} (berhenti di kandidat pertama yang gagal). Server TIDAK menjalankan kode
+        kandidat (kesepakatan best_of_check): pemilihan/pengecekan di klien atau proses ber-sandbox di luar server."""
+        out = []
+        seed = kwargs.pop("seed", None)
+        for i in range(n):
+            kw = dict(kwargs, seed=(int(seed) + i) if seed is not None else None, fork=i > 0)
+            parts, st = [], {}
+            for ev in self.stream_tokens(messages, **kw):
+                if "delta" in ev:
+                    parts.append(ev["delta"])
+                elif "error" in ev:
+                    out.append({"error": ev["error"]})
+                    return out
+                elif "stats" in ev:
+                    st = ev["stats"]
+            out.append({"text": "".join(parts), "stats": st})
+        return out
 
     def stream_tokens(self, messages: list[dict], **kwargs):
         chatml = self.tok.template != "llama3" and self._im_end is not None
