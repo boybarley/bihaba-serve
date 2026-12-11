@@ -562,6 +562,42 @@ class TestPreemptDaemon(unittest.TestCase):
         self.assertEqual(pool.gate.snapshot()["preempted"], 1)
 
 
+class TestPartialBudget(unittest.TestCase):
+    """STT live: partial dijarangkan hanya selama engine chat sibuk (cek_beban: 1 pembicara = chat lain −20%)."""
+
+    def test_interval_follows_engine_busy_and_cost(self):
+        from bihaba_serve import live as L
+        busy = [False]
+        s = object.__new__(L.LiveSession)
+        s.engine_busy, s.partial_cost = (lambda: busy[0]), 0.0
+        self.assertEqual(s._partial_every(), L.PARTIAL_EVERY)          # belum ada biaya terukur
+        s.partial_cost = 0.3
+        self.assertEqual(s._partial_every(), L.PARTIAL_EVERY)          # engine kosong: tetap 0,8 s
+        busy[0] = True
+        self.assertAlmostEqual(s._partial_every(), 0.3 / L.PARTIAL_BUDGET)   # sibuk: ±10% waktu GPU → 3 s
+        s.partial_cost = 0.05
+        self.assertEqual(s._partial_every(), L.PARTIAL_EVERY)          # partial murah: tidak perlu dijarangkan
+        s.engine_busy = None
+        s.partial_cost = 0.3
+        self.assertEqual(s._partial_every(), L.PARTIAL_EVERY)          # tanpa kait (klien lama/tes): perilaku lama
+
+        def boom():
+            raise RuntimeError("x")
+        s.engine_busy = boom
+        self.assertEqual(s._partial_every(), L.PARTIAL_EVERY)          # kait error tidak mematikan STT
+
+    def test_gate_busy_and_wiring(self):
+        from bihaba_serve.gate import EngineGate
+        g = EngineGate()
+        self.assertFalse(g.busy)
+        with g.slot(client="A"):
+            self.assertTrue(g.busy)
+        self.assertFalse(g.busy)
+        root = Path(__file__).resolve().parents[1] / "python/bihaba_serve"
+        self.assertIn("gate.busy", (root / "server.py").read_text())    # /v1/audio/live
+        self.assertIn("gate.busy", (root / "voice.py").read_text())     # asisten suara
+
+
 class TestPreemptGate(unittest.TestCase):
     def test_voice_preempts_and_chat_resumes_first(self):
         import time as _t

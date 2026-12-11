@@ -26,6 +26,7 @@ import base64
 import hashlib
 import json
 import math
+import os
 import queue
 import struct
 import tempfile
@@ -40,6 +41,11 @@ FRAME = 320                 # 20 ms
 LIVE_MAX = 12.0             # detik per segmen live sebelum dipotong paksa (start: "max_segment_s"); 20 s terlalu
                             # lama untuk teks live bila pembicara tidak berhenti (uji: final pertama +2.1–3.2 s)
 PARTIAL_EVERY = 0.8         # detik antar teks sementara (strategy "stream")
+# 1.8.6.dev2: anggaran GPU untuk partial selama engine chat sibuk (cek_beban, M1 Max, Bihaba MoE: satu pembicara
+# menurunkan decode chat pengguna lain 20% — partial ±300 ms GPU tiap 0,8 s ≈ 27% waktu GPU). Saat chat berjalan, jarak
+# antar partial = max(PARTIAL_EVERY, biaya partial terakhir / PARTIAL_BUDGET). Final, VAD dan barge-in tidak berubah;
+# hanya teks berjalan di layar yang lebih jarang diperbarui ketika ada chat. Engine kosong → tetap tiap 0,8 s.
+PARTIAL_BUDGET = float(os.environ.get("BIHABA_PARTIAL_BUDGET", "0.10"))
 MAX_MSG = 4 * 1024 * 1024   # batas satu pesan WebSocket
 
 
@@ -152,8 +158,10 @@ def _vad_energy(pcm: array.array, f0: int) -> float:
 
 
 class LiveSession:
-    def __init__(self, ws: WsConn, asr, opts: dict):
+    def __init__(self, ws: WsConn, asr, opts: dict, engine_busy=None):
         self.ws, self.asr = ws, asr
+        self.engine_busy = engine_busy      # callable → engine chat sedang dipakai? (anggaran partial)
+        self.partial_cost = 0.0             # detik transkripsi partial terakhir
         self.language = opts.get("language") or None
         self.context = opts.get("prompt") or None
         self.strategy = "stream" if opts.get("strategy") == "stream" else "segment"
@@ -209,6 +217,8 @@ class LiveSession:
                 ts = time.monotonic()
                 r = self._transcribe(pcm, prefix, lang if prefix else None)
                 ms = round((time.monotonic() - ts) * 1000)
+                if kind == "partial":
+                    self.partial_cost = ms / 1000.0
                 st = r.get("stats") or {}
                 brk = {"enc_ms": st.get("audio_ms"), "prefill_ms": st.get("prefill_ms"), "decode_ms": st.get("ms"),
                        "tokens": st.get("tokens")}   # rincian dari engine: encoder+mel, prefill, decode
@@ -291,11 +301,23 @@ class LiveSession:
                     self.speech_start, self.voiced = cut, 15
             self.pos += FRAME
         if (self.strategy == "stream" and self.speech_start is not None and not self.busy.is_set()
-                and self.jobs.empty() and time.monotonic() - self.last_partial >= PARTIAL_EVERY
+                and self.jobs.empty() and time.monotonic() - self.last_partial >= self._partial_every()
                 and end_abs - self.speech_start >= SAMPLE_RATE):
             self.last_partial = time.monotonic()
             pcm = self.buf[self.speech_start - self.base:]
             self.jobs.put(("partial", self.seg_id, pcm, 0.0, 0.0))
+
+    def _partial_every(self) -> float:
+        """Jarak antar partial: PARTIAL_EVERY, atau lebih jarang selama engine chat sibuk (anggaran GPU)."""
+        if self.engine_busy is None or PARTIAL_BUDGET <= 0 or not self.partial_cost:
+            return PARTIAL_EVERY
+        try:
+            busy = self.engine_busy()
+        except Exception:
+            busy = False
+        if not busy:
+            return PARTIAL_EVERY
+        return max(PARTIAL_EVERY, self.partial_cost / PARTIAL_BUDGET)
 
     def finish(self, send_end: bool = True) -> None:
         if self.speech_start is not None:
@@ -307,7 +329,7 @@ class LiveSession:
             self.ws.send_json({"type": "end", "text": " ".join(self.finals)})
 
 
-def serve_live(ws: WsConn, asr) -> None:
+def serve_live(ws: WsConn, asr, engine_busy=None) -> None:
     """Loop satu koneksi: pesan teks = kontrol, biner = audio."""
     sess = None
     asr.users = getattr(asr, "users", 0) + 1   # selama sesi terbuka, slot STT tidak dilepas pemantau idle
@@ -322,7 +344,7 @@ def serve_live(ws: WsConn, asr) -> None:
                     continue
                 t = msg.get("type")
                 if t == "start" and sess is None:
-                    sess = LiveSession(ws, asr, msg)
+                    sess = LiveSession(ws, asr, msg, engine_busy)
                     ws.send_json({"type": "ready", "model": asr.info.name, "sample_rate": SAMPLE_RATE,
                                   "strategy": sess.strategy})
                 elif t == "stop":
@@ -335,7 +357,7 @@ def serve_live(ws: WsConn, asr) -> None:
                     return
             elif op == 2:
                 if sess is None:   # audio tanpa "start": pakai default
-                    sess = LiveSession(ws, asr, {})
+                    sess = LiveSession(ws, asr, {}, engine_busy)
                     ws.send_json({"type": "ready", "model": asr.info.name, "sample_rate": SAMPLE_RATE,
                                   "strategy": sess.strategy})
                 sess.feed(data)

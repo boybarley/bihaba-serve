@@ -1,6 +1,23 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Live speech-to-text no longer slows down other users' chat (GPU budget for captions)
+- **Measured** with the new `scripts/cek_beban.py` on Bihaba MoE, chat decode tok/s next to each load:
+
+  | Load | Chat decode |
+  |---|---|
+  | One person speaking (live STT) | **80%** |
+  | One person listening (TTS, realtime) | 101% |
+  | TTS nonstop (upper bound) | 59% |
+
+  With the threshold set before measuring (above 15% is a priority), live STT was the problem: one live caption costs about 300 ms of GPU and ran every 0.8 s, about 27% of the GPU.
+- **While the chat engine is in use** (`gate.busy`), the time between captions is now the larger of 0.8 s and the last caption's cost divided by `BIHABA_PARTIAL_BUDGET` (default 0.10). A 300 ms caption then runs about every 3 s. When the chat engine is idle, nothing changes.
+- **Unchanged:** final transcripts and their accuracy and latency, voice detection, and barge-in, which uses voice detection, not captions. Only the live caption text refreshes less often while someone else is chatting. This applies to `/v1/audio/live` and to the voice assistant, including its own answer.
+- **Offline tests:**
+  - caption spacing when idle, when busy, with a cheap caption, without the hook, and when the hook fails;
+  - `gate.busy`;
+  - the wiring in the server and the assistant.
+
 ### `BIHABA_MMA_MIN_M4` to measure 2–3-row verification through the MMA kernel (test only)
 - 3-row verification is the most expensive step per token (dense FFN 2.54× a decode step at M=3, 1.41× at M=2). llama.cpp PR #29869 (Oct 2026) moved 2–16-row Metal mat-muls to 8×8 simdgroup MMA, because mat-vec cost grows with every row; on an M3 Ultra MMA won from 3 rows for Q4_K and from 2 for most types. Our `qmm_*_mma8` already handles any M ≤ 8 (rows past M are zero-filled), but only from M=4.
 - `BIHABA_MMA_MIN_M4=2|3` lowers that threshold for 4/2-bit so the `n2=`/`n3=` cost lines can be compared on an M1 Max. The default stays 4. With it set, M=2..3 verification is no longer bit-identical to M=1 decode, as M≥4 already is.

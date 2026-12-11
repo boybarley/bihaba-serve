@@ -224,6 +224,11 @@ class EngineGate:
             self._cv.notify_all()
 
     @property
+    def busy(self) -> bool:
+        """Engine chat sedang dipegang (tanpa kunci: cukup untuk keputusan heuristik seperti anggaran partial STT)."""
+        return self._holder is not None
+
+    @property
     def queued(self) -> int:
         return len(self._q)
 

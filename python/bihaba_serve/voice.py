@@ -295,7 +295,8 @@ def serve_assistant(ws: WsConn, asr, tts, pool) -> None:
         if asr is not None:
             o = dict(opts)
             o.setdefault("silence_ms", 600)
-            live = LiveSession(ws, asr, o)
+            gate = getattr(pool, "gate", None)
+            live = LiveSession(ws, asr, o, (lambda: gate.busy) if gate is not None else None)
             live.on_final, live.on_speech = asst.on_final, asst.on_speech
         ws.send_json({"type": "ready", "stt": asr.info.name if asr is not None else None, "tts": tts.name,
                       "sample_rate": tts.backend.sample_rate, "stt_sample_rate": SAMPLE_RATE,

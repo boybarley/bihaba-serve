@@ -214,7 +214,8 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 from .voice import serve_assistant
                 serve_assistant(WsConn(self.rfile, self.wfile), asr, tts, pool)
             else:
-                serve_live(WsConn(self.rfile, self.wfile), asr)
+                gate = getattr(pool, "gate", None)
+                serve_live(WsConn(self.rfile, self.wfile), asr, (lambda: gate.busy) if gate is not None else None)
 
         def _do_GET(self):
             if self.path.split("?", 1)[0] == "/v1/audio/live":
