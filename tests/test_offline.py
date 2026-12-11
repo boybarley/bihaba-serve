@@ -1490,7 +1490,8 @@ class TestCardsAPI(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self._env = os.environ.get("BIHABA_CACHE_DIR")
         os.environ["BIHABA_CACHE_DIR"] = self.td.name + "/cache"
-        root = self.root = Path(self.td.name) / "Bihaba-Modular-1-0.3B-preview-modular"
+        # resolve(): di macOS /var/folders → /private/var/folders; server me-resolve path kartu (pengaman symlink)
+        root = self.root = Path(self.td.name).resolve() / "Bihaba-Modular-1-0.3B-preview-modular"
         (root / "base").mkdir(parents=True)
         (root / "cards").mkdir()
         (root / "base" / "config.json").write_text(json.dumps({"model_type": "qwen3", "num_hidden_layers": 28,
@@ -1589,7 +1590,7 @@ class TestCardsAPI(unittest.TestCase):
         for bad in ("../coding", "/etc/passwd", "a/b", "", ".hidden", "x" * 65):
             with self.assertRaises(C.CardError, msg=bad):
                 C.bank_card(self.root / "cards", bad)
-        out = Path(self.td.name) / "luar"
+        out = Path(self.td.name).resolve() / "luar"
         out.mkdir()
         (out / "evil.safetensors").write_bytes((self.root / "cards" / "coding.safetensors").read_bytes())
         (self.root / "cards" / "evil.safetensors").symlink_to(out / "evil.safetensors")
