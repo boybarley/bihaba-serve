@@ -2478,15 +2478,25 @@ kernel void silu_mul_lora(device const half* g [[buffer(0)]], device const half*
                           uint2 ntg [[threads_per_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
 {
+    // half4: 128 thread × 5 iterasi untuk inter 2560 (versi sebelumnya 64 thread × 40 iterasi skalar berurutan — antrean
+    // latensi panjang di jalur kritis; silu_mul base memakai satu thread per elemen).
     const int m = int(tg.y);
     threadgroup half hs[LORA_MAX_INTER];
     const ulong off = ulong(m) * ulong(p.inter);
     const bool writer = tg.x == 0;
-    for (int i = int(tid); i < p.inter; i += int(ntg.x)) {   // ntg uint2: Metal menuntut lebar sama dengan tg
-        const float a = float(g[off + ulong(i)]);
-        const half h = half((a / (1.0f + exp(-a))) * float(u[off + ulong(i)]));   // sama persis dengan silu_mul
-        hs[i] = h;
-        if (writer) out[off + ulong(i)] = h;
+    const device half4* g4 = (const device half4*)(g + off);
+    const device half4* u4 = (const device half4*)(u + off);
+    device half4* o4 = (device half4*)(out + off);
+    threadgroup half4* hs4 = (threadgroup half4*)hs;
+    for (int i = int(tid); i < (p.inter >> 2); i += int(ntg.x)) {   // ntg uint2: Metal menuntut lebar sama dengan tg
+        const float4 a = float4(g4[i]), uu = float4(u4[i]);
+        half4 h;
+        h.x = half((a.x / (1.0f + exp(-a.x))) * uu.x);   // per komponen, rumus sama persis dengan silu_mul
+        h.y = half((a.y / (1.0f + exp(-a.y))) * uu.y);
+        h.z = half((a.z / (1.0f + exp(-a.z))) * uu.z);
+        h.w = half((a.w / (1.0f + exp(-a.w))) * uu.w);
+        hs4[i] = h;
+        if (writer) o4[i] = h;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int c = int(tg.x * nsg + sg);
@@ -2529,6 +2539,19 @@ template <int MM, bool ADD>
     for (int m = 0; m < MM; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
     const device ushort* w0 = W + ulong(row0) * ulong(K);
     const device ushort* w1 = W + ulong(r1) * ulong(K);
+    // t dan B sudah siap sejak dispatch sebelumnya → dimuat SEBELUM loop utama (latensinya tersembunyi di balik loop),
+    // satu lane per r bila Σrank ≤ 32; lebih dari itu → loop di epilog seperti biasa.
+    const bool fastR = le.R <= 32;
+    float tq[MM], bq0 = 0.0f, bq1 = 0.0f;
+    #pragma unroll
+    for (int m = 0; m < MM; ++m) tq[m] = 0.0f;
+    if (fastR && int(lane) < le.R) {
+        bq0 = B[ulong(row0) * ulong(le.R) + ulong(lane)];   // Bt: N × R
+        bq1 = B[ulong(r1) * ulong(le.R) + ulong(lane)];
+        #pragma unroll
+        for (int m = 0; m < MM; ++m)
+            if (m < M) tq[m] = t[ulong(m) * ulong(le.t_stride) + ulong(le.t_off) + ulong(lane)];
+    }
     for (int k = int(lane) * 8; k < K; k += 256) {
         const ushort4 a0 = *((const device ushort4*)(w0 + k)), a1 = *((const device ushort4*)(w0 + k + 4));
         const ushort4 b0 = *((const device ushort4*)(w1 + k)), b1 = *((const device ushort4*)(w1 + k + 4));
@@ -2546,14 +2569,18 @@ template <int MM, bool ADD>
     for (int m = 0; m < MM; ++m) {
         const float s0 = simd_sum(acc0[m]), s1 = simd_sum(acc1[m]);
         // epilog kartu: Σ_r t[m, t_off + r] · B[r, kolom] (lane membagi r)
-        device const float* tr = t + ulong(m) * ulong(le.t_stride) + ulong(le.t_off);
-        float l0 = 0.0f, l1 = 0.0f;
-        for (int r = int(lane); r < le.R; r += 32) {
-            const float tv = tr[r];
-            l0 += tv * B[ulong(row0) * ulong(le.R) + ulong(r)];   // Bt: N × R
-            l1 += tv * B[ulong(r1) * ulong(le.R) + ulong(r)];
+        float l0, l1;
+        if (fastR) { l0 = simd_sum(tq[m] * bq0); l1 = simd_sum(tq[m] * bq1); }
+        else {
+            device const float* tr = t + ulong(m) * ulong(le.t_stride) + ulong(le.t_off);
+            l0 = 0.0f; l1 = 0.0f;
+            for (int r = int(lane); r < le.R; r += 32) {
+                const float tv = tr[r];
+                l0 += tv * B[ulong(row0) * ulong(le.R) + ulong(r)];
+                l1 += tv * B[ulong(r1) * ulong(le.R) + ulong(r)];
+            }
+            l0 = simd_sum(l0); l1 = simd_sum(l1);
         }
-        l0 = simd_sum(l0); l1 = simd_sum(l1);
         if (lane == 0 && m < M) {
             device half* o = out + ulong(m) * ulong(N);
             if (ADD) { o[row0] = half(float(o[row0]) + s0 + l0); if (row0 + 1 < N) o[row0 + 1] = half(float(o[row0 + 1]) + s1 + l1); }

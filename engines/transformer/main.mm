@@ -1199,7 +1199,8 @@ struct TransformerEngine {
         [e setBuffer:b_dense_h offset:0 atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
         [e setBuffer:At offset:0 atIndex:4]; [e setBuffer:b_lora_t offset:0 atIndex:5];
         [e setBytes:lora_mult.data() length:lora_mult.size() * sizeof(float) atIndex:6];
-        [e dispatchThreadgroups:MTLSizeMake(NSUInteger((lora_rsum + 1) / 2), NSUInteger(M), 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        // 128 thread = 4 simdgroup = 4 kolom t per threadgroup (rank 16 → 4 threadgroup); silu half4 5 iterasi/thread
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger((lora_rsum + 3) / 4), NSUInteger(M), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     void enc_down_t(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> x, int K, id<MTLBuffer> At, int t_off) {
         LoraDownTParamsH p{M, K, lora_rsum, lora_rsum, lora_lt, t_off};
