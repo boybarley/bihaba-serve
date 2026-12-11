@@ -2475,14 +2475,14 @@ kernel void silu_mul_lora(device const half* g [[buffer(0)]], device const half*
                           device const float* At [[buffer(4)]], device float* t [[buffer(5)]],
                           constant float* mult [[buffer(6)]],
                           uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                          uint ntg [[threads_per_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],
+                          uint2 ntg [[threads_per_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
 {
     const int m = int(tg.y);
     threadgroup half hs[LORA_MAX_INTER];
     const ulong off = ulong(m) * ulong(p.inter);
     const bool writer = tg.x == 0;
-    for (int i = int(tid); i < p.inter; i += int(ntg)) {
+    for (int i = int(tid); i < p.inter; i += int(ntg.x)) {   // ntg uint2: Metal menuntut lebar sama dengan tg
         const float a = float(g[off + ulong(i)]);
         const half h = half((a / (1.0f + exp(-a))) * float(u[off + ulong(i)]));   // sama persis dengan silu_mul
         hs[i] = h;
