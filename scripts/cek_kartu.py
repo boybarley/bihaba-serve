@@ -35,6 +35,17 @@ def cut_at_stop(ids, stops):
     return out
 
 
+def find_margins(entry):
+    """top1_top2_margin per posisi greedy (golden v0.8.2+); cari di beberapa letak yang mungkin."""
+    for k in ("top1_top2_margin", "margins"):
+        v = entry.get(k)
+        if isinstance(v, list):
+            return v
+        if isinstance(entry.get("logits"), dict) and isinstance(entry["logits"].get(k), list):
+            return entry["logits"][k]
+    return None
+
+
 def compare(got, ref):
     n = 0
     while n < min(len(got), len(ref)) and got[n] == ref[n]:
@@ -47,6 +58,9 @@ def main():
     ap.add_argument("--modular", default="~/models/Bihaba-Modular-1-0.3B-preview-modular")
     ap.add_argument("--golden", default=None, help="folder golden (bawaan: <modular>/golden/golden-<kartu>)")
     ap.add_argument("--mode", default="base", choices=["base"])
+    ap.add_argument("--toleransi", type=float, default=0.35,
+                    help="beda token di posisi dengan selisih top1-top2 golden di bawah ini = nyaris seri (sah). "
+                         "Acuan: runtime vs merged milik trainer sendiri berselisih logit 0,25–0,31")
     a = ap.parse_args()
     root = Path(a.modular).expanduser()
     ok = True
@@ -98,7 +112,9 @@ def main():
         try:
             print(f"  ── spekulasi {'aktif (k≤7)' if spec else 'mati'}")
             for p in g["prompts"]:
-                ref = g["modes"][a.mode][p["id"]]["greedy"]
+                entry = g["modes"][a.mode][p["id"]]
+                ref = entry["greedy"]
+                margins = find_margins(entry)
                 raw, st = [], {}
                 for ev in d.stream_prompt_ids(list(p["ids"]), max_tokens=max_new, temperature=0.0, seed=0):
                     if ev.get("done"):
@@ -108,12 +124,20 @@ def main():
                 got_ids = cut_at_stop(raw, stops)[:max_new]
                 n = compare(got_ids, ref)
                 same = got_ids == ref
-                ok &= same
+                mg = margins[n] if (not same and margins and n < len(margins)) else None
+                near = mg is not None and mg < a.toleransi
+                ok &= same or near
                 tps = st.get("decode_tps") or st.get("tps")
-                line = (f"  {'✓' if same else '✗'} {p['id']:12} {n}/{len(ref)} token sama"
+                mark = "✓" if same else ("~" if near else "✗")
+                line = (f"  {mark} {p['id']:12} {n}/{len(ref)} token sama"
                         + (f", decode {tps:.0f} tok/s" if tps else ""))
                 if not same:
                     line += f" — beda di posisi {n}: kita {got_ids[n:n + 4]} vs golden {ref[n:n + 4]}"
+                    if mg is not None:
+                        line += (f"; selisih top1-top2 golden di sana {mg:.3f} "
+                                 + ("< toleransi → nyaris seri, sah" if near else "≥ toleransi → BUG, bukan pembulatan"))
+                    elif margins is None:
+                        line += "; golden tanpa top1_top2_margin (perlu golden v0.8.2+)"
                 print(line)
         finally:
             d.close()
