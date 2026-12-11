@@ -280,6 +280,9 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     "version": __version__,
                     "author": "Boy Barley — Bihaba (Team Pasai Aceh)",
                     "active_model": act.model_name if act else None,
+                    # varian lebur aktif → id modelnya ('X+kartu@merged'); None = base/runtime (UI menyinkronkan pilihan)
+                    "active_variant": (f"{act.model_name}+{'+'.join(n for n, _ in act.variant[1])}@merged"
+                                       if act and getattr(act, "variant", (None, ()))[1] else None),
                     "arch": act.arch if act else None,
                     "top_k": act.active_top_k if act else 0,
                     "max_seq": act.max_seq if act else 0,

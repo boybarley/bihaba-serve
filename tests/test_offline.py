@@ -1677,6 +1677,23 @@ class TestCardsAPI(unittest.TestCase):
         self.assertEqual((st, js["bihaba_stats"]["card_mode"]), (200, "merged"))
         self.assertNotIn("cards", self.pool.active.seen[-1])
 
+    def test_health_variant_and_console_contract(self):
+        import re as _re
+        X = self.root.name
+        self.pool.cards_merge("coding", 1.0)
+        act = self.pool.active
+        sv = (Path(__file__).resolve().parents[1] / "python/bihaba_serve/server.py").read_text()
+        self.assertIn('"active_variant"', sv)
+        self.assertEqual(f"{act.model_name}+{'+'.join(n for n, _ in act.variant[1])}@merged", f"{X}+coding@merged")
+        ui = (Path(__file__).resolve().parents[1] / "python/bihaba_serve/web/index.html").read_text()
+        # konsol: kartu dikirim lewat field 'cards', varian lebur tidak mengirim kartu, polling tidak membalik alias
+        for frag in ("body.cards = rc", "isMergedSel()", "health.active_variant", '"/v1/cards/merge"', "/v1/cards/unmerge"):
+            self.assertIn(frag, ui)
+        ids = _re.search(r"\n  id: \{(.*?)\n  \},?\n  en: \{(.*?)\n  \}", ui, _re.S)
+        keys = lambda body: set(_re.findall(r'"((?:crd|sec\.cards|chip\.merged)[\w.]*)":', body))   # noqa: E731
+        self.assertTrue(keys(ids.group(1)))
+        self.assertEqual(keys(ids.group(1)), keys(ids.group(2)))              # teks kartu ada di kedua bahasa
+
     def test_network_card_changes_need_api_key(self):
         sv = (Path(__file__).resolve().parents[1] / "python/bihaba_serve/server.py").read_text()
         self.assertIn('if not api_key and host not in ("127.0.0.1", "localhost", "::1"):', sv)

@@ -1,6 +1,24 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Bihaba Modular cards, step 5 (P5b): web console
+- **CARDS section** in the right panel, shown only when the active model has a bank.
+  - Per card: on/off for the next messages, α slider 0–2 (number field up to 4), rank/layer/module/size info, and a badge (on / off / merged α / wrong base).
+  - Buttons: load / unload / merge α.
+  - Card choices are remembered in the browser. The card chip on each reply shows the cards and the mode.
+- **A/B:** the last user message is answered twice, base and the enabled cards, with seed 42 and the same sampling, one after the other so tok/s readings do not interfere. Results show in two columns (one column on mobile).
+- **Performance panel:** last decode tok/s per mode (base / card / merged).
+- **Merged variant in the console:** controls lock, the note explains why, and an "unmerge" button appears.
+  - `/health` now reports `active_variant`. Polling no longer flips the model choice `X+coding` or `X+coding@merged` back to the base; before, that would have reinstalled the base engine on the next request.
+  - The model list marks aliases (🃏 card / merged).
+- **Visible limits:** α range, runtime overhead ±18%, merged = one card at base speed, cards only from the server's card folder.
+- **Card upload from the browser is deliberately left out.** It would write files on the server from the network. Copy cards into `--cards-dir` and press load.
+- Checked with a fake server in headless Chromium:
+  - the cards field is sent (`{"coding": 0.7}`);
+  - A/B runs;
+  - merge → `@merged` choice survives several health polls → unmerge returns to base;
+  - 0 JS errors.
+
 ### Bihaba Modular cards, step 5 (P5a): API
 - **Modular package detected as one model.** `<root>/base/config.json` + `<root>/cards/meta.json` gives name = package folder, engine = base, bank = `cards/`. `scan_models_dir` finds it too. A normal model with `<model>/cards/meta.json` also gets a bank.
 - **Cards per request, without reloading the engine:**

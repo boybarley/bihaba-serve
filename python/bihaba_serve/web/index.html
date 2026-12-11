@@ -155,6 +155,42 @@ canvas{width:100%;height:56px;display:block}
 .svc button{background:none;border:1px solid var(--line2);border-radius:6px;color:var(--dim);font:11px var(--mono);padding:2px 8px}
 .svc button:hover{border-color:var(--amber);color:var(--ink)}
 .svc button:disabled{opacity:.4;cursor:default}
+/* rak kartu Bihaba Modular */
+.crd{padding:8px 0;border-bottom:1px solid var(--line)}
+.crd:last-child{border-bottom:0}
+.crd .hd{display:flex;align-items:center;gap:8px;font:12px var(--mono)}
+.crd .hd input[type=checkbox]{accent-color:var(--cyan);width:15px;height:15px;margin:0}
+.crd .nm{color:var(--ink);font-weight:600;letter-spacing:.04em}
+.crd .mt{color:var(--mute);font:11px var(--mono);margin:2px 0 4px 23px}
+.crd .bd{font:10px var(--mono);padding:1px 6px;border-radius:5px;border:1px solid var(--line2);color:var(--dim);margin-left:auto}
+.crd .bd.on{color:var(--cyan);border-color:#1d5a4f}
+.crd .bd.lb{color:var(--amber);border-color:#6b4c10}
+.crd .bd.bad{color:var(--red);border-color:#5a1d1d}
+.crd .slider{margin-left:23px}
+.crd .acts{display:flex;gap:6px;margin:6px 0 0 23px}
+.crd .acts button,.crdbar button{background:none;border:1px solid var(--line2);border-radius:6px;color:var(--dim);font:11px var(--mono);padding:2px 8px}
+.crd .acts button:hover,.crdbar button:hover{border-color:var(--amber);color:var(--ink)}
+.crd .acts button:disabled,.crdbar button:disabled{opacity:.4;cursor:default}
+.crd.off .slider{opacity:.45}
+.crdbar{display:flex;gap:6px;margin-top:8px}
+.crdbar button{flex:1;padding:5px}
+.crdnote{font:11px var(--mono);color:var(--mute);margin-top:8px;line-height:1.5}
+.crdperf{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px}
+.crdperf div{border:1px solid var(--line);border-radius:8px;padding:5px 6px;text-align:center;font:10px var(--mono);color:var(--mute)}
+.crdperf b{display:block;font:600 14px var(--mono);color:var(--ink)}
+.crdperf .lb b{color:var(--amber)} .crdperf .rt b{color:var(--cyan)}
+dialog.ab{border:1px solid var(--line2);border-radius:14px;background:var(--panel);color:var(--ink);padding:0;width:min(1100px,94vw);max-height:88vh}
+dialog.ab::backdrop{background:#000a}
+dialog.ab header{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line);font:12px var(--mono);color:var(--dim)}
+dialog.ab header b{color:var(--ink)} dialog.ab header button{margin-left:auto}
+dialog.ab .q{padding:8px 14px;font-size:13px;color:var(--dim);border-bottom:1px solid var(--line);white-space:pre-wrap}
+dialog.ab .cols{display:grid;grid-template-columns:1fr 1fr;gap:0;max-height:66vh;overflow:auto}
+dialog.ab .col{padding:10px 14px;min-width:0}
+dialog.ab .col+.col{border-left:1px solid var(--line)}
+dialog.ab .col h4{margin:0 0 6px;font:600 11px var(--mono);letter-spacing:.1em;color:var(--dim)}
+dialog.ab .col h4 span{color:var(--cyan)}
+dialog.ab .bubble{font-size:13.5px}
+@media (max-width:760px){dialog.ab .cols{grid-template-columns:1fr} dialog.ab .col+.col{border-left:0;border-top:1px solid var(--line)}}
 .svcsel{width:auto;max-width:150px;padding:2px 4px!important;font:11px var(--mono)!important}
 .memline{font:11px var(--mono);color:var(--mute);margin-top:6px}
 /* ── mode server ──────────────────────── */
@@ -277,6 +313,22 @@ body.srv .app{grid-template-columns:1fr 320px}
       </div>
     </section>
 
+    <section class="sec" id="crdSec" hidden>
+      <h3><span data-i18n="sec.cards">KARTU</span> <span id="crdHint"></span></h3>
+      <div class="in">
+        <div id="crdList"></div>
+        <div class="crdbar"><button id="crdAB" data-i18n="crd.ab" data-i18n-title="crd.abT">⇆ A/B</button><button id="crdUnmerge" data-i18n="crd.unmerge" hidden>lepas lebur</button></div>
+        <div class="crdperf" id="crdPerf"></div>
+        <div class="crdnote" id="crdNote"></div>
+      </div>
+    </section>
+
+    <dialog class="ab" id="abDlg">
+      <header><b>A/B</b><span id="abInfo"></span><button class="iconbtn" id="abClose">✕</button></header>
+      <div class="q" id="abQ"></div>
+      <div class="cols"><div class="col"><h4 id="abHA"></h4><div class="bubble" id="abA"></div></div><div class="col"><h4 id="abHB"></h4><div class="bubble" id="abB"></div></div></div>
+    </dialog>
+
     <section class="sec">
       <h3>SYSTEM PROMPT</h3>
       <div class="in">
@@ -357,6 +409,15 @@ const I18N = {
     "conn.re": "Sambungkan ulang", "conn.ok": "Terhubung", "conn.fail": "Masih gagal terhubung",
     "p.temperature": "Temperature", "p.top_p": "Top-p", "p.top_k": "Top-k", "p.min_p": "Min-p",
     "p.repetition_penalty": "Repetition penalty (1 = mati)", "p.max_tokens": "Maks token balasan",
+    "sec.cards": "KARTU", "crd.ab": "⇆ A/B", "crd.abT": "Pesan terakhir dijawab dua kali: base vs kartu yang menyala (seed sama)",
+    "crd.unmerge": "lepas lebur", "crd.on": "aktif", "crd.off": "mati", "crd.merged": "lebur α{a}", "crd.badBase": "base beda",
+    "crd.load": "muat", "crd.unload": "lepas", "crd.merge": "lebur", "crd.working": "…",
+    "crd.meta": "r{r} · L{l} · {m} modul · {b}", "crd.note": "α 0–4 (slider 0–2). Kartu runtime: bongkar pasang per pesan, decode ±18% lebih lambat. Lebur: kecepatan base, satu kartu, varian terpisah (base tidak diubah). Kartu hanya dimuat dari folder kartu server.",
+    "crd.noteMerged": "Varian lebur aktif ({m}): kartu sudah di bobot, tidak bisa dibongkar pasang. Pilih model base untuk kembali.",
+    "crd.pBase": "base", "crd.pRt": "kartu", "crd.pLb": "lebur", "crd.perfT": "tok/s decode terakhir per mode",
+    "crd.done": "{c}: {a}", "crd.fail": "kartu {c}: {e}", "crd.mergedT": "{c} dilebur (α {a}) → {m}", "crd.unmerged": "lebur dilepas, kembali ke base",
+    "crd.abNone": "Belum ada pesan untuk dibandingkan", "crd.abNoCard": "Nyalakan minimal satu kartu dulu", "crd.abRun": "menjawab dua kali…",
+    "crd.abA": "A · BASE", "crd.abB": "B · KARTU", "chip.merged": "lebur",
     "p.seed": "seed tetap (hasil bisa diulang)", "p.reset": "Reset default", "p.greedy": "Greedy (paling cepat)",
     "p.greedyT": "Temperature 0: output deterministik, spekulasi maksimal",
     "msg.you": "KAU", "msg.edit": "sunting", "msg.copy": "salin", "msg.regen": "ulang", "msg.copied": "Disalin", "msg.codeCopied": "Kode disalin",
@@ -424,6 +485,15 @@ const I18N = {
     "conn.re": "Reconnect", "conn.ok": "Connected", "conn.fail": "Still cannot connect",
     "p.temperature": "Temperature", "p.top_p": "Top-p", "p.top_k": "Top-k", "p.min_p": "Min-p",
     "p.repetition_penalty": "Repetition penalty (1 = off)", "p.max_tokens": "Max reply tokens",
+    "sec.cards": "CARDS", "crd.ab": "⇆ A/B", "crd.abT": "Answer the last message twice: base vs the enabled cards (same seed)",
+    "crd.unmerge": "unmerge", "crd.on": "on", "crd.off": "off", "crd.merged": "merged α{a}", "crd.badBase": "wrong base",
+    "crd.load": "load", "crd.unload": "unload", "crd.merge": "merge", "crd.working": "…",
+    "crd.meta": "r{r} · L{l} · {m} mod · {b}", "crd.note": "α 0–4 (slider 0–2). Runtime cards: switched per message, decode ±18% slower. Merge: base speed, one card, a separate variant (the base is never changed). Cards load only from the server's card folder.",
+    "crd.noteMerged": "Merged variant active ({m}): the card is in the weights and cannot be switched. Pick the base model to go back.",
+    "crd.pBase": "base", "crd.pRt": "card", "crd.pLb": "merged", "crd.perfT": "last decode tok/s per mode",
+    "crd.done": "{c}: {a}", "crd.fail": "card {c}: {e}", "crd.mergedT": "{c} merged (α {a}) → {m}", "crd.unmerged": "merge dropped, back to base",
+    "crd.abNone": "No message to compare yet", "crd.abNoCard": "Enable at least one card first", "crd.abRun": "answering twice…",
+    "crd.abA": "A · BASE", "crd.abB": "B · CARDS", "chip.merged": "merged",
     "p.seed": "fixed seed (repeatable output)", "p.reset": "Reset defaults", "p.greedy": "Greedy (fastest)",
     "p.greedyT": "Temperature 0: deterministic output, maximum speculation",
     "msg.you": "YOU", "msg.edit": "edit", "msg.copy": "copy", "msg.regen": "retry", "msg.copied": "Copied", "msg.codeCopied": "Code copied",
@@ -585,11 +655,16 @@ async function refreshHealth() {
     $("mic").hidden = $("micLang").hidden = !health.asr_model;
     $("asst").hidden = !(health.asr_model && health.tts_model);
     $("ttsAuto").hidden = $("ttsVoice").hidden = !health.tts_model;
-    const sel = $("model");
-    if (health.active_model && sel.value !== health.active_model && !busy && document.activeElement !== sel) {
-      if (![...sel.options].some((o) => o.value === health.active_model)) sel.add(new Option(health.active_model, health.active_model));
-      sel.value = health.active_model;
+    const sel = $("model"), eff = health.active_variant || health.active_model;
+    // Alias kartu ('X+coding') memakai engine yang sama dengan base → jangan dibalik ke base; sinkronkan hanya bila
+    // base-nya beda atau status lebur beda.
+    const selBase = (sel.value || "").replace(/@merged$/i, "").split("+")[0].toLowerCase();
+    const drift = selBase !== String(health.active_model || "").toLowerCase() || /@merged$/i.test(sel.value || "") !== !!health.active_variant;
+    if (eff && drift && !busy && document.activeElement !== sel) {
+      if (![...sel.options].some((o) => o.value === eff)) sel.add(new Option(eff, eff));
+      sel.value = eff;
     }
+    if (eff !== crd.model) refreshCards();
   } catch (e) {
     setStatus("err", t("st.down"));
   }
@@ -601,7 +676,7 @@ async function loadModels() {
     const j = await api("/v1/models");
     sel.innerHTML = "";
     modelVision = {};
-    for (const m of j.data || []) { if (m.task === "transcription") continue; modelVision[m.id] = !!m.vision; sel.add(new Option(`${m.id}  · ${m.arch || m.engine || ""}${m.vision ? " · 👁" : ""}`, m.id)); }
+    for (const m of j.data || []) { if (m.task === "transcription") continue; modelVision[m.id] = !!(m.vision ?? modelVision[m.parent]); sel.add(new Option(`${m.id}  · ${m.mode ? "🃏 " + (m.mode === "merged" ? t("crd.pLb") : t("crd.pRt")) : (m.arch || m.engine || "")}${m.vision ? " · 👁" : ""}`, m.id)); }
     if (!sel.options.length && health?.active_model) sel.add(new Option(health.active_model, health.active_model));
     if (health?.active_model) sel.value = health.active_model;
     if ((j.data || []).length <= 1) sel.title = t("model.many");
@@ -640,6 +715,7 @@ function statChips(st, ttft) {
   if (st.prefill_ms != null) c.push(`<span class="chip">prefill ${fmtMs(st.prefill_ms)}</span>`);
   if (st.tok_per_step) c.push(`<span class="chip c"><b>${st.tok_per_step}</b> ${t("chip.step")}</span>`);
   if (st.reused) c.push(`<span class="chip">reuse ${st.reused} tok</span>`);
+  if (st.cards) c.push(`<span class="chip c">🃏 <b>${esc(Object.entries(st.cards).map(([k, v]) => v === 1 ? k : k + " α" + v).join(" + "))}</b>${st.card_mode === "merged" ? " · " + t("chip.merged") : ""}</span>`);
   if (st.model) c.push(`<span class="chip">${esc(st.model)}</span>`);
   return `<div class="meta">${c.join("")}</div>`;
 }
@@ -788,6 +864,7 @@ async function generate() {
       repetition_penalty: params.repetition_penalty, max_tokens: params.max_tokens,
     };
     if (params.fixed_seed) body.seed = 42;
+    const rc = reqCards(); if (rc) body.cards = rc;
     const { base } = conn();
     const r = await fetch(base + "/v1/chat/completions", { method: "POST", headers: headers(true), body: JSON.stringify(body), signal: controller.signal });
     if (!r.ok || !r.body) {
@@ -823,7 +900,7 @@ async function generate() {
     saveChats(); setBusy(false); controller = null;
     el.replaceWith(msgEl(bot, c.messages.length - 1));
     log.scrollTop = log.scrollHeight;
-    renderSide(); updateTelemetry(stats, ttft); refreshHealth();
+    renderSide(); updateTelemetry(stats, ttft); notePerf(stats); refreshHealth();
   }
 }
 let pendingImgs = [];   // data URL gambar yang akan dikirim bersama pesan berikutnya
@@ -1180,6 +1257,123 @@ $("ttsVoice").onchange = () => store.set("ttsVoice", $("ttsVoice").value);
 const fmtGB = (b) => b ? (b / 2 ** 30).toFixed(1) + " GB" : "—";
 const fmtDur = (sec) => sec == null ? "—" : sec < 90 ? Math.round(sec) + t("up.s") : sec < 5400 ? Math.round(sec / 60) + t("up.m") : (sec / 3600).toFixed(1) + t("up.h");
 let svcBusy = false;
+// ───────────────────────── kartu Bihaba Modular (/v1/cards) ─────────────────────────
+// Rak: tiap kartu bank → nyala/mati + α untuk pesan berikutnya (field 'cards'), muat/lepas/lebur (admin). A/B: pesan
+// terakhir dijawab base vs kartu (seed & sampling sama). Panel performa: tok/s decode terakhir per mode.
+const crd = { model: undefined, data: [], merged: {}, busy: false, sel: store.get("cards", {}), perf: store.get("cardPerf", {}) };
+const isMergedSel = () => /@merged$/i.test($("model").value || "") || !!health?.active_variant;
+function reqCards() {
+  if (!crd.data.length || isMergedSel()) return null;
+  const out = {};
+  for (const c of crd.data) { const s = crd.sel[c.id]; if (c.loaded && s?.on && Number(s.a) > 0) out[c.id] = Number(s.a); }
+  return Object.keys(out).length ? out : null;
+}
+function notePerf(st) {
+  if (!st?.tps) return;
+  const k = st.card_mode === "merged" ? "lb" : st.card_mode === "runtime" ? "rt" : "base";
+  crd.perf[k] = st.tps; store.set("cardPerf", crd.perf); renderCardPerf();
+}
+function renderCardPerf() {
+  const p = crd.perf, cell = (k, cls, lbl) => `<div class="${cls}" title="${t("crd.perfT")}"><b>${p[k] ?? "—"}</b>${lbl}</div>`;
+  $("crdPerf").innerHTML = cell("base", "", t("crd.pBase")) + cell("rt", "rt", t("crd.pRt")) + cell("lb", "lb", t("crd.pLb"));
+}
+async function refreshCards() {
+  if (crd.busy || $("crdList").contains(document.activeElement)) return;
+  crd.model = health?.active_variant || health?.active_model;
+  let j;
+  try { j = await api("/v1/cards"); } catch (_) { $("crdSec").hidden = true; crd.data = []; return; }
+  crd.data = j.data || []; crd.merged = j.merged || {};
+  $("crdSec").hidden = !crd.data.length;
+  const box = $("crdList"); box.innerHTML = "";
+  const merged = isMergedSel();
+  for (const c of crd.data) {
+    const s = crd.sel[c.id] || (crd.sel[c.id] = { on: false, a: 1 });
+    const el = document.createElement("div"); el.className = "crd" + (s.on && c.loaded && !merged ? "" : " off"); el.dataset.card = c.id;
+    const badge = !c.base_ok ? `<span class="bd bad" title="${esc((c.warnings || []).join("; "))}">${t("crd.badBase")}</span>`
+      : c.merged_alpha != null ? `<span class="bd lb">${t("crd.merged", { a: c.merged_alpha })}</span>`
+      : `<span class="bd${s.on && c.loaded ? " on" : ""}">${c.loaded ? (s.on ? t("crd.on") : t("crd.off")) : "—"}</span>`;
+    el.innerHTML = `<label class="hd"><input type="checkbox" data-k="on"${s.on ? " checked" : ""}${!c.loaded || merged ? " disabled" : ""}><span class="nm">${esc(c.id)}</span>${badge}</label>
+      <div class="mt">${esc(t("crd.meta", { r: c.rank, l: (c.layers || []).join("–"), m: c.modules, b: ((c.bytes || 0) / 2 ** 20).toFixed(1) + " MB" }))}${(c.warnings || []).length && c.base_ok ? ` · ⚠ <span title="${esc(c.warnings.join("; "))}">${(c.warnings || []).length}</span>` : ""}</div>
+      <div class="slider"><input type="range" data-k="a" min="0" max="2" step="0.05" value="${s.a}" aria-label="alpha ${esc(c.id)}"${!c.loaded || merged ? " disabled" : ""}><input type="number" data-k="an" min="0" max="4" step="0.05" value="${s.a}" aria-label="alpha ${esc(c.id)}"${!c.loaded || merged ? " disabled" : ""}></div>
+      <div class="acts">${c.loaded
+        ? `<button data-act="unload">${t("crd.unload")}</button>${c.base_ok && c.merged_alpha == null ? `<button data-act="merge">${t("crd.merge")} α${s.a}</button>` : ""}`
+        : `<button data-act="load"${c.base_ok ? "" : " disabled"}>${t("crd.load")}</button>`}</div>`;
+    box.appendChild(el);
+  }
+  const mid = Object.keys(crd.merged)[0];
+  $("crdUnmerge").hidden = !mid;
+  $("crdAB").disabled = merged;
+  $("crdHint").textContent = Object.keys(reqCards() || {}).join(" + ");
+  $("crdNote").textContent = merged ? t("crd.noteMerged", { m: health?.active_variant || $("model").value }) : t("crd.note");
+  renderCardPerf();
+}
+$("crdList").addEventListener("input", (e) => {
+  const el = e.target.closest(".crd"); if (!el) return;
+  const s = crd.sel[el.dataset.card], k = e.target.dataset.k;
+  if (k === "on") s.on = e.target.checked;
+  if (k === "a" || k === "an") {
+    let v = Number(e.target.value); if (Number.isNaN(v)) return;
+    s.a = Math.min(4, Math.max(0, v));
+    el.querySelector('[data-k="a"]').value = Math.min(2, s.a); if (k === "a") el.querySelector('[data-k="an"]').value = s.a;
+    const mb = el.querySelector('[data-act="merge"]'); if (mb) mb.textContent = `${t("crd.merge")} α${s.a}`;
+  }
+  store.set("cards", crd.sel);
+  el.classList.toggle("off", !s.on);
+  const bd = el.querySelector(".bd:not(.lb):not(.bad)"); if (bd && k === "on") { bd.textContent = s.on ? t("crd.on") : t("crd.off"); bd.classList.toggle("on", s.on); }
+  $("crdHint").textContent = Object.keys(reqCards() || {}).join(" + ");
+});
+async function cardAdmin(path, body, okMsg, btn, method) {
+  if (crd.busy || busy) return;
+  crd.busy = true; if (btn) { btn.disabled = true; btn.textContent = t("crd.working"); }
+  try {
+    const { base } = conn();
+    const r = await fetch(base + path, { method: method || "POST", headers: headers(true), body: method === "DELETE" ? undefined : JSON.stringify(body || {}) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j?.error?.message || `HTTP ${r.status}`);
+    toast(okMsg(j));
+  } catch (e) { toast(t("crd.fail", { c: body?.name || "", e: e.message })); }
+  crd.busy = false; crd.model = undefined;
+  await loadModels(); refreshHealth();
+}
+$("crdList").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-act]"); if (!b) return;
+  const name = b.closest(".crd").dataset.card, act = b.dataset.act, a = crd.sel[name]?.a || 1;
+  if (act === "load") cardAdmin("/v1/cards/load", { name }, () => t("crd.done", { c: name, a: t("crd.load") }), b);
+  if (act === "unload") cardAdmin("/v1/cards/" + encodeURIComponent(name), { name }, () => t("crd.done", { c: name, a: t("crd.unload") }), b, "DELETE");
+  if (act === "merge") cardAdmin("/v1/cards/merge", { name, alpha: a }, (j) => { $("model").value = j.model; return t("crd.mergedT", { c: name, a, m: j.model }); }, b);
+});
+$("crdUnmerge").onclick = () => cardAdmin("/v1/cards/unmerge", {}, () => {
+  $("model").value = String($("model").value || "").replace(/@merged$/i, "").split("+")[0];
+  return t("crd.unmerged");
+}, $("crdUnmerge"));
+$("abClose").onclick = () => $("abDlg").close();
+$("crdAB").onclick = async () => {
+  const c = current(), rc = reqCards();
+  if (!c || !c.messages.some((m) => m.role === "user")) { toast(t("crd.abNone")); return; }
+  if (!rc) { toast(t("crd.abNoCard")); return; }
+  if (busy || crd.busy) return;
+  let msgs = buildMessages(c);
+  while (msgs.length && msgs[msgs.length - 1].role === "assistant") msgs = msgs.slice(0, -1);   // jawab ulang pesan user terakhir
+  const last = msgs[msgs.length - 1];
+  $("abQ").textContent = typeof last?.content === "string" ? last.content : "🖼";
+  const label = Object.entries(rc).map(([k, v]) => v === 1 ? k : `${k} α${v}`).join(" + ");
+  $("abHA").textContent = t("crd.abA"); $("abHB").innerHTML = `${esc(t("crd.abB"))} · <span>${esc(label)}</span>`;
+  $("abA").textContent = $("abB").textContent = t("crd.abRun"); $("abInfo").textContent = "";
+  $("abDlg").showModal();
+  const model = String($("model").value || "").replace(/@merged$/i, "").split("+")[0] || undefined;   // A = base murni
+  const req = (cards) => api("/v1/chat/completions", { model, messages: msgs, cards, seed: 42, temperature: params.temperature,
+    top_p: params.top_p, top_k: params.top_k, min_p: params.min_p, repetition_penalty: params.repetition_penalty, max_tokens: params.max_tokens });
+  setBusy(true);
+  try {
+    for (const [side, cards] of [["A", undefined], ["B", rc]]) {   // berurutan: satu engine, angka tok/s tidak saling ganggu
+      const j = await req(cards), st = j.bihaba_stats || {};
+      $("ab" + side).innerHTML = botHtml({ role: "assistant", content: j.choices?.[0]?.message?.content || "" }, false) + statChips(st, null);
+      notePerf(st);
+    }
+    $("abInfo").textContent = `seed 42 · T ${params.temperature}`;
+  } catch (e) { $("abB").textContent = "✗ " + e.message; }
+  setBusy(false);
+};
 async function refreshServices() {
   if (svcBusy || $("svcList").contains(document.activeElement)) return;   // jangan tutup pilihan yang sedang dibuka
   let j;
