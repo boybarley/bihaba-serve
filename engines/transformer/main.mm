@@ -1141,7 +1141,7 @@ struct TransformerEngine {
             for (const auto& c : cards) for (int k = 0; k < LK_N; ++k) if (c.L[size_t(l)][size_t(k)].a) any = true;
             if (!any) continue;
             for (int k = 0; k < LK_N; ++k) if (lora_target(l, k)->bits != 16) bf16 = false;
-            if (!bf16) continue;
+            if (!bf16 || (dim & 3) || (layers[size_t(l)].o.K & 3) || (dense_inter & 3)) continue;   // bacaan float4 di kernel turun
             LoraFused& F = lora_fused[size_t(l)];
             const auto& L = layers[size_t(l)];
             // At_site (baris = kolom t: kunci lokal × R + offset kartu + r; kolom = indeks input k)
@@ -1163,14 +1163,16 @@ struct TransformerEngine {
             F.At_o   = mkf(size_t(R) * size_t(L.o.K));        fillAt(F.At_o, L.o.K, {LK_O});
             F.At_gu  = mkf(size_t(2 * R) * size_t(dim));      fillAt(F.At_gu, dim, {LK_GATE, LK_UP});
             F.At_d   = mkf(size_t(R) * size_t(L.down.K));     fillAt(F.At_d, L.down.K, {LK_DOWN});
-            for (int k = 0; k < LK_N; ++k) {                  // B gabungan: R × N (baris = offset kartu + r)
+            for (int k = 0; k < LK_N; ++k) {                  // B gabungan transposed: N × R (kolom = offset kartu + r)
                 const int N = lora_target(l, k)->N;
                 F.B[k] = mkf(size_t(R) * size_t(N));
                 float* dst = (float*)[F.B[k] contents];
                 for (const auto& c : cards) {
                     const LoraMod& m = c.L[size_t(l)][size_t(k)];
                     if (!m.a) continue;
-                    memcpy(dst + size_t(c.roff) * size_t(N), [m.b contents], size_t(m.rank) * size_t(N) * 4);
+                    const float* Bs = (const float*)[m.b contents];          // r × N (row-major)
+                    for (int r = 0; r < m.rank; ++r)
+                        for (int n = 0; n < N; ++n) dst[size_t(n) * size_t(R) + size_t(c.roff + r)] = Bs[size_t(r) * size_t(N) + size_t(n)];
                 }
             }
             F.ok = true;
@@ -1188,7 +1190,7 @@ struct TransformerEngine {
         [e setBuffer:b_xn offset:0 atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
         [e setBuffer:At offset:0 atIndex:4]; [e setBuffer:b_lora_t offset:0 atIndex:5];
         [e setBytes:lora_mult.data() length:lora_mult.size() * sizeof(float) atIndex:6];
-        [e dispatchThreadgroups:MTLSizeMake(NSUInteger(M), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger((C + 7) / 8), NSUInteger(M), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     void enc_silu_lora(id<MTLComputeCommandEncoder> e, int M, int inter, id<MTLBuffer> At, int t_off) {
         LoraSiluParamsH p{inter, lora_rsum, lora_rsum, lora_lt, t_off};
@@ -1197,7 +1199,7 @@ struct TransformerEngine {
         [e setBuffer:b_dense_h offset:0 atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
         [e setBuffer:At offset:0 atIndex:4]; [e setBuffer:b_lora_t offset:0 atIndex:5];
         [e setBytes:lora_mult.data() length:lora_mult.size() * sizeof(float) atIndex:6];
-        [e dispatchThreadgroups:MTLSizeMake(NSUInteger(M), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger((lora_rsum + 1) / 2), NSUInteger(M), 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
     void enc_down_t(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> x, int K, id<MTLBuffer> At, int t_off) {
         LoraDownTParamsH p{M, K, lora_rsum, lora_rsum, lora_lt, t_off};
@@ -1205,7 +1207,7 @@ struct TransformerEngine {
         [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:At offset:0 atIndex:1];
         [e setBuffer:b_lora_t offset:0 atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
         [e setBytes:lora_mult.data() length:lora_mult.size() * sizeof(float) atIndex:4];
-        [e dispatchThreadgroups:MTLSizeMake(NSUInteger(M), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger((lora_rsum + 1) / 2), NSUInteger(M), 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
     void enc_dense_lora(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> inp, const QTensor& qt, id<MTLBuffer> outp,
                         bool add_res, id<MTLBuffer> B, int t_off) {

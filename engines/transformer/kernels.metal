@@ -2411,7 +2411,8 @@ kernel void lora_up_add(device const float* t [[buffer(0)]], device const float*
 //   lora_down_t   : t = mult·(x·Aᵀ) (titik o; satu-satunya dispatch + barrier tambahan per layer)
 //   dmv_bf16_lora : SALINAN dmv_bf16 + epilog Σ_r t·B sebelum ditulis (kernel lama tidak diubah → jalur tanpa kartu
 //                   identik bit)
-// At disimpan transposed (C × K, kolom-kolom semua kartu termuat digabung; kartu tidak aktif → mult 0).
+// At disimpan transposed (C × K, kolom-kolom semua kartu termuat digabung; kartu tidak aktif → mult 0); B disimpan
+// transposed juga (N × R). K setiap titik harus kelipatan 4 (bacaan float4) — dicek host.
 #define LORA_MAX_DIM   8192
 #define LORA_MAX_INTER 12288
 struct LoraNormParams { int dim; float eps; int C; int rsum; int t_stride; int t_off; };
@@ -2419,14 +2420,25 @@ struct LoraSiluParams { int inter; int C; int rsum; int t_stride; int t_off; };
 struct LoraDownTParams { int M; int K; int C; int rsum; int t_stride; int t_off; };
 struct LoraEpi { int R; int t_stride; int t_off; };
 
+// Grid semua kernel turun: (ceil(C / nsg), M) — tiap simdgroup satu kolom t, tiap threadgroup nsg kolom. (Versi
+// pertama memakai satu threadgroup per baris: saat decode hanya 1 dari 32 core GPU yang membaca A → terukur lebih
+// lambat dari jalur tidak terfusi.) Threadgroup kolom-0 saja yang menulis keluaran norm / silu.
+inline float lora_dot4(threadgroup const half4* v4, device const float* a, int K, uint lane) {
+    const device float4* a4 = (const device float4*)a;
+    float acc = 0.0f;
+    for (int i = int(lane); i < (K >> 2); i += 32) acc += dot(float4(v4[i]), a4[i]);
+    return simd_sum(acc);
+}
+
 kernel void rms_norm_lora(device const half* x [[buffer(0)]], device const half* weight [[buffer(1)]],
                           device half* out [[buffer(2)]], constant LoraNormParams& p [[buffer(3)]],
                           device const float* At [[buffer(4)]], device float* t [[buffer(5)]],
                           constant float* mult [[buffer(6)]],
-                          uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
 {
-    const int m = int(tg_x);
+    // 256 thread (8 simdgroup): urutan reduksi sama persis dengan rms_norm → keluaran norm identik bit.
+    const int m = int(tg.y);
     threadgroup float partial[8];
     threadgroup half xs[LORA_MAX_DIM];
     const int d4 = p.dim >> 2;
@@ -2445,61 +2457,59 @@ kernel void rms_norm_lora(device const half* x [[buffer(0)]], device const half*
     const device half4* wm = (const device half4*)weight;
     device half4* om = (device half4*)(out + m * p.dim);
     threadgroup half4* xs4 = (threadgroup half4*)xs;
+    const bool writer = tg.x == 0;
     for (int i = int(tid); i < d4; i += 256) {
         const half4 v = half4(float4(xm[i]) * inv * float4(wm[i]));   // sama persis dengan rms_norm
-        om[i] = v; xs4[i] = v;
+        xs4[i] = v;
+        if (writer) om[i] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int c = int(sg); c < p.C; c += 8) {
-        const device float* a = At + ulong(c) * ulong(p.dim);
-        float acc = 0.0f;
-        for (int k = int(lane); k < p.dim; k += 32) acc += float(xs[k]) * a[k];
-        acc = simd_sum(acc);
-        if (lane == 0) t[ulong(m) * ulong(p.t_stride) + ulong(p.t_off + c)] = acc * mult[c % p.rsum];
-    }
+    const int c = int(tg.x) * 8 + int(sg);
+    if (c >= p.C) return;
+    const float acc = lora_dot4(xs4, At + ulong(c) * ulong(p.dim), p.dim, lane);
+    if (lane == 0) t[ulong(m) * ulong(p.t_stride) + ulong(p.t_off + c)] = acc * mult[c % p.rsum];
 }
 
 kernel void silu_mul_lora(device const half* g [[buffer(0)]], device const half* u [[buffer(1)]],
                           device half* out [[buffer(2)]], constant LoraSiluParams& p [[buffer(3)]],
                           device const float* At [[buffer(4)]], device float* t [[buffer(5)]],
                           constant float* mult [[buffer(6)]],
-                          uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                          uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                          uint ntg [[threads_per_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
 {
-    const int m = int(tg_x);
+    const int m = int(tg.y);
     threadgroup half hs[LORA_MAX_INTER];
     const ulong off = ulong(m) * ulong(p.inter);
-    for (int i = int(tid); i < p.inter; i += 256) {
+    const bool writer = tg.x == 0;
+    for (int i = int(tid); i < p.inter; i += int(ntg)) {
         const float a = float(g[off + ulong(i)]);
         const half h = half((a / (1.0f + exp(-a))) * float(u[off + ulong(i)]));   // sama persis dengan silu_mul
-        out[off + ulong(i)] = h; hs[i] = h;
+        hs[i] = h;
+        if (writer) out[off + ulong(i)] = h;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int c = int(sg); c < p.C; c += 8) {
-        const device float* a = At + ulong(c) * ulong(p.inter);
-        float acc = 0.0f;
-        for (int k = int(lane); k < p.inter; k += 32) acc += float(hs[k]) * a[k];
-        acc = simd_sum(acc);
-        if (lane == 0) t[ulong(m) * ulong(p.t_stride) + ulong(p.t_off + c)] = acc * mult[c % p.rsum];
-    }
+    const int c = int(tg.x * nsg + sg);
+    if (c >= p.C) return;
+    const float acc = lora_dot4((threadgroup const half4*)hs, At + ulong(c) * ulong(p.inter), p.inter, lane);
+    if (lane == 0) t[ulong(m) * ulong(p.t_stride) + ulong(p.t_off + c)] = acc * mult[c % p.rsum];
 }
 
 kernel void lora_down_t(device const half* x [[buffer(0)]], device const float* At [[buffer(1)]],
                         device float* t [[buffer(2)]], constant LoraDownTParams& p [[buffer(3)]],
                         constant float* mult [[buffer(4)]],
-                        uint tg_x [[threadgroup_position_in_grid]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint nsg [[simdgroups_per_threadgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
 {
-    const int m = int(tg_x);
-    if (m >= p.M) return;
-    device const half* xr = x + ulong(m) * ulong(p.K);
-    for (int c = int(sg); c < p.C; c += 8) {
-        const device float* a = At + ulong(c) * ulong(p.K);
-        float acc = 0.0f;
-        for (int k = int(lane); k < p.K; k += 32) acc += float(xr[k]) * a[k];
-        acc = simd_sum(acc);
-        if (lane == 0) t[ulong(m) * ulong(p.t_stride) + ulong(p.t_off + c)] = acc * mult[c % p.rsum];
-    }
+    const int m = int(tg.y);
+    const int c = int(tg.x * nsg + sg);
+    if (m >= p.M || c >= p.C) return;
+    const device half4* x4 = (const device half4*)(x + ulong(m) * ulong(p.K));
+    const device float4* a4 = (const device float4*)(At + ulong(c) * ulong(p.K));
+    float acc = 0.0f;
+    for (int i = int(lane); i < (p.K >> 2); i += 32) acc += dot(float4(x4[i]), a4[i]);
+    acc = simd_sum(acc);
+    if (lane == 0) t[ulong(m) * ulong(p.t_stride) + ulong(p.t_off + c)] = acc * mult[c % p.rsum];
 }
 
 template <int MM, bool ADD>
@@ -2540,8 +2550,8 @@ template <int MM, bool ADD>
         float l0 = 0.0f, l1 = 0.0f;
         for (int r = int(lane); r < le.R; r += 32) {
             const float tv = tr[r];
-            l0 += tv * B[ulong(r) * ulong(N) + ulong(row0)];
-            l1 += tv * B[ulong(r) * ulong(N) + ulong(r1)];
+            l0 += tv * B[ulong(row0) * ulong(le.R) + ulong(r)];   // Bt: N × R
+            l1 += tv * B[ulong(r1) * ulong(le.R) + ulong(r)];
         }
         l0 = simd_sum(l0); l1 = simd_sum(l1);
         if (lane == 0 && m < M) {
