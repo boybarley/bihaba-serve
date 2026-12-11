@@ -982,6 +982,30 @@ class TestMetalLint(unittest.TestCase):
 
 
 
+class TestQwen35Pipe(unittest.TestCase):
+    """Decode berpipa qwen35 (BIHABA_PIPE=1): opt-in, kernel ping-pong ada, baris bench tetap terbaca uji_semua."""
+    ROOT = Path(__file__).resolve().parents[1]
+
+    def test_kernels_and_opt_in(self):
+        k = (self.ROOT / "engines/qwen35/kernels.metal").read_text()
+        m = (self.ROOT / "engines/qwen35/main.mm").read_text()
+        for name in ("deltanet_conv1d_silu_m1_pp", "deltanet_recurrent_m1_pp"):
+            self.assertIn(f"kernel void {name}(", k)
+            self.assertIn(f'"{name}"', m)
+        self.assertIn("bool pipe = false", m)            # mati bawaan
+        self.assertIn('getenv("BIHABA_PIPE")', m)
+        self.assertIn("!q4 && !vis.active", m)            # Qwen4 dan visi tidak ikut
+
+    def test_bench_line_regex(self):
+        import re
+        rx = r"Live Decode Bench \(Greedy M=1\):.*=> ([\d.]+) tok/s"
+        biasa = "▸ Live Decode Bench (Greedy M=1):         128 toks in 2200.0 ms => 58.2 tok/s (GPU 17.4 ms/tok)"
+        pipa = ("▸ Live Decode Bench (Greedy M=1):         128 toks in 2130.0 ms => 60.1 tok/s "
+                "(pipa; tanpa pipa 58.2 tok/s, identik 128/128, buang 128/128)")
+        self.assertEqual(re.search(rx, biasa).group(1), "58.2")
+        self.assertEqual(re.search(rx, pipa).group(1), "60.1")
+
+
 class TestVision(unittest.TestCase):
     """Vision 1.7.6: templat placeholder, pengumpulan & materialisasi gambar (tanpa engine)."""
 

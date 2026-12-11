@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Pipelined greedy decode for the qwen35 engine (opt-in, `BIHABA_PIPE=1`, not yet measured)
+- **What:** the transformer engine has overlapped decode steps since 1.8.4.dev18 (step N+1 is submitted before step N finishes, +22% on 0.3B). qwen35 was left out (§37.5) because the extra step at EOS updates the DeltaNet/conv state in place and cannot be rewound. Now each DeltaNet layer has a second state buffer: the pipelined step reads the current state and writes the other one, and the engine swaps the two. Throwing away the extra step is just swapping back, so it costs no extra memory traffic and the arithmetic is the same as before.
+- **Scope:** greedy M=1 without repetition penalty, dense and MoE Qwen3.5. Qwen4 (CPU PLE needs the token) and requests with images (CPU MRoPE) keep the normal loop. When n-gram speculation has a draft, the loop leaves the pipeline for that step.
+- **Cost:** one extra copy of the DeltaNet/conv state (about 48 MB on 9B), only with `BIHABA_PIPE=1`. Off by default.
+- **Not measured yet** (written on Linux, not compiled). The expected gain is a guess from the measured CPU–GPU gap (0.52 ms of 17.46 ms on 9B): about +3% decode on 9B, more on MoE, about +1% on 27B. The bench prints the pipelined and unpipelined numbers side by side, checks that the tokens are identical, and checks that a thrown-away step leaves the same output (`identik N/N, buang N/N`). If either check fails, the bench line falls back to the normal number.
+
 ### The first request after a pause is no longer slow (Metal residency)
 - **Measured** with `scripts/cek_ttft.py --idle` on Bihaba MoE: after 10 s or more of idle, a 22-token prefill took 460–480 ms instead of 83 ms. macOS read 0–11 MB back from disk, so the pages were still in RAM. The weights are file mappings wrapped with `newBufferWithBytesNoCopy`; Metal wires such a buffer only while a command uses it and releases it about 2 s later, so the next request waited for the weights to be wired again. It was not a cold start, and not a new-conversation path: `--awal` showed only the first request after a pause is slow.
 - **`engines/residency.h`**, used by the qwen35 and transformer engines (chat, and speech-to-text):

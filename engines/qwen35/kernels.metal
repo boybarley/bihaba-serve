@@ -1495,6 +1495,29 @@ kernel void deltanet_conv1d_silu_m1(
     qkv[c] = half(y / (1.0f + exp(-y)));
 }
 
+// 1.8.6.dev2: decode greedy berpipa (BIHABA_PIPE=1). Aritmetika sama persis dengan deltanet_conv1d_silu_m1, tetapi state
+// dibaca dari conv_in dan ditulis ke conv_out (buffer kedua). Langkah ekstra yang sudah dikirim saat EOS/cancel bisa
+// dibuang tanpa jejak: state lama tidak pernah ditimpa. Ketiga baris state selalu ditulis, jadi conv_out lengkap.
+kernel void deltanet_conv1d_silu_m1_pp(
+    device half* qkv [[buffer(0)]], device const half* conv_in [[buffer(1)]],
+    device const half* conv_w [[buffer(2)]], constant Conv1dParams& p [[buffer(3)]],
+    device half* conv_out [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const int c = int(gid);
+    if (c >= p.C) return;
+    const float s0 = float(conv_in[0 * p.C + c]);
+    const float s1 = float(conv_in[1 * p.C + c]);
+    const float s2 = float(conv_in[2 * p.C + c]);
+    const float x  = float(qkv[c]);
+    const float y  = s0 * float(conv_w[c * 4 + 0]) + s1 * float(conv_w[c * 4 + 1])
+                   + s2 * float(conv_w[c * 4 + 2]) + x  * float(conv_w[c * 4 + 3]);
+    conv_out[0 * p.C + c] = half(s1);
+    conv_out[1 * p.C + c] = half(s2);
+    conv_out[2 * p.C + c] = half(x);
+    qkv[c] = half(y / (1.0f + exp(-y)));
+}
+
 kernel void deltanet_conv1d_silu_spec(
     device half* qkv [[buffer(0)]], device const half* conv_state [[buffer(1)]],
     device const half* conv_w [[buffer(2)]], device half* raw_hist [[buffer(3)]],
@@ -1522,7 +1545,7 @@ inline void deltanet_recurrent_m1_impl(
     device const half* qkv, device const half* z_buf,
     device const half* a_buf, device const half* b_buf,
     device const float* A_log, device const float* dt_bias,
-    device const half* norm_w, device float* S_state,
+    device const half* norm_w, device const float* S_in, device float* S_out,
     device half* out, constant DeltaNetParams& p,
     uint tg_x, uint tid, uint sg, uint lane, threadgroup float* q_s, threadgroup float* k_s, threadgroup float* y_s,
     threadgroup float* sm_ss)
@@ -1557,12 +1580,17 @@ inline void deltanet_recurrent_m1_impl(
     const int col4 = int(lane) * 4;
     const float4 q_vec = float4(q_s[col4], q_s[col4+1], q_s[col4+2], q_s[col4+3]);
     const float4 k_vec = float4(k_s[col4], k_s[col4+1], k_s[col4+2], k_s[col4+3]);
-    device float4* S_head = (device float4*)(S_state + ulong(hv) * ulong(p.v_hd * p.k_hd));
+    // S_in == S_out (kernel lama, in place) atau dua buffer (_pp, decode berpipa): tiap elemen dibaca lalu ditulis
+    // oleh thread yang sama, jadi kedua bentuk memberi angka identik; semua v_hd × k_hd elemen ditulis.
+    const ulong head_off = ulong(hv) * ulong(p.v_hd * p.k_hd);
+    const device float4* S_head_in = (const device float4*)(S_in + head_off);
+    device float4* S_head = (device float4*)(S_out + head_off);
     const int stride4 = p.k_hd >> 2;
 
     for (int vi = int(sg); vi < p.v_hd; vi += NSG) {
+        const device float4* s_row_in = S_head_in + vi * stride4;
         device float4* s_row = S_head + vi * stride4;
-        float4 sv = s_row[lane] * decay;
+        float4 sv = s_row_in[lane] * decay;
         const float v_pred = simd_sum(dot(sv, k_vec));
         const float delta  = beta * (float(v_ptr[vi]) - v_pred);
         sv = fma(float4(delta), k_vec, sv);
@@ -1595,10 +1623,27 @@ kernel void NAME( \
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
 { \
     threadgroup float q_s[128], k_s[128], y_s[128], sm_ss[NSG]; \
-    deltanet_recurrent_m1_impl<NSG>(qkv, z_buf, a_buf, b_buf, A_log, dt_bias, norm_w, S_state, out, p, \
+    deltanet_recurrent_m1_impl<NSG>(qkv, z_buf, a_buf, b_buf, A_log, dt_bias, norm_w, S_state, S_state, out, p, \
                                     tg_x, tid, sg, lane, q_s, k_s, y_s, sm_ss); \
 }
 DECL_DN_M1(deltanet_recurrent_m1, 8)
+
+// 1.8.6.dev2: varian ping-pong untuk decode greedy berpipa — state dibaca dari S_in (buffer 7), ditulis ke S_out
+// (buffer 10). Lalu lintas memori sama dengan versi in place (baca + tulis state sekali), aritmetika identik.
+kernel void deltanet_recurrent_m1_pp(
+    device const half* qkv [[buffer(0)]], device const half* z_buf [[buffer(1)]],
+    device const half* a_buf [[buffer(2)]], device const half* b_buf [[buffer(3)]],
+    device const float* A_log [[buffer(4)]], device const float* dt_bias [[buffer(5)]],
+    device const half* norm_w [[buffer(6)]], device const float* S_in [[buffer(7)]],
+    device half* out [[buffer(8)]], constant DeltaNetParams& p [[buffer(9)]],
+    device float* S_out [[buffer(10)]],
+    uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float q_s[128], k_s[128], y_s[128], sm_ss[8];
+    deltanet_recurrent_m1_impl<8>(qkv, z_buf, a_buf, b_buf, A_log, dt_bias, norm_w, S_in, S_out, out, p,
+                                  tg_x, tid, sg, lane, q_s, k_s, y_s, sm_ss);
+}
 
 kernel void deltanet_recurrent_spec(
     device const half* qkv [[buffer(0)]], device const half* z_buf [[buffer(1)]],

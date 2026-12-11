@@ -436,6 +436,54 @@ struct Qwen35Engine {
     // 1.7.5: tunggu command buffer dengan spin (polling status + yield) alih-alih waitUntilCompleted → latensi bangun
     // hilang (9B decode 55.9 → 57.5, bit-identik). Satu core CPU sibuk selama generate. env BIHABA_SPIN_WAIT=0 → tidur.
     bool spin_wait = true;
+    // ─── 1.8.6.dev2: decode greedy berpipa (M = 1), port dari engine transformer (1.8.4.dev18) ───
+    // Token tetap di GPU: embedding membaca keluaran argmax langkah sebelumnya dari b_ring; langkah N+1 dikirim sebelum
+    // langkah N selesai → celah CPU–GPU (9B ±0.52 ms/token = 3%) tertutup. Penghalang lama (§37.5): langkah ekstra saat
+    // EOS/cancel memperbarui state DeltaNet/conv di tempat. Solusinya ping-pong: langkah berpipa membaca state dari
+    // conv_states/dn_states dan menulis ke conv_alt/dn_alt (kernel *_m1_pp, lalu lintas memori sama dengan in place),
+    // lalu kedua vektor ditukar. Membuang langkah = menukar balik → state, cached_ids dan snapshot persis seperti jalur
+    // tanpa pipa. Kode lain (snapshot, restore, .tstate, prefill, spekulasi) selalu melihat conv_states/dn_states = state
+    // terkini. Tidak untuk Qwen4 (hash PLE n-gram di CPU butuh token) dan percakapan bergambar (MRoPE per baris di CPU).
+    // Opt-in: BIHABA_PIPE=1 (default mati sampai diukur per kelas di Mac, aturan §0).
+    id<MTLBuffer> b_ring = nil;                  // 2 slot token (offset 0 dan 256)
+    id<MTLCommandBuffer> pipe_cb[2] = {nil, nil};
+    bool pipe = false, pipe_in = false, pipe_out = false, pipe_nowait = false, pipe_pp = false;
+    NSUInteger pipe_in_off = 0, pipe_out_off = 0;
+    int pipe_last_slot = 0;
+    bool pipe_ready() const {
+        return pipe && !q4 && !vis.active && b_ring && pso_conv1d_m1_pp && pso_dn_m1_pp && !conv_alt.empty();
+    }
+    void pipe_swap_states() {
+        for (int l = 0; l < n_layers; ++l) {
+            if (layers[l].type != 0 || !conv_alt[l] || !dn_alt[l]) continue;
+            std::swap(conv_states[l], conv_alt[l]);
+            std::swap(dn_states[l], dn_alt[l]);
+        }
+    }
+    // Kirim satu langkah greedy M=1: token masuk dari CPU (cpu_tok != nullptr) atau dari slot in_slot; keluaran ke out_slot.
+    void pipe_submit(const int32_t* cpu_tok, int in_slot, int pos, int out_slot) {
+        static const RepRowsParams rp0{};
+        int32_t dummy = 0;
+        pipe_in = (cpu_tok == nullptr); pipe_in_off = NSUInteger(in_slot) * 256;
+        pipe_out = true; pipe_out_off = NSUInteger(out_slot) * 256; pipe_nowait = true; pipe_last_slot = out_slot;
+        pipe_pp = true;
+        run_step_m(cpu_tok ? cpu_tok : &dummy, 1, pos, nullptr, true, rp0);
+        pipe_in = pipe_out = pipe_nowait = pipe_pp = false;
+        pipe_swap_states();   // state terkini = keluaran langkah ini (GPU mengurutkan command buffer di antrean yang sama)
+    }
+    int32_t pipe_wait(int slot) {
+        id<MTLCommandBuffer> cb = pipe_cb[slot];
+        if (cb) {
+            if (spin_wait) { while ([cb status] < MTLCommandBufferStatusCompleted) { __asm__ __volatile__("yield"); } }
+            else [cb waitUntilCompleted];
+            last_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            pipe_cb[slot] = nil;
+        }
+        return ((const int32_t*)((const char*)[b_ring contents] + size_t(slot) * 256))[0];
+    }
+    // Buang langkah yang terakhir dikirim (slot): tunggu selesai, lalu kembalikan state ke sebelum langkah itu.
+    // KV-nya di pos (di luar cached_ids) tertimpa nanti, seperti di engine transformer.
+    void pipe_discard(int slot) { pipe_wait(slot); pipe_swap_states(); }
     //   ovh_mode 3: kernel ASLI tanpa barrier (output salah; hanya waktu) → a−e = biaya barrier nyata termasuk drain
     //   ovh_mode 4: hanya kelompok ovh_grp yang dikosongkan → a−f = biaya kelompok itu
     int ovh_grp = -1;
@@ -547,6 +595,7 @@ struct Qwen35Engine {
     bool gemm64 = true;
     id<MTLComputePipelineState> pso_conv1d_m1=nil, pso_conv1d_spec=nil;
     id<MTLComputePipelineState> pso_dn_m1=nil, pso_dn_spec=nil;
+    id<MTLComputePipelineState> pso_conv1d_m1_pp=nil, pso_dn_m1_pp=nil;   // 1.8.6.dev2: decode berpipa (ping-pong)
     id<MTLComputePipelineState> pso_commit_conv=nil, pso_commit_dn=nil;
     id<MTLComputePipelineState> pso_qk_rope=nil, pso_gqa256=nil;
     // 1.8.1.dev2: attention prefill ber-ubin (flash kausal MMA) untuk M > MAX_M; BIHABA_PF_FLASH=1 (uji, kebijakan B)
@@ -614,6 +663,7 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_tk1=nil, pso_tk2=nil; id<MTLBuffer> b_tk_v=nil, b_tk_i=nil, b_tk_ev=nil; int tk_chunks = 0; bool topk2 = true;
 
     std::vector<id<MTLBuffer>> conv_states, dn_states, k_caches, v_caches;
+    std::vector<id<MTLBuffer>> conv_alt, dn_alt;   // 1.8.6.dev2: buffer state kedua untuk decode berpipa (BIHABA_PIPE=1)
     std::vector<id<MTLBuffer>> conv_hist, dn_hist_k, dn_hist_d, dn_hist_dec;
 
     int pending_dn_commit = 0;
@@ -1316,6 +1366,7 @@ struct Qwen35Engine {
         w16_fused = !is_moe;   // 1.7.2.dev4: MoE tidak untung (decode 101→100) dan jawabannya bergeser → kelas MoE tetap kernel lama
         if (const char* fv = getenv("BIHABA_W16_FUSED")) w16_fused = atoi(fv) != 0;
         if (const char* sv = getenv("BIHABA_SPIN_WAIT")) spin_wait = atoi(sv) != 0;
+        if (const char* pv = getenv("BIHABA_PIPE")) pipe = atoi(pv) != 0;   // 1.8.6.dev2: opt-in
         if (const char* gv = getenv("BIHABA_MOE_GROUP")) moe_group = std::max(0, std::min(2, atoi(gv)));
         if (const char* sv = getenv("BIHABA_SW1")) use_sw1 = atoi(sv) != 0;
         attn_split_min = 2048;   // 1.8.2.dev17: juga MoE (cek chat §33.10: jawaban setara, decode ±5k +20%)
@@ -1353,6 +1404,10 @@ struct Qwen35Engine {
         pso_conv1d_m1     = make_pso(dev, lib, "deltanet_conv1d_silu_m1", false, bf);
         pso_conv1d_spec   = make_pso(dev, lib, "deltanet_conv1d_silu_spec",false,bf);
         pso_dn_m1         = make_pso(dev, lib, "deltanet_recurrent_m1",   false, bf);
+        if (pipe && !q4) {
+            pso_conv1d_m1_pp = make_pso(dev, lib, "deltanet_conv1d_silu_m1_pp", false, bf);
+            pso_dn_m1_pp     = make_pso(dev, lib, "deltanet_recurrent_m1_pp",   false, bf);
+        }
         pso_dn_spec       = make_pso(dev, lib, "deltanet_recurrent_spec", false, bf);
         pso_commit_conv   = make_pso(dev, lib, "deltanet_commit_conv1d",  false, bf);
         pso_commit_dn     = make_pso(dev, lib, "deltanet_commit_state",   false, bf);
@@ -1556,6 +1611,7 @@ struct Qwen35Engine {
         b_dense_h   = mkbuf(MAX_P * std::max(dense_inter, 64) * 2);
         b_logits     = mkbuf(MAX_M * vocab * 2);
         b_out_tok    = mkbuf(MAX_M * sizeof(int32_t));
+        if (pipe && !q4) b_ring = mkbuf(512);
         am_chunks    = (vocab + 4095) / 4096;   // = ARGMAX_CH di kernels.metal
         b_am_v       = mkbuf(size_t(MAX_M) * size_t(am_chunks) * 256 * sizeof(float));
         b_am_i       = mkbuf(size_t(MAX_M) * size_t(am_chunks) * 256 * sizeof(int32_t));
@@ -1570,6 +1626,8 @@ struct Qwen35Engine {
         b_part_o     = mkbuf(size_t(MAX_M) * n_heads * ATTN_MAX_BLK * head_dim * sizeof(float));
 
         conv_states.resize(n_layers, nil); dn_states.resize(n_layers, nil);
+        const bool want_alt = pipe && !q4 && conv_k == 4;   // kernel _pp menulis tepat 3 baris state conv (k = 4)
+        if (want_alt) { conv_alt.resize(n_layers, nil); dn_alt.resize(n_layers, nil); }
         k_caches.resize(n_layers, nil);    v_caches.resize(n_layers, nil);
         conv_hist.resize(n_layers, nil);   dn_hist_k.resize(n_layers, nil);
         dn_hist_d.resize(n_layers, nil);   dn_hist_dec.resize(n_layers, nil);
@@ -1584,6 +1642,10 @@ struct Qwen35Engine {
                 }
                 conv_states[i] = mkbuf(cbytes);
                 dn_states[i]   = mkbuf(size_t(lin_vh) * size_t(lin_vhd) * size_t(lin_khd) * sizeof(float));
+                if (want_alt) {
+                    conv_alt[i] = mkbuf(cbytes);
+                    dn_alt[i]   = mkbuf(size_t(lin_vh) * size_t(lin_vhd) * size_t(lin_khd) * sizeof(float));
+                }
                 conv_hist[i]   = mkbuf(size_t(MAX_M) * size_t(qkv_lin_dim) * 2);
                 dn_hist_k[i]   = mkbuf(size_t(MAX_M) * size_t(lin_vh) * size_t(lin_khd) * sizeof(float));
                 dn_hist_d[i]   = mkbuf(size_t(MAX_M) * size_t(lin_vh) * size_t(lin_vhd) * sizeof(float));
@@ -2420,6 +2482,12 @@ struct Qwen35Engine {
                 [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:conv_states[l] offset:0 atIndex:1];
                 [e setBuffer:L.conv_w.buf offset:L.conv_w.off atIndex:2]; [e setBytes:&cp length:sizeof(cp) atIndex:3];
                 [e dispatchThreads:MTLSizeMake(qkv_lin_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else if (M == 1 && pipe_pp) {   // decode berpipa: state lama tetap utuh, state baru ke conv_alt
+                set_pso(e, pso_conv1d_m1_pp);
+                [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:conv_states[l] offset:0 atIndex:1];
+                [e setBuffer:L.conv_w.buf offset:L.conv_w.off atIndex:2]; [e setBytes:&cp length:sizeof(cp) atIndex:3];
+                [e setBuffer:conv_alt[l] offset:0 atIndex:4];
+                [e dispatchThreads:MTLSizeMake(qkv_lin_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else if (M == 1) {
                 set_pso(e, pso_conv1d_m1);
                 [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:conv_states[l] offset:0 atIndex:1];
@@ -2456,6 +2524,15 @@ struct Qwen35Engine {
                 [e setBuffer:L.dn_norm.buf offset:L.dn_norm.off atIndex:2]; [e setBuffer:b_dn_out offset:0 atIndex:3];
                 [e setBytes:&dp length:sizeof(dp) atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake(lin_vh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (M == 1 && pipe_pp) {   // decode berpipa: baca dn_states, tulis dn_alt (buffer 10)
+                set_pso(e, pso_dn_m1_pp);
+                [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:b_z offset:0 atIndex:1];
+                [e setBuffer:b_a offset:0 atIndex:2];   [e setBuffer:b_b offset:0 atIndex:3];
+                [e setBuffer:L.A_log.buf offset:L.A_log.off atIndex:4]; [e setBuffer:L.dt_bias.buf offset:L.dt_bias.off atIndex:5];
+                [e setBuffer:L.dn_norm.buf offset:L.dn_norm.off atIndex:6]; [e setBuffer:dn_states[l] offset:0 atIndex:7];
+                [e setBuffer:b_dn_out offset:0 atIndex:8]; [e setBytes:&dp length:sizeof(dp) atIndex:9];
+                [e setBuffer:dn_alt[l] offset:0 atIndex:10];
+                [e dispatchThreadgroups:MTLSizeMake(lin_vh, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else if (M == 1 || prefill) {
                 set_pso(e, (M == 1 ? pso_dn_m1 : pso_dn_prefill));
                 [e setBuffer:b_qkv offset:0 atIndex:0]; [e setBuffer:b_z offset:0 atIndex:1];
@@ -2820,7 +2897,7 @@ struct Qwen35Engine {
             exit(1);
         }
         const auto t_enc0 = std::chrono::steady_clock::now();
-        memcpy([b_tok contents], ids, size_t(M) * sizeof(int32_t));
+        if (!pipe_in) memcpy([b_tok contents], ids, size_t(M) * sizeof(int32_t));
         if (pending_dn_commit > 0) q4_commit_hist(pending_dn_commit);   // riwayat n-gram dulu (GPU commit di awal encoder)
         q4_spec_step = q4 && M > 1 && !prefill;
         if (q4 && ple_layer >= 0 && !(q4_skip & 32)) q4_ple_embed(ids, M, !q4_spec_step);
@@ -2857,7 +2934,8 @@ struct Qwen35Engine {
         QMVParams ep{dim, vocab, embed.gs_shift};
         int ebits = embed.bits;
         set_pso(e, pso_embed);
-        [e setBuffer:b_tok offset:0 atIndex:0];
+        if (pipe_in) [e setBuffer:b_ring offset:pipe_in_off atIndex:0];   // decode berpipa: token = argmax langkah sebelumnya
+        else         [e setBuffer:b_tok offset:0 atIndex:0];
         [e setBuffer:embed.w_buf offset:embed.w atIndex:1]; [e setBuffer:embed.s_buf offset:embed.s atIndex:2]; [e setBuffer:embed.b_buf offset:embed.b atIndex:3];
         [e setBuffer:b_x offset:0 atIndex:4]; [e setBytes:&ep length:sizeof(ep) atIndex:5]; [e setBytes:&ebits length:sizeof(ebits) atIndex:6];
         [e dispatchThreads:MTLSizeMake(dim, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -2974,11 +3052,11 @@ struct Qwen35Engine {
                 bar(e);
                 set_pso(e, pso_am2);
                 [e setBuffer:b_am_v offset:0 atIndex:0]; [e setBuffer:b_am_i offset:0 atIndex:1];
-                [e setBuffer:b_out_tok offset:0 atIndex:2]; [e setBytes:&am_chunks length:sizeof(am_chunks) atIndex:3];
+                [e setBuffer:(pipe_out ? b_ring : b_out_tok) offset:(pipe_out ? pipe_out_off : 0) atIndex:2]; [e setBytes:&am_chunks length:sizeof(am_chunks) atIndex:3];
                 [e dispatchThreadgroups:MTLSizeMake(HM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 set_pso(e, pso_argmax);
-                [e setBuffer:b_logits offset:0 atIndex:0]; [e setBuffer:b_out_tok offset:0 atIndex:1];
+                [e setBuffer:b_logits offset:0 atIndex:0]; [e setBuffer:(pipe_out ? b_ring : b_out_tok) offset:(pipe_out ? pipe_out_off : 0) atIndex:1];
                 [e setBytes:&vocab length:sizeof(vocab) atIndex:2];
                 [e dispatchThreadgroups:MTLSizeMake(HM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
@@ -2987,6 +3065,7 @@ struct Qwen35Engine {
         [e endEncoding];
         last_enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
         [cb commit];
+        if (pipe_nowait) { pipe_cb[pipe_last_slot] = cb; return; }
         if (spin_wait) { while ([cb status] < MTLCommandBufferStatusCompleted) { __asm__ __volatile__("yield"); } }
         else [cb waitUntilCompleted];
         if (gpu_ms_out) *gpu_ms_out = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
@@ -3712,6 +3791,45 @@ static SpecStats generate_adaptive(
         st.proposed += (M - 1);
 
         const RepRowsParams rp = build_rep_rows(st.tokens, batch, M, eng.vocab, sc.rep_pen);
+        if (eng.pipe_ready() && !do_sample && M == 1 && !rep_active(rp) && rem >= 2) {
+            // 1.8.6.dev2: rantai greedy berpipa (salinan pola engine transformer 1.8.4.dev18). Tiap langkah = konsumsi
+            // nxt di pos → satu token; langkah berikutnya sudah dikirim sebelum token itu dibaca CPU. Keluar ke loop biasa
+            // bila spekulasi punya draf. Berhenti (EOS/max/cancel/yield): langkah yang sedang jalan dibuang lewat
+            // pipe_discard → state DeltaNet/conv kembali ke sebelum langkah itu, jadi cached_ids, snap_end dan
+            // kelanjutan setelah yield sama persis dengan jalur tanpa pipa.
+            auto want_draft_after = [&]() -> bool {
+                const int o = (max_spec > 0) ? sfx.match_order() : 0;
+                if (!o) return false;
+                const int km = (oa.A[o] + oa.R[o] < 1.0) ? std::min(max_spec, g_explore_k) : max_spec;
+                return choose_best_k(oa.alpha(o), cost, km) > 0;
+            };
+            int slot = 0;
+            eng.pipe_submit(&nxt, 0, pos, slot);
+            while (true) {
+                const bool chain = int(st.tokens.size()) + 1 < max_tokens && pos + 1 < eng.max_seq - 9;
+                if (chain) eng.pipe_submit(nullptr, slot, pos + 1, slot ^ 1);
+                const int32_t tok = eng.pipe_wait(slot);
+                st.steps++;
+                eng.cached_ids.push_back(nxt); pos += 1;
+                st.tokens.push_back(tok); sfx.push(tok); nxt = tok;
+                if (stream_stdout) { printf("{\"tok\":%d}\n", tok); fflush(stdout); }
+                if (!chain) break;
+                const bool stop = (!ignore_eos && eng.is_eos(tok)) || int(st.tokens.size()) >= max_tokens
+                               || g_cancel.load(std::memory_order_relaxed);
+                if (stop) { eng.pipe_discard(slot ^ 1); break; }   // state kembali; KV di pos (di luar cached_ids) tertimpa nanti
+                const bool draft_next = want_draft_after();
+                slot ^= 1;
+                if (draft_next) {                                    // selesaikan langkah yang sedang jalan, lalu ke loop biasa
+                    const int32_t t2 = eng.pipe_wait(slot);
+                    st.steps++;
+                    eng.cached_ids.push_back(nxt); pos += 1;
+                    st.tokens.push_back(t2); sfx.push(t2); nxt = t2;
+                    if (stream_stdout) { printf("{\"tok\":%d}\n", t2); fflush(stdout); }
+                    break;
+                }
+            }
+            continue;
+        }
         eng.run_step_m(batch, M, pos, out_ids, true, rp, nullptr, do_sample, t64_ids, t64_vals);
         st.steps++;
 
@@ -4153,7 +4271,51 @@ int main(int argc, char** argv) {
                 const double m = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
                 if (m < ms1) { ms1 = m; gpu_sum = gs; }
             }
-            printf("▸ Live Decode Bench (Greedy M=1):         %d toks in %.1f ms => %.1f tok/s\n", bench_toks, ms1, bench_toks * 1000.0 / ms1);
+            if (!eng.pipe_ready())
+                printf("▸ Live Decode Bench (Greedy M=1):         %d toks in %.1f ms => %.1f tok/s\n", bench_toks, ms1, bench_toks * 1000.0 / ms1);
+            else {   // 1.8.6.dev2 (BIHABA_PIPE=1): greedy berpipa vs loop biasa (token dibandingkan), terbaik dari 3
+                std::vector<int32_t> ref, got;
+                eng.reset_states(); tok = 9707;
+                for (int i = 0; i < bench_toks; ++i) { eng.run_step_m(&tok, 1, i, &tok, true, rp1); ref.push_back(tok); }
+                double msp = 1e30;
+                for (int rep = 0; rep < 3; ++rep) {
+                    eng.reset_states(); got.clear();
+                    const int32_t t0k = 9707; int slot = 0;
+                    const auto t0 = std::chrono::high_resolution_clock::now();
+                    eng.pipe_submit(&t0k, 0, 0, slot);
+                    for (int i = 0; i < bench_toks; ++i) {
+                        if (i + 1 < bench_toks) eng.pipe_submit(nullptr, slot, i + 1, slot ^ 1);
+                        got.push_back(eng.pipe_wait(slot));
+                        slot ^= 1;
+                    }
+                    const double m = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+                    msp = std::min(msp, m);
+                }
+                // Uji buang langkah: kirim 2 langkah, buang yang kedua, lanjutkan tanpa pipa → harus sama dengan ref
+                // (membuktikan ping-pong mengembalikan state DeltaNet/conv persis, jalur EOS/cancel/yield di daemon).
+                int disc_same = 0;
+                {
+                    const int half_n = std::max(2, bench_toks / 2);
+                    eng.reset_states(); tok = 9707;
+                    std::vector<int32_t> dv;
+                    for (int i = 0; i + 1 < half_n; ++i) { eng.run_step_m(&tok, 1, i, &tok, true, rp1); dv.push_back(tok); }
+                    eng.pipe_submit(&tok, 0, half_n - 1, 0);
+                    eng.pipe_submit(nullptr, 0, half_n, 1);
+                    tok = eng.pipe_wait(0); dv.push_back(tok);
+                    eng.pipe_discard(1);
+                    for (int i = half_n; i < bench_toks; ++i) { eng.run_step_m(&tok, 1, i, &tok, true, rp1); dv.push_back(tok); }
+                    while (disc_same < int(ref.size()) && disc_same < int(dv.size()) && ref[disc_same] == dv[disc_same]) ++disc_same;
+                    eng.reset_states();
+                }
+                int same = 0; while (same < int(ref.size()) && same < int(got.size()) && ref[same] == got[same]) ++same;
+                // Baris "Live Decode Bench" (dibaca uji_semua/banding_mlx) memakai angka berpipa HANYA bila tokennya
+                // identik dengan loop biasa DAN uji buang langkah identik; selain itu angka loop biasa + peringatan.
+                const bool ok = same == int(ref.size()) && int(got.size()) == int(ref.size()) && disc_same == int(ref.size());
+                const double msb = ok ? msp : ms1;
+                printf("▸ Live Decode Bench (Greedy M=1):         %d toks in %.1f ms => %.1f tok/s (%s; tanpa pipa %.1f tok/s, identik %d/%d, buang %d/%d)\n",
+                       bench_toks, msb, bench_toks * 1000.0 / msb, ok ? "berpipa" : "PIPA BEDA → loop biasa",
+                       bench_toks * 1000.0 / ms1, same, int(ref.size()), disc_same, int(ref.size()));
+            }
 
             {   // Roofline: seberapa dekat decode M=1 ke batas fisik bandwidth memori
                 const double gbs = eng.probe_bandwidth_gbs();
@@ -4390,7 +4552,7 @@ int main(int argc, char** argv) {
                 if (mf.mtl_buf) rb.push_back(mf.mtl_buf);
                 for (auto& sg : mf.segs) if (sg.buf) rb.push_back(sg.buf);
             }
-            for (auto* v : {&eng.k_caches, &eng.v_caches, &eng.conv_states, &eng.dn_states})
+            for (auto* v : {&eng.k_caches, &eng.v_caches, &eng.conv_states, &eng.dn_states, &eng.conv_alt, &eng.dn_alt})
                 for (id<MTLBuffer> b : *v) if (b) rb.push_back(b);
             if (g_rset.start(eng.dev, rb))
                 fprintf(stderr, "▸ residency: %d buffer, %.1f GB dijaga ter-wire GPU hingga %.0f s setelah request terakhir\n",
