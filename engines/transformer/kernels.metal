@@ -2403,3 +2403,159 @@ kernel void lora_up_add(device const float* t [[buffer(0)]], device const float*
     device half* o = out + ulong(m) * ulong(p.N) + ulong(n);
     *o = half(float(*o) + acc);
 }
+
+// ─── 1.8.6.dev2 P4: kartu terfusi (decode M ≤ 8, base bf16) ─────────────────────────────────────────────────────────
+// Tujuan: menghapus dispatch & barrier tambahan jalur P3 (overhead terukur 40% di 0.36B, didominasi barrier).
+//   rms_norm_lora : rms_norm + t = mult·(x̂·Aᵀ) dari baris ternormalisasi di memori threadgroup (titik qkv, gate/up)
+//   silu_mul_lora : silu(g)·u + t_down dari h di memori threadgroup
+//   lora_down_t   : t = mult·(x·Aᵀ) (titik o; satu-satunya dispatch + barrier tambahan per layer)
+//   dmv_bf16_lora : SALINAN dmv_bf16 + epilog Σ_r t·B sebelum ditulis (kernel lama tidak diubah → jalur tanpa kartu
+//                   identik bit)
+// At disimpan transposed (C × K, kolom-kolom semua kartu termuat digabung; kartu tidak aktif → mult 0).
+#define LORA_MAX_DIM   8192
+#define LORA_MAX_INTER 12288
+struct LoraNormParams { int dim; float eps; int C; int rsum; int t_stride; int t_off; };
+struct LoraSiluParams { int inter; int C; int rsum; int t_stride; int t_off; };
+struct LoraDownTParams { int M; int K; int C; int rsum; int t_stride; int t_off; };
+struct LoraEpi { int R; int t_stride; int t_off; };
+
+kernel void rms_norm_lora(device const half* x [[buffer(0)]], device const half* weight [[buffer(1)]],
+                          device half* out [[buffer(2)]], constant LoraNormParams& p [[buffer(3)]],
+                          device const float* At [[buffer(4)]], device float* t [[buffer(5)]],
+                          constant float* mult [[buffer(6)]],
+                          uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int m = int(tg_x);
+    threadgroup float partial[8];
+    threadgroup half xs[LORA_MAX_DIM];
+    const int d4 = p.dim >> 2;
+    const device half4* xm = (const device half4*)(x + m * p.dim);
+    float ss = 0.0f;
+    for (int i = int(tid); i < d4; i += 256) { float4 v = float4(xm[i]); ss += dot(v, v); }
+    ss = simd_sum(ss);
+    if (lane == 0) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float total = simd_sum((lane < 8) ? partial[lane] : 0.0f);
+        if (lane == 0) partial[0] = rsqrt(total / float(p.dim) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = partial[0];
+    const device half4* wm = (const device half4*)weight;
+    device half4* om = (device half4*)(out + m * p.dim);
+    threadgroup half4* xs4 = (threadgroup half4*)xs;
+    for (int i = int(tid); i < d4; i += 256) {
+        const half4 v = half4(float4(xm[i]) * inv * float4(wm[i]));   // sama persis dengan rms_norm
+        om[i] = v; xs4[i] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int c = int(sg); c < p.C; c += 8) {
+        const device float* a = At + ulong(c) * ulong(p.dim);
+        float acc = 0.0f;
+        for (int k = int(lane); k < p.dim; k += 32) acc += float(xs[k]) * a[k];
+        acc = simd_sum(acc);
+        if (lane == 0) t[ulong(m) * ulong(p.t_stride) + ulong(p.t_off + c)] = acc * mult[c % p.rsum];
+    }
+}
+
+kernel void silu_mul_lora(device const half* g [[buffer(0)]], device const half* u [[buffer(1)]],
+                          device half* out [[buffer(2)]], constant LoraSiluParams& p [[buffer(3)]],
+                          device const float* At [[buffer(4)]], device float* t [[buffer(5)]],
+                          constant float* mult [[buffer(6)]],
+                          uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int m = int(tg_x);
+    threadgroup half hs[LORA_MAX_INTER];
+    const ulong off = ulong(m) * ulong(p.inter);
+    for (int i = int(tid); i < p.inter; i += 256) {
+        const float a = float(g[off + ulong(i)]);
+        const half h = half((a / (1.0f + exp(-a))) * float(u[off + ulong(i)]));   // sama persis dengan silu_mul
+        out[off + ulong(i)] = h; hs[i] = h;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int c = int(sg); c < p.C; c += 8) {
+        const device float* a = At + ulong(c) * ulong(p.inter);
+        float acc = 0.0f;
+        for (int k = int(lane); k < p.inter; k += 32) acc += float(hs[k]) * a[k];
+        acc = simd_sum(acc);
+        if (lane == 0) t[ulong(m) * ulong(p.t_stride) + ulong(p.t_off + c)] = acc * mult[c % p.rsum];
+    }
+}
+
+kernel void lora_down_t(device const half* x [[buffer(0)]], device const float* At [[buffer(1)]],
+                        device float* t [[buffer(2)]], constant LoraDownTParams& p [[buffer(3)]],
+                        constant float* mult [[buffer(4)]],
+                        uint tg_x [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int m = int(tg_x);
+    if (m >= p.M) return;
+    device const half* xr = x + ulong(m) * ulong(p.K);
+    for (int c = int(sg); c < p.C; c += 8) {
+        const device float* a = At + ulong(c) * ulong(p.K);
+        float acc = 0.0f;
+        for (int k = int(lane); k < p.K; k += 32) acc += float(xr[k]) * a[k];
+        acc = simd_sum(acc);
+        if (lane == 0) t[ulong(m) * ulong(p.t_stride) + ulong(p.t_off + c)] = acc * mult[c % p.rsum];
+    }
+}
+
+template <int MM, bool ADD>
+[[kernel]] void dmv_bf16_lora(device const half* x [[buffer(0)]], device const ushort* W [[buffer(1)]],
+                              device half* out [[buffer(4)]], constant QMVMultiParams& p [[buffer(5)]],
+                              device const float* t [[buffer(6)]], device const float* B [[buffer(7)]],
+                              constant LoraEpi& le [[buffer(8)]],
+                              uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]])
+{
+    const int K = p.K, N = p.N, M = p.M;
+    const int row0 = (int(tg) * 4 + int(sg)) * 2;
+    if (row0 >= N) return;
+    const int r1 = min(row0 + 1, N - 1);
+    float acc0[MM], acc1[MM];
+    #pragma unroll
+    for (int m = 0; m < MM; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+    const device ushort* w0 = W + ulong(row0) * ulong(K);
+    const device ushort* w1 = W + ulong(r1) * ulong(K);
+    for (int k = int(lane) * 8; k < K; k += 256) {
+        const ushort4 a0 = *((const device ushort4*)(w0 + k)), a1 = *((const device ushort4*)(w0 + k + 4));
+        const ushort4 b0 = *((const device ushort4*)(w1 + k)), b1 = *((const device ushort4*)(w1 + k + 4));
+        const float4 wa0 = float4(bf2f(a0.x), bf2f(a0.y), bf2f(a0.z), bf2f(a0.w)), wa1 = float4(bf2f(a1.x), bf2f(a1.y), bf2f(a1.z), bf2f(a1.w));
+        const float4 wb0 = float4(bf2f(b0.x), bf2f(b0.y), bf2f(b0.z), bf2f(b0.w)), wb1 = float4(bf2f(b1.x), bf2f(b1.y), bf2f(b1.z), bf2f(b1.w));
+        #pragma unroll
+        for (int m = 0; m < MM; ++m) {
+            const device half4* xp = (const device half4*)(x + ulong(m) * ulong(K) + ulong(k));
+            const float4 x0 = float4(xp[0]), x1 = float4(xp[1]);
+            acc0[m] += dot(wa0, x0) + dot(wa1, x1);
+            acc1[m] += dot(wb0, x0) + dot(wb1, x1);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < MM; ++m) {
+        const float s0 = simd_sum(acc0[m]), s1 = simd_sum(acc1[m]);
+        // epilog kartu: Σ_r t[m, t_off + r] · B[r, kolom] (lane membagi r)
+        device const float* tr = t + ulong(m) * ulong(le.t_stride) + ulong(le.t_off);
+        float l0 = 0.0f, l1 = 0.0f;
+        for (int r = int(lane); r < le.R; r += 32) {
+            const float tv = tr[r];
+            l0 += tv * B[ulong(r) * ulong(N) + ulong(row0)];
+            l1 += tv * B[ulong(r) * ulong(N) + ulong(r1)];
+        }
+        l0 = simd_sum(l0); l1 = simd_sum(l1);
+        if (lane == 0 && m < M) {
+            device half* o = out + ulong(m) * ulong(N);
+            if (ADD) { o[row0] = half(float(o[row0]) + s0 + l0); if (row0 + 1 < N) o[row0 + 1] = half(float(o[row0 + 1]) + s1 + l1); }
+            else     { o[row0] = half(s0 + l0);                  if (row0 + 1 < N) o[row0 + 1] = half(s1 + l1); }
+        }
+    }
+}
+template [[host_name("dmv_bf16_lora_1")]]     [[kernel]] decltype(dmv_bf16_lora<1, false>) dmv_bf16_lora<1, false>;
+template [[host_name("dmv_bf16_lora_2")]]     [[kernel]] decltype(dmv_bf16_lora<2, false>) dmv_bf16_lora<2, false>;
+template [[host_name("dmv_bf16_lora_4")]]     [[kernel]] decltype(dmv_bf16_lora<4, false>) dmv_bf16_lora<4, false>;
+template [[host_name("dmv_bf16_lora_8")]]     [[kernel]] decltype(dmv_bf16_lora<8, false>) dmv_bf16_lora<8, false>;
+template [[host_name("dmv_bf16_lora_1_add")]] [[kernel]] decltype(dmv_bf16_lora<1, true>)  dmv_bf16_lora<1, true>;
+template [[host_name("dmv_bf16_lora_2_add")]] [[kernel]] decltype(dmv_bf16_lora<2, true>)  dmv_bf16_lora<2, true>;
+template [[host_name("dmv_bf16_lora_4_add")]] [[kernel]] decltype(dmv_bf16_lora<4, true>)  dmv_bf16_lora<4, true>;
+template [[host_name("dmv_bf16_lora_8_add")]] [[kernel]] decltype(dmv_bf16_lora<8, true>)  dmv_bf16_lora<8, true>;

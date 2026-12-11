@@ -1,6 +1,19 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Bihaba Modular cards, step 4 (P4): fused card path for decode (target: runtime overhead ≤ 10–15%)
+- **Measured after P3** (`cek_kartu.py`, M1 Max): runtime 216 tok/s against 362 merged, a 40% overhead. P3 adds 14 dispatches and 4 barriers to each of the 19 crown layers, and the base has about 8 barriers per layer. A 0.36B model is overhead-bound, so the barriers dominate, not the arithmetic.
+- **Four new kernels** (`kernels.metal`). The old kernels are not changed at all, so the path without a card stays bit-identical:
+  - `rms_norm_lora`: rms_norm, then t = mult·(x̂·Aᵀ) from the normalized row already in threadgroup memory (q/k/v and gate/up sites);
+  - `silu_mul_lora`: silu(g)·u, then t_down from h in threadgroup memory;
+  - `dmv_bf16_lora`: a copy of `dmv_bf16` with an epilogue that adds Σ t·B before writing, also with the residual added;
+  - `lora_down_t`: only for o, whose input comes from attention. It is the one extra dispatch and barrier left per layer.
+- **Data:** at load, A is stored transposed (C × K, so lanes read consecutive addresses), and A and B are combined for all loaded cards in each layer. An inactive card gets multiplier 0, so switching cards rebuilds nothing; only the multiplier vector (Σ rank floats) changes per request.
+- **When the fused path is used:** a card is active on the layer, M ≤ 8 (decode and speculative verification), every target is bf16, dim ≤ 8192 and inter ≤ 12288 (threadgroup memory). Otherwise, including prefill and quantized bases, the P3 path is used; it already passes golden. `BIHABA_LORA_FUSE=0` forces P3 for comparison.
+- **Rounding:** the epilogue rounds W·x + card once, where P3 rounds twice. Golden still decides, with the near-tie tolerance.
+- **`cek_kartu.py`** adds variant B0 (P3 without fusion) and prints the overhead of both against merged. Residency also keeps the fused buffers.
+- **Offline tests:** all five parameter structs are the same in C++ and Metal, the kernels and instances exist, and the threadgroup memory limits match the host check. The Metal kernels were syntax-checked as C++ with stub headers; they have not been compiled for Metal here.
+
 ### Bihaba Modular cards, step 3 (P3): cards in generation (runtime, hot swap per request) and merged variant
 - **Runtime:** a request's `cards` field (`{"name": alpha}`) selects the active cards for that request only.
   - The selection is set at the start of every request, including bake and clear, so a card never carries over from the previous request.

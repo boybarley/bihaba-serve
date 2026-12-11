@@ -440,6 +440,13 @@ struct TransformerEngine {
     id<MTLBuffer> b_lora_t = nil;  // MAX_P × lora_lt float
     int lora_lt = 0, lora_rsum = 0;
     std::vector<id<MTLBuffer>> merged_bufs;
+    // P4 (terfusi, decode M ≤ MAX_M, base bf16): A transposed + B gabungan semua kartu termuat per layer; kartu tidak
+    // aktif → mult 0. BIHABA_LORA_FUSE=0 → jalur P3 (tidak terfusi) untuk banding.
+    struct LoraFused { id<MTLBuffer> At_qkv = nil, At_o = nil, At_gu = nil, At_d = nil; id<MTLBuffer> B[LK_N] = {}; bool ok = false; };
+    std::vector<LoraFused> lora_fused;
+    std::vector<float> lora_mult;      // panjang lora_rsum: scale·α kartu aktif, 0 untuk yang tidak aktif
+    bool lora_fuse = true;
+    id<MTLComputePipelineState> pso_rms_lora = nil, pso_silu_lora = nil, pso_down_t = nil, pso_dmv_lora[4][2] = {};
     id<MTLBuffer> b_dg = nil, b_du = nil;
     id<MTLComputePipelineState> pso_qmv1[9], pso_qmv1_add[9];
     id<MTLComputePipelineState> pso_qmvm[9], pso_qmvm_add[9], pso_sw[9];
@@ -812,6 +819,15 @@ struct TransformerEngine {
         pso_rms           = make_pso(dev, lib, "rms_norm",                false, bf);
         pso_lora_down     = make_pso(dev, lib, "lora_down",               false, bf);
         pso_lora_up       = make_pso(dev, lib, "lora_up_add",             false, bf);
+        pso_rms_lora      = make_pso(dev, lib, "rms_norm_lora",           false, bf);
+        pso_silu_lora     = make_pso(dev, lib, "silu_mul_lora",           false, bf);
+        pso_down_t        = make_pso(dev, lib, "lora_down_t",             false, bf);
+        {   const char* mmn[4] = {"1", "2", "4", "8"};
+            for (int i = 0; i < 4; ++i) {
+                pso_dmv_lora[i][0] = make_pso(dev, lib, (std::string("dmv_bf16_lora_") + mmn[i]).c_str(), false, bf);
+                pso_dmv_lora[i][1] = make_pso(dev, lib, (std::string("dmv_bf16_lora_") + mmn[i] + "_add").c_str(), false, bf);
+            }
+        }
         pso_null          = make_pso(dev, lib, "null_kernel",             false, bf);
         pso_rep           = make_pso(dev, lib, "apply_rep_penalty_rows",  false, bf);
         pso_qmm4_mmaP     = make_pso(dev, lib, "qmm_4b_mmaP",             false, bf);
@@ -1112,6 +1128,95 @@ struct TransformerEngine {
         if (!b_dg) b_dg = [dev newBufferWithLength:size_t(MAX_P) * size_t(dense_inter) * 2 options:MTLResourceStorageModeShared];
         if (!b_du) b_du = [dev newBufferWithLength:size_t(MAX_P) * size_t(dense_inter) * 2 options:MTLResourceStorageModeShared];
         lora_layer_on.assign(size_t(n_layers), 0);
+        lora_mult.assign(size_t(lora_rsum), 0.0f);
+        // P4: buffer terfusi per layer (hanya bila semua target bf16 dan dimensi muat di memori threadgroup kernel)
+        if (const char* fv = getenv("BIHABA_LORA_FUSE")) lora_fuse = atoi(fv) != 0;
+        lora_fused.assign(size_t(n_layers), {});
+        if (!lora_fuse || dim > 8192 || dense_inter > 12288) return;   // = LORA_MAX_DIM / LORA_MAX_INTER di kernels.metal
+        const int R = lora_rsum;
+        auto mkf = [&](size_t n) { id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(n * 4, 16) options:MTLResourceStorageModeShared];
+                                   memset([b contents], 0, std::max<size_t>(n * 4, 16)); return b; };
+        for (int l = 0; l < n_layers; ++l) {
+            bool any = false, bf16 = true;
+            for (const auto& c : cards) for (int k = 0; k < LK_N; ++k) if (c.L[size_t(l)][size_t(k)].a) any = true;
+            if (!any) continue;
+            for (int k = 0; k < LK_N; ++k) if (lora_target(l, k)->bits != 16) bf16 = false;
+            if (!bf16) continue;
+            LoraFused& F = lora_fused[size_t(l)];
+            const auto& L = layers[size_t(l)];
+            // At_site (baris = kolom t: kunci lokal × R + offset kartu + r; kolom = indeks input k)
+            auto fillAt = [&](id<MTLBuffer> At, int K, std::initializer_list<int> keys) {
+                float* dst = (float*)[At contents];
+                int kl = 0;
+                for (int key : keys) {
+                    for (const auto& c : cards) {
+                        const LoraMod& m = c.L[size_t(l)][size_t(key)];
+                        if (!m.a) continue;
+                        const float* A = (const float*)[m.a contents];           // K × r (row-major)
+                        for (int r = 0; r < m.rank; ++r)
+                            for (int k = 0; k < K; ++k) dst[size_t(kl * R + c.roff + r) * size_t(K) + size_t(k)] = A[size_t(k) * size_t(m.rank) + size_t(r)];
+                    }
+                    ++kl;
+                }
+            };
+            F.At_qkv = mkf(size_t(3 * R) * size_t(dim));      fillAt(F.At_qkv, dim, {LK_Q, LK_K, LK_V});
+            F.At_o   = mkf(size_t(R) * size_t(L.o.K));        fillAt(F.At_o, L.o.K, {LK_O});
+            F.At_gu  = mkf(size_t(2 * R) * size_t(dim));      fillAt(F.At_gu, dim, {LK_GATE, LK_UP});
+            F.At_d   = mkf(size_t(R) * size_t(L.down.K));     fillAt(F.At_d, L.down.K, {LK_DOWN});
+            for (int k = 0; k < LK_N; ++k) {                  // B gabungan: R × N (baris = offset kartu + r)
+                const int N = lora_target(l, k)->N;
+                F.B[k] = mkf(size_t(R) * size_t(N));
+                float* dst = (float*)[F.B[k] contents];
+                for (const auto& c : cards) {
+                    const LoraMod& m = c.L[size_t(l)][size_t(k)];
+                    if (!m.a) continue;
+                    memcpy(dst + size_t(c.roff) * size_t(N), [m.b contents], size_t(m.rank) * size_t(N) * 4);
+                }
+            }
+            F.ok = true;
+        }
+    }
+    // Encoder P4 (lihat kernels.metal: struktur di bawah = struct Lora*Params di sana).
+    struct LoraNormParamsH { int dim; float eps; int C, rsum, t_stride, t_off; };
+    struct LoraSiluParamsH { int inter, C, rsum, t_stride, t_off; };
+    struct LoraDownTParamsH { int M, K, C, rsum, t_stride, t_off; };
+    struct LoraEpiH { int R, t_stride, t_off; };
+    void enc_rms_lora(id<MTLComputeCommandEncoder> e, int M, const BufSlice& w, id<MTLBuffer> At, int C, int t_off) {
+        LoraNormParamsH p{dim, rms_eps, C, lora_rsum, lora_lt, t_off};
+        set_pso(e, pso_rms_lora);
+        [e setBuffer:b_x offset:0 atIndex:0]; [e setBuffer:w.buf offset:w.off atIndex:1];
+        [e setBuffer:b_xn offset:0 atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
+        [e setBuffer:At offset:0 atIndex:4]; [e setBuffer:b_lora_t offset:0 atIndex:5];
+        [e setBytes:lora_mult.data() length:lora_mult.size() * sizeof(float) atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger(M), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    void enc_silu_lora(id<MTLComputeCommandEncoder> e, int M, int inter, id<MTLBuffer> At, int t_off) {
+        LoraSiluParamsH p{inter, lora_rsum, lora_rsum, lora_lt, t_off};
+        set_pso(e, pso_silu_lora);
+        [e setBuffer:b_dg offset:0 atIndex:0]; [e setBuffer:b_du offset:0 atIndex:1];
+        [e setBuffer:b_dense_h offset:0 atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
+        [e setBuffer:At offset:0 atIndex:4]; [e setBuffer:b_lora_t offset:0 atIndex:5];
+        [e setBytes:lora_mult.data() length:lora_mult.size() * sizeof(float) atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger(M), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    void enc_down_t(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> x, int K, id<MTLBuffer> At, int t_off) {
+        LoraDownTParamsH p{M, K, lora_rsum, lora_rsum, lora_lt, t_off};
+        set_pso(e, pso_down_t);
+        [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:At offset:0 atIndex:1];
+        [e setBuffer:b_lora_t offset:0 atIndex:2]; [e setBytes:&p length:sizeof(p) atIndex:3];
+        [e setBytes:lora_mult.data() length:lora_mult.size() * sizeof(float) atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger(M), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    void enc_dense_lora(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> inp, const QTensor& qt, id<MTLBuffer> outp,
+                        bool add_res, id<MTLBuffer> B, int t_off) {
+        const int mi = M <= 1 ? 0 : M <= 2 ? 1 : M <= 4 ? 2 : 3;
+        set_pso(e, pso_dmv_lora[mi][add_res ? 1 : 0]);
+        QMVMultiParams p{M, qt.K, qt.N, 0};
+        LoraEpiH le{lora_rsum, lora_lt, t_off};
+        [e setBuffer:inp offset:0 atIndex:0]; [e setBuffer:qt.w_buf offset:qt.w atIndex:1];
+        [e setBuffer:outp offset:0 atIndex:4]; [e setBytes:&p length:sizeof(p) atIndex:5];
+        [e setBuffer:b_lora_t offset:0 atIndex:6]; [e setBuffer:B offset:0 atIndex:7]; [e setBytes:&le length:sizeof(le) atIndex:8];
+        [e dispatchThreadgroups:MTLSizeMake(NSUInteger((qt.N + 7) / 8), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     // Field "cards" request → kartu aktif. Kosong/tidak ada = tanpa kartu (jalur base apa adanya).
     bool set_active_cards(NSDictionary* rc, std::string& err) {
@@ -1146,6 +1251,13 @@ struct TransformerEngine {
             }
         }
         lora_sig = sig;
+        if (!lora_mult.empty()) {
+            std::fill(lora_mult.begin(), lora_mult.end(), 0.0f);
+            for (const auto& la : lora_act) {
+                const LoraCard& c = cards[size_t(la.card)];
+                for (int r = 0; r < c.rank; ++r) lora_mult[size_t(c.roff + r)] = la.mult;
+            }
+        }
         if (!lora_layer_on.empty()) {
             std::fill(lora_layer_on.begin(), lora_layer_on.end(), 0);
             for (const auto& la : lora_act)
@@ -1292,14 +1404,27 @@ struct TransformerEngine {
     void enc_layer(id<MTLComputeCommandEncoder> e, int M, int l, int pos) {
         const auto& L = layers[l];
         NormParams np{dim, rms_eps};
-        set_pso(e, pso_rms);
-        [e setBuffer:b_x offset:0 atIndex:0]; [e setBuffer:L.in_norm.buf offset:L.in_norm.off atIndex:1];
-        [e setBuffer:b_xn offset:0 atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        const bool lo = !lora_act.empty() && lora_layer_on[size_t(l)];   // kartu aktif di layer ini (1.8.6.dev2)
+        // P4: jalur terfusi (decode, base bf16) — tanpa dispatch/barrier tambahan kecuali satu di titik o.
+        const bool fz = lo && lora_fuse && M <= MAX_M && !lora_fused.empty() && lora_fused[size_t(l)].ok;
+        const LoraFused* F = fz ? &lora_fused[size_t(l)] : nullptr;
+        const int R = lora_rsum;
+        if (fz) enc_rms_lora(e, M, L.in_norm, F->At_qkv, 3 * R, LK_Q * R);
+        else {
+            set_pso(e, pso_rms);
+            [e setBuffer:b_x offset:0 atIndex:0]; [e setBuffer:L.in_norm.buf offset:L.in_norm.off atIndex:1];
+            [e setBuffer:b_xn offset:0 atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         bar(e);
 
+        if (fz) {
+            enc_dense_lora(e, M, b_xn, L.q, b_q, false, F->B[LK_Q], LK_Q * R);
+            enc_dense_lora(e, M, b_xn, L.k, b_k, false, F->B[LK_K], LK_K * R);
+            enc_dense_lora(e, M, b_xn, L.v, b_v, false, F->B[LK_V], LK_V * R);
+            bar(e);
+        } else {
         // Concurrent Q, K, V projections!
-        const bool lo = !lora_act.empty() && lora_layer_on[size_t(l)];   // kartu aktif di layer ini (1.8.6.dev2)
         enc_qmv(e, M, b_xn, L.q, b_q, false);
         enc_qmv(e, M, b_xn, L.k, b_k, false);
         enc_qmv(e, M, b_xn, L.v, b_v, false);
@@ -1308,6 +1433,7 @@ struct TransformerEngine {
         if (lo && (lora_has(l, LK_Q) || lora_has(l, LK_K) || lora_has(l, LK_V))) {
             lora_up_keys(e, M, l, {{LK_Q, b_q}, {LK_K, b_k}, {LK_V, b_v}});   // sebelum q/k-norm + RoPE
             bar(e);
+        }
         }
 
         TrRopeParams rp{M, n_heads, n_kv_heads, head_dim, pos, max_seq, L.has_qkv_bias ? 1 : 0, L.has_qk_norm ? 1 : 0, rms_eps};
@@ -1356,16 +1482,37 @@ struct TransformerEngine {
             bar(e);
         }
 
-        enc_qmv(e, M, b_att, L.o, b_x, true);
-        if (lo) lora_down_keys(e, M, l, b_att, L.o.K, {LK_O});
-        bar(e);
-        if (lo && lora_has(l, LK_O)) { lora_up_keys(e, M, l, {{LK_O, b_x}}); bar(e); }
+        if (fz) {
+            enc_down_t(e, M, b_att, L.o.K, F->At_o, LK_O * R);
+            bar(e);
+            enc_dense_lora(e, M, b_att, L.o, b_x, true, F->B[LK_O], LK_O * R);
+            bar(e);
+        } else {
+            enc_qmv(e, M, b_att, L.o, b_x, true);
+            if (lo) lora_down_keys(e, M, l, b_att, L.o.K, {LK_O});
+            bar(e);
+            if (lo && lora_has(l, LK_O)) { lora_up_keys(e, M, l, {{LK_O, b_x}}); bar(e); }
+        }
 
-        set_pso(e, pso_rms);
-        [e setBuffer:b_x offset:0 atIndex:0]; [e setBuffer:L.post_norm.buf offset:L.post_norm.off atIndex:1];
-        [e setBuffer:b_xn offset:0 atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (fz) enc_rms_lora(e, M, L.post_norm, F->At_gu, 2 * R, LK_GATE * R);
+        else {
+            set_pso(e, pso_rms);
+            [e setBuffer:b_x offset:0 atIndex:0]; [e setBuffer:L.post_norm.buf offset:L.post_norm.off atIndex:1];
+            [e setBuffer:b_xn offset:0 atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         bar(e);
+
+        if (fz) {
+            enc_dense_lora(e, M, b_xn, L.gate, b_dg, false, F->B[LK_GATE], LK_GATE * R);
+            enc_dense_lora(e, M, b_xn, L.up, b_du, false, F->B[LK_UP], LK_UP * R);
+            bar(e);
+            enc_silu_lora(e, M, L.gate.N, F->At_d, LK_DOWN * R);
+            bar(e);
+            enc_dense_lora(e, M, b_dense_h, L.down, b_x, true, F->B[LK_DOWN], LK_DOWN * R);
+            bar(e);
+            return;
+        }
 
         if (lo && (lora_has(l, LK_GATE) || lora_has(l, LK_UP))) {
             // Kartu di gate/up: proyeksi terpisah (tanpa swiglu terfusi) agar suku kartu masuk SEBELUM silu.
@@ -2310,6 +2457,10 @@ int main(int argc, char** argv) {
             for (const auto& c : eng.cards)                      // kartu (A/B) + buffer kerjanya
                 for (const auto& row : c.L) for (const auto& m : row) { if (m.a) rb.push_back(m.a); if (m.b) rb.push_back(m.b); }
             if (eng.b_lora_t) rb.push_back(eng.b_lora_t);
+            for (const auto& F : eng.lora_fused) {               // P4: A transposed + B gabungan
+                for (id<MTLBuffer> b : {F.At_qkv, F.At_o, F.At_gu, F.At_d}) if (b) rb.push_back(b);
+                for (int k = 0; k < LK_N; ++k) if (F.B[k]) rb.push_back(F.B[k]);
+            }
             if (g_rset.start(eng.dev, rb))
                 fprintf(stderr, "▸ residency: %d buffer, %.1f GB dijaga ter-wire GPU hingga %.0f s setelah request terakhir\n",
                         g_rset.n, g_rset.bytes / 1e9, g_rset.keep_s);

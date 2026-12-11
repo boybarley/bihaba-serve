@@ -760,11 +760,20 @@ class TestLoraEngineContract(unittest.TestCase):
         m = (root / "engines/transformer/main.mm").read_text()
         self.assertIn("kernel void lora_down(", k)
         self.assertIn("kernel void lora_up_add(", k)
-        metal = re.search(r"struct LoraParams \{([^}]*)\}", k).group(1)
-        host = re.search(r"struct LoraParamsH \{([^}]*)\}", m).group(1)
         norm = lambda body: re.findall(r"(int|float)\s+([\w\s,]+?);", body)   # noqa: E731
         flat = lambda body: [(t, n.strip()) for t, ns in norm(body) for n in ns.split(",")]   # noqa: E731
-        self.assertEqual(flat(metal), flat(host))
+        for name in ("LoraParams", "LoraNormParams", "LoraSiluParams", "LoraDownTParams", "LoraEpi"):
+            metal = re.search(r"struct %s \{([^}]*)\}" % name, k).group(1)
+            host = re.search(r"struct %sH \{([^}]*)\}" % name, m).group(1)
+            self.assertEqual(flat(metal), flat(host), name)
+        for kern in ("rms_norm_lora", "silu_mul_lora", "lora_down_t"):
+            self.assertIn(f"kernel void {kern}(", k)
+        for inst in ("dmv_bf16_lora_1", "dmv_bf16_lora_8_add"):
+            self.assertIn(f'host_name("{inst}")', k)
+        # batas memori threadgroup kernel terfusi = batas yang dicek host sebelum memakai jalur terfusi
+        self.assertIn("#define LORA_MAX_DIM   8192", k)
+        self.assertIn("#define LORA_MAX_INTER 12288", k)
+        self.assertIn("dim > 8192 || dense_inter > 12288", m)
         for arg in ("--card", "--card-check", "--lora-test", "--lora-layer", "--lora-key", "--lora-mult"):
             self.assertIn(f'"{arg}"', m)
         self.assertIn('#include "lora.h"', m)

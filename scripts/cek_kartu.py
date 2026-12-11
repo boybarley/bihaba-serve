@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -187,19 +188,38 @@ def main():
          [("base", None), ("runtime", {card0.name: 1.0}), ("base", None)]),
         (f"C. varian lebur {card0.name} (α 1)", {"cards": [(card0.name, card0.path, None)], "merge": {card0.name: 1.0}},
          [("merged", None)]),
+        # P4: jalur kartu tidak terfusi (P3) sebagai pembanding ketepatan & kecepatan
+        (f"B0. kartu {card0.name}, TANPA fusi (BIHABA_LORA_FUSE=0)", {"cards": [(card0.name, card0.path, None)],
+                                                                      "_env": {"BIHABA_LORA_FUSE": "0"}},
+         [("runtime", {card0.name: 1.0})]),
     ]
     for title, kw, seq in variants:
+        kw = dict(kw)
+        env_over = kw.pop("_env", {})
         if any(m not in g["modes"] for m, _ in seq):
             print(f"  ── {title}: golden tanpa mode {[m for m, _ in seq]} — dilewati")
             continue
-        for spec in (7, 0):
+        for spec in ((7,) if env_over else (7, 0)):
             print(f"  ── {title}, spekulasi {'aktif' if spec else 'mati'}")
-            d = EngineDaemon(info, ROOT, max_spec=spec, session_cache=False, **kw)
+            old = {k: os.environ.get(k) for k in env_over}
+            os.environ.update(env_over)
+            try:
+                d = EngineDaemon(info, ROOT, max_spec=spec, session_cache=False, **kw)
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            mode_key = "runtime_tanpa_fusi" if env_over else None
             try:
                 for p in g["prompts"]:
                     for mode, cards_req in seq:
-                        good, _ = check(d, p, mode, cards_req)
+                        good, tps = check(d, p, mode, cards_req)
                         ok &= good
+                        if mode_key and tps:                       # pisahkan kecepatan tanpa fusi dari runtime terfusi
+                            speed[mode].pop()
+                            speed.setdefault(mode_key, []).append(tps)
             finally:
                 d.close()
     if speed:
@@ -207,8 +227,10 @@ def main():
         line = ", ".join(f"{m} {v:.0f}" for m, v in med.items())
         print(f"▸ decode median (tok/s): {line}")
         if "runtime" in med and "merged" in med:
-            print(f"  overhead kartu runtime vs lebur: {(1 - med['runtime'] / med['merged']) * 100:.1f}% "
-                  f"(target P4 ≤ 10–15%; ini kernel belum difusi)")
+            ov = (1 - med["runtime"] / med["merged"]) * 100
+            print(f"  overhead kartu runtime (terfusi) vs lebur: {ov:.1f}% (target P4 ≤ 10–15%)")
+            if "runtime_tanpa_fusi" in med:
+                print(f"  overhead tanpa fusi (P3): {(1 - med['runtime_tanpa_fusi'] / med['merged']) * 100:.1f}%")
     print("LULUS" if ok else "GAGAL")
     sys.exit(0 if ok else 1)
 
