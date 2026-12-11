@@ -451,7 +451,9 @@ struct Qwen35Engine {
     // Opt-in: BIHABA_PIPE=1 (default mati sampai diukur per kelas di Mac, aturan §0).
     id<MTLBuffer> b_ring = nil;                  // 2 slot token (offset 0 dan 256)
     id<MTLCommandBuffer> pipe_cb[2] = {nil, nil};
-    bool pipe = false, pipe_in = false, pipe_out = false, pipe_nowait = false, pipe_pp = false;
+    // 1.8.6.dev2: bawaan NYALA setelah diukur di Mac (9B 58→61, MoE 111→120, 27B 19→20 tok/s; uji_semua identik,
+    // bench identik/buang 128/128, cek_antrean + cek_sela LULUS). BIHABA_PIPE=0 → loop biasa.
+    bool pipe = true, pipe_in = false, pipe_out = false, pipe_nowait = false, pipe_pp = false;
     NSUInteger pipe_in_off = 0, pipe_out_off = 0;
     int pipe_last_slot = 0;
     bool pipe_ready() const {
@@ -1370,7 +1372,7 @@ struct Qwen35Engine {
         w16_fused = !is_moe;   // 1.7.2.dev4: MoE tidak untung (decode 101→100) dan jawabannya bergeser → kelas MoE tetap kernel lama
         if (const char* fv = getenv("BIHABA_W16_FUSED")) w16_fused = atoi(fv) != 0;
         if (const char* sv = getenv("BIHABA_SPIN_WAIT")) spin_wait = atoi(sv) != 0;
-        if (const char* pv = getenv("BIHABA_PIPE")) pipe = atoi(pv) != 0;   // 1.8.6.dev2: opt-in
+        if (const char* pv = getenv("BIHABA_PIPE")) pipe = atoi(pv) != 0;   // 1.8.6.dev2: bawaan nyala, 0 = mati
         if (const char* mm = getenv("BIHABA_MMA_MIN_M4")) { const int v = atoi(mm); if (v >= 2 && v <= 8) g_mma_min_m4 = v; }   // uji ambang MMA, bawaan 4
         if (const char* gv = getenv("BIHABA_MOE_GROUP")) moe_group = std::max(0, std::min(2, atoi(gv)));
         if (const char* sv = getenv("BIHABA_SW1")) use_sw1 = atoi(sv) != 0;

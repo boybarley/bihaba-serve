@@ -22,11 +22,22 @@
 - 3-row verification is the most expensive step per token (dense FFN 2.54× a decode step at M=3, 1.41× at M=2). llama.cpp PR #29869 (Oct 2026) moved 2–16-row Metal mat-muls to 8×8 simdgroup MMA, because mat-vec cost grows with every row; on an M3 Ultra MMA won from 3 rows for Q4_K and from 2 for most types. Our `qmm_*_mma8` already handles any M ≤ 8 (rows past M are zero-filled), but only from M=4.
 - `BIHABA_MMA_MIN_M4=2|3` lowers that threshold for 4/2-bit so the `n2=`/`n3=` cost lines can be compared on an M1 Max. The default stays 4. With it set, M=2..3 verification is no longer bit-identical to M=1 decode, as M≥4 already is.
 
-### Pipelined greedy decode for the qwen35 engine (opt-in, `BIHABA_PIPE=1`, not yet measured)
+### Pipelined greedy decode for the qwen35 engine (on by default, `BIHABA_PIPE=0` turns it off)
+- **Measured on the Mac (M1 Max):**
+
+  | Model | Without pipe | Pipelined | Gain |
+  |---|---|---|---|
+  | 9B (bench) | 58.3 | **60.6 tok/s** | **+3.9%** |
+  | Bihaba MoE (bench) | 111.3 | **120.3 tok/s** | **+8.1%** |
+  | 27B (`uji_semua`) | 19 | **20** | |
+
+  Both bench checks pass, identical 128/128 and discarded-step 128/128. `BIHABA_PIPE=1 uji_semua` passes everything with identical answers. On a server with the pipe on, `cek_antrean` passes: answers with `seed` stay identical under concurrency. `cek_sela` also passes: preemption works with the discarded pipeline step, and the long answer now takes 3.6 s instead of 4.1–4.2 s. All the acceptance criteria are met, so the pipe is on by default, as in the transformer engine since 1.8.4.dev19.
+- **Greedy only** (temperature 0, no repetition penalty), and not while speculation has a draft. Chat with sampling, such as the Web Console default of 0.6, does not gain; that would need sampling on the GPU.
+- **`BIHABA_MMA_MIN_M4=3` measured (9B):** 3-row verification gets more expensive, n3 42.8 → 51.7 ms. The dense FFN at M=3 takes 31.85 ms, the same as M=8 (32.06 ms), because mma8 pads 3 rows to 8. Moving the threshold is not the answer; a dedicated 2–4-row kernel that reads each weight once for several rows is the next candidate. The default stays 4, and the variable stays as a measuring tool.
 - **What:** the transformer engine has overlapped decode steps since 1.8.4.dev18 (step N+1 is submitted before step N finishes, +22% on 0.3B). qwen35 was left out (§37.5) because the extra step at EOS updates the DeltaNet/conv state in place and cannot be rewound. Now each DeltaNet layer has a second state buffer: the pipelined step reads the current state and writes the other one, and the engine swaps the two. Throwing away the extra step is just swapping back, so it costs no extra memory traffic and the arithmetic is the same as before.
 - **Scope:** greedy M=1 without repetition penalty, dense and MoE Qwen3.5. Qwen4 (CPU PLE needs the token) and requests with images (CPU MRoPE) keep the normal loop. When n-gram speculation has a draft, the loop leaves the pipeline for that step.
-- **Cost:** one extra copy of the DeltaNet/conv state (about 48 MB on 9B), only with `BIHABA_PIPE=1`. Off by default.
-- **Not measured yet** (written on Linux, not compiled). The expected gain is a guess from the measured CPU–GPU gap (0.52 ms of 17.46 ms on 9B): about +3% decode on 9B, more on MoE, about +1% on 27B. The bench prints the pipelined and unpipelined numbers side by side, checks that the tokens are identical, and checks that a thrown-away step leaves the same output (`identik N/N, buang N/N`). If either check fails, the bench line falls back to the normal number.
+- **Cost:** one extra copy of the DeltaNet/conv state (about 48 MB on 9B).
+- **Bench checks:** the bench prints the pipelined and unpipelined numbers side by side, checks that the tokens are identical, and checks that a thrown-away step leaves the same output (`identik N/N, buang N/N`). If either check fails, the bench line falls back to the normal number.
 
 ### The first request after a pause is no longer slow (Metal residency)
 - **Measured** with `scripts/cek_ttft.py --idle` on Bihaba MoE: after 10 s or more of idle, a 22-token prefill took 460–480 ms instead of 83 ms. macOS read 0–11 MB back from disk, so the pages were still in RAM. The weights are file mappings wrapped with `newBufferWithBytesNoCopy`; Metal wires such a buffer only while a command uses it and releases it about 2 s later, so the next request waited for the weights to be wired again. It was not a cold start, and not a new-conversation path: `--awal` showed only the first request after a pause is slow.

@@ -1028,7 +1028,7 @@ class TestQwen35Pipe(unittest.TestCase):
         for name in ("deltanet_conv1d_silu_m1_pp", "deltanet_recurrent_m1_pp"):
             self.assertIn(f"kernel void {name}(", k)
             self.assertIn(f'"{name}"', m)
-        self.assertIn("bool pipe = false", m)            # mati bawaan
+        self.assertIn("bool pipe = true", m)             # nyala bawaan sejak diukur (BIHABA_PIPE=0 mematikan)
         self.assertIn('getenv("BIHABA_PIPE")', m)
         self.assertIn("!q4 && !vis.active", m)            # Qwen4 dan visi tidak ikut
 
