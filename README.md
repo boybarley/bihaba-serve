@@ -316,6 +316,8 @@ curl localhost:8090/v1/chat/completions -d '{"cards":{"coding":0.7},"messages":[
 - The session cache keys on the card set and alpha.
 - When a card change fails, the old engine keeps serving.
 
+**Model defaults.** Modular packages get their own sampling defaults: `generation_config.json`, otherwise 0.8 / 0.8 / 20. Their answers also stop automatically when they start looping (the last 48 tokens contain ≤ 4 distinct tokens). Other models are unchanged.
+
 **Console.** When the active model has a bank, the CARDS section appears in the right panel. It has per-card on/off with an α slider, load/unload/merge, **A/B** (the last message answered by the base and by the cards side by side, same seed) and the last tok/s per mode.
 
 **Speed** (M1 Max, 0.36B base, decode): base 364 tok/s; one runtime card 302 tok/s (17.5% overhead with the fused kernels); merged variant 366 tok/s. Checks: `scripts/cek_kartu.py` (golden) and `scripts/cek_kartu_api.py` (API).

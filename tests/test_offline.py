@@ -1460,6 +1460,71 @@ class TestGate(unittest.TestCase):
         self.assertEqual((pos, got), ([1], [1]))
 
 
+FAKE_ECHO_ENGINE = r'''
+import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    print(json.dumps({"tok": 5}), flush=True)
+    print(json.dumps({"done": True, "tokens": 0, "req": {k: req.get(k) for k in ("temperature", "top_p", "top_k", "min_p")}}), flush=True)
+'''
+
+
+@unittest.skipIf(os.name == "nt", "butuh pipe POSIX")
+class TestModelDefaultsLoopGuard(unittest.TestCase):
+    """P7: default sampling per model (hanya paket modular) dan pengaman loop; model lain tidak berubah."""
+
+    def _d(self, engine, **attrs):
+        import subprocess
+        from bihaba_serve.daemon import EngineDaemon
+        d = object.__new__(EngineDaemon)
+        d.proc = subprocess.Popen([sys.executable, "-c", engine], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  text=True, bufsize=1)
+        d.lock = threading.Lock()
+        d.tok = _Tok()
+        d.default_temp, d.default_rep_pen, d.baked_toks, d.can_cancel = 0.6, 1.0, 0, False
+        for k, v in attrs.items():
+            setattr(d, k, v)
+        self.addCleanup(lambda: (d.proc.kill(), d.proc.wait(), d.proc.stdin.close(), d.proc.stdout.close()))
+        return d
+
+    def _req(self, d, **kw):
+        return [e for e in d.stream_prompt_ids([1], max_tokens=4, **kw) if e.get("done")][0]["stats"]["req"]
+
+    def test_defaults_resolution(self):
+        old = self._d(FAKE_ECHO_ENGINE)                                   # model biasa: default lama persis
+        self.assertEqual(self._req(old), {"temperature": 0.6, "top_p": 0.95, "top_k": 40, "min_p": 0.05})
+        mod = self._d(FAKE_ECHO_ENGINE, gen_defaults={"temperature": 0.8, "top_p": 0.8, "top_k": 20}, default_temp=0.8)
+        self.assertEqual(self._req(mod), {"temperature": 0.8, "top_p": 0.8, "top_k": 20, "min_p": 0.05})
+        self.assertEqual(self._req(mod, temperature=0.0, top_p=0.5, top_k=3),   # request selalu menang
+                         {"temperature": 0.0, "top_p": 0.5, "top_k": 3, "min_p": 0.05})
+
+    def test_loop_guard_stops_degenerate_output(self):
+        d = self._d(FAKE_ENGINE, loop_guard=(48, 4))
+        evs = list(d.stream_prompt_ids([1, 2] * 40, max_tokens=100))
+        self.assertEqual(len("".join(e.get("delta", "") for e in evs)), 48)   # berhenti tepat di jendela pertama
+        st = evs[-1]["stats"]
+        self.assertTrue(st["loop_guard"])
+        self.assertEqual(st["finish_reason"], "stop")
+        varied = self._d(FAKE_ENGINE, loop_guard=(48, 4))                    # teks bervariasi: tidak tersentuh
+        evs = list(varied.stream_prompt_ids([(i % 9) + 1 for i in range(80)], max_tokens=100))
+        self.assertEqual(len("".join(e.get("delta", "") for e in evs)), 80)
+        self.assertNotIn("loop_guard", evs[-1]["stats"])
+        off = self._d(FAKE_ENGINE)                                           # tanpa pengaman (model lain): tidak berubah
+        evs = list(off.stream_prompt_ids([1, 2] * 40, max_tokens=100))
+        self.assertEqual(len("".join(e.get("delta", "") for e in evs)), 80)
+
+    def test_only_modular_packages_get_defaults(self):
+        from types import SimpleNamespace as NS
+        from bihaba_serve.daemon import model_gen_defaults, MODULAR_SAMPLING
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "generation_config.json").write_text(json.dumps({"temperature": 0.7, "top_k": 30,
+                                                                          "eos_token_id": [65510, 65512]}))
+            self.assertEqual(model_gen_defaults(NS(path=Path(td), modular=False)), {})
+            self.assertEqual(model_gen_defaults(NS(path=Path(td), modular=True)),
+                             {"temperature": 0.7, "top_k": 30, "top_p": MODULAR_SAMPLING["top_p"]})
+            self.assertEqual(model_gen_defaults(NS(path=Path(td) / "tidak-ada", modular=True)), MODULAR_SAMPLING)
+
+
 class _CardD:
     """EngineDaemon tiruan untuk tes kartu P5: mencatat argumen start + kwargs generasi."""
     fail = False
@@ -1545,6 +1610,14 @@ class TestCardsAPI(unittest.TestCase):
         self.assertIs(p.get_daemon(f"{X}+coding"), a)                               # alias: engine sama, tanpa swap
         ids = [m["id"] for m in p.model_aliases()]
         self.assertIn(f"{X}+coding", ids)
+
+    def test_modular_daemon_gets_defaults_and_loop_guard(self):
+        from bihaba_serve.daemon import LOOP_GUARD_MODULAR, MODULAR_SAMPLING
+        kw = self.pool.active.kw
+        self.assertEqual(kw["gen_defaults"], MODULAR_SAMPLING)
+        self.assertEqual(kw["loop_guard"], LOOP_GUARD_MODULAR)
+        self.pool.cards_merge("coding", 1.0)                       # varian lebur: pengaman & default sama
+        self.assertEqual(self.pool.active.kw["loop_guard"], LOOP_GUARD_MODULAR)
 
     def test_merge_is_separate_variant_and_unmerge(self):
         p, X = self.pool, self.root.name

@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import __version__
-from .daemon import ModelPool, system_ram_bytes
+from .daemon import ModelPool, model_gen_defaults, system_ram_bytes
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_AUDIO_BYTES = 200 * 1024 * 1024   # /v1/audio/transcriptions (multipart)
@@ -334,7 +334,8 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             if self.path == "/v1/models":
                 data = [
                     {"id": name, "object": "model", "owned_by": "bihaba-serve",
-                     "engine": info.engine, "arch": info.model_type, "vision": bool(getattr(info, "vision", False))}
+                     "engine": info.engine, "arch": info.model_type, "vision": bool(getattr(info, "vision", False)),
+                     **({"defaults": model_gen_defaults(info)} if model_gen_defaults(info) else {})}
                     for name, info in pool.catalog.items()
                 ] + [
                     {"id": name, "object": "model", "owned_by": "bihaba-serve", "engine": info.engine,
@@ -615,9 +616,10 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 gen_kw = dict(
                     max_tokens=max_tokens,
                     temperature=req.get("temperature"),
-                    top_p=float(req.get("top_p", 0.95)),
-                    top_k=int(req.get("top_k", 40)),
-                    min_p=float(req.get("min_p", 0.05)),
+                    # None = default model (paket modular) → default lama 0.95 / 40 / 0.05 (lihat stream_prompt_ids)
+                    top_p=None if req.get("top_p") is None else float(req["top_p"]),
+                    top_k=None if req.get("top_k") is None else int(req["top_k"]),
+                    min_p=None if req.get("min_p") is None else float(req["min_p"]),
                     rep_penalty=req.get("repetition_penalty"),
                     seed=req.get("seed"),
                     stop=stop,

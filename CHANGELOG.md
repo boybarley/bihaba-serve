@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Bihaba Modular, step 7 (P7): per-model sampling defaults and loop guard
+- **Default sampling per model, only for Bihaba Modular packages.** Values come from `base/generation_config.json` (temperature / top_p / top_k / min_p). Any that are missing fall back to the values agreed with the modular conversation: 0.8 / 0.8 / 20.
+  - Order: request → `--temp` if you set it (its default is now "not set") → model default → old default.
+  - **Other models are unchanged:** 0.6 / 0.95 / 40 / 0.05 as before. A test checks this with a fake engine that echoes the payload.
+  - The server no longer fills in `top_p/top_k/min_p` itself (None = model default).
+  - `/v1/models` shows `defaults`. The console's **Reset default** button uses the active model's defaults.
+- **Loop guard (48, 4):** when the last 48 tokens contain only ≤ 4 distinct ids, generation stops (the engine is cancelled as for a stop sequence). `bihaba_stats.loop_guard = true`, finish_reason `stop`, and the console shows a ⟲ chip.
+  - Active per model, only for modular packages (both the runtime and merged variants).
+  - Golden/uji_semua are untouched: those scripts start the engine without the guard.
+- Tests: `TestModelDefaultsLoopGuard` (3) plus 1 pool test.
+  - Varied text is not touched; degenerate text stops exactly at the first window.
+  - The request always wins; a non-modular model gets `{}`.
+  - Model defaults for Reset were checked in headless Chromium.
+
 ### Bihaba Modular cards, step 5 (P5b): web console
 - **CARDS section** in the right panel, shown only when the active model has a bank.
   - Per card: on/off for the next messages, α slider 0–2 (number field up to 4), rank/layer/module/size info, and a badge (on / off / merged α / wrong base).

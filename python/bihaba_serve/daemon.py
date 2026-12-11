@@ -213,18 +213,23 @@ class EngineDaemon:
         max_spec: int = 7,
         max_seq: int = 16384,
         load_state: str | None = None,
-        default_temp: float = 0.0,
+        default_temp: float | None = 0.0,      # None = default model (gen_defaults) lalu 0.6
         prefill_chunk: int | None = None,
         session_cache: bool | None = None,   # None = ikut kebijakan kelas model (SESSION_CACHE_BY_ENGINE)
         cards: list | None = None,            # 1.8.6.dev2: [(nama, path, skala|None)] kartu Bihaba Modular (sudah divalidasi)
         merge: dict | None = None,            #             {nama: alpha} → varian lebur (W' = W + skala·α·(A·B)ᵀ)
+        gen_defaults: dict | None = None,     # P7: default sampling model {temperature, top_p, top_k} bila request tidak menyebut
+        loop_guard: tuple | None = None,      # P7: (jendela, maks id unik) → hentikan generasi yang berputar
     ):
         self.info = model_info
         self.session_cache = SESSION_CACHE_BY_ENGINE.get(model_info.engine, False) if session_cache is None else session_cache
         self._sess: dict | None = None      # (lama, dipertahankan untuk kompatibilitas tes) — lihat _sessions
         self._sessions: "OrderedDict[tuple, dict]" = OrderedDict()   # 1.8.1.dev7: LRU sesi token-persis
         self.enable_thinking = enable_thinking
-        self.default_temp = default_temp
+        self.gen_defaults = dict(gen_defaults or {})
+        self.loop_guard = tuple(loop_guard) if loop_guard else None
+        # urutan temperature: request → --temp (bila disetel) → default model → 0.6 (perilaku lama `serve`)
+        self.default_temp = float(default_temp) if default_temp is not None else float(self.gen_defaults.get("temperature", 0.6))
         self.default_rep_pen = rep_penalty
         self.lock = threading.Lock()
 
@@ -334,9 +339,9 @@ class EngineDaemon:
         prefix_len: int = 0,
         max_tokens: int = 512,
         temperature: float | None = None,
-        top_p: float = 0.95,
-        top_k: int = 40,
-        min_p: float = 0.05,
+        top_p: float | None = None,       # None → default model (gen_defaults) → 0.95 / 40 / 0.05 seperti sebelumnya
+        top_k: int | None = None,
+        min_p: float | None = None,
         rep_penalty: float | None = None,
         seed: int | None = None,
         stop: list[str] | None = None,
@@ -356,6 +361,12 @@ class EngineDaemon:
             return
         max_tokens = max(1, min(int(max_tokens), room))
         temp = self.default_temp if temperature is None else float(temperature)
+        gd = getattr(self, "gen_defaults", None) or {}
+        top_p = float(gd.get("top_p", 0.95)) if top_p is None else float(top_p)
+        top_k = int(gd.get("top_k", 40)) if top_k is None else int(top_k)
+        min_p = float(gd.get("min_p", 0.05)) if min_p is None else float(min_p)
+        guard = getattr(self, "loop_guard", None)   # (jendela, maks unik): greedy maupun sampling
+        loop_hit = False
         rp = self.default_rep_pen if rep_penalty is None else float(rep_penalty)
         payload: dict = {
             "prompt_ids": prompt_ids,
@@ -426,6 +437,10 @@ class EngineDaemon:
                         if hit:
                             stopped_early = True
                             self._cancel()
+                        elif guard and len(raw_ids) >= guard[0] and len(set(raw_ids[-guard[0]:])) <= guard[1]:
+                            # P7 pengaman loop: jendela terakhir hanya berisi ≤ guard[1] id berbeda → jawaban berputar
+                            stopped_early = loop_hit = True
+                            self._cancel()
                     elif obj.get("done"):
                         finished = True
                         if obj.get("error"):
@@ -465,6 +480,8 @@ class EngineDaemon:
                             obj["tokens"] = max(0, len(raw_ids) - 1)
                             obj["preempted"], obj["paused_ms"] = pauses, round(paused_ms, 1)
                         obj["prompt_tokens"] = int(obj.get("prompt_toks", len(prompt_ids)))   # termasuk ekspansi token gambar
+                        if loop_hit:
+                            obj["loop_guard"] = True
                         obj["finish_reason"] = "stop" if stopped_early or (raw_ids and raw_ids[-1] in self.tok.eos_ids) \
                             else ("length" if len(raw_ids) >= max_total or obj.get("tokens", 0) + 1 >= max_tokens
                                   else "stop")
@@ -598,6 +615,30 @@ def system_ram_bytes() -> int:
         return int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout.strip())
     except (OSError, ValueError):
         return 0
+
+
+# P7 (disepakati dengan percakapan modular): default sampling paket Bihaba Modular bila generation_config.json tidak
+# menyebutnya, dan pengaman loop. Model lain TIDAK diubah (default lama tetap: 0.6 / 0.95 / 40 / 0.05, tanpa pengaman).
+MODULAR_SAMPLING = {"temperature": 0.8, "top_p": 0.8, "top_k": 20}
+LOOP_GUARD_MODULAR = (48, 4)
+
+
+def model_gen_defaults(info) -> dict:
+    """Default sampling per model: hanya untuk paket Bihaba Modular — generation_config.json, dilengkapi MODULAR_SAMPLING."""
+    if not getattr(info, "modular", False):
+        return {}
+    out = {}
+    try:
+        gc = json.loads((Path(info.path) / "generation_config.json").read_text())
+    except (OSError, ValueError):
+        gc = {}
+    for k, cast in (("temperature", float), ("top_p", float), ("top_k", int), ("min_p", float)):
+        v = gc.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[k] = cast(v)
+    for k, v in MODULAR_SAMPLING.items():
+        out.setdefault(k, v)
+    return out
 
 
 class _Preempt:
@@ -929,6 +970,11 @@ class ModelPool:
             kw["cards"] = [(n, p, sc) for n, (p, sc) in st["loaded"].items()]
         if merged and st["merge"]:
             kw["merge"] = dict(st["merge"])
+        gd = model_gen_defaults(info)
+        if gd:
+            kw.setdefault("gen_defaults", gd)
+        if getattr(info, "modular", False):
+            kw.setdefault("loop_guard", LOOP_GUARD_MODULAR)
         d = EngineDaemon(info, self.repo_root, **kw)
         d.variant = (info.name, tuple(sorted(st["merge"].items())) if merged and st["merge"] else ())
         return d

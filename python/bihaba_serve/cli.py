@@ -118,7 +118,8 @@ def main() -> None:
     p_srv.add_argument("--top-k", type=int, default=0, help="Override MoE active experts (e.g. 4)")
     p_srv.add_argument("--spec", type=int, default=7, help="Max speculative draft tokens (0..7)")
     p_srv.add_argument("--max-seq", type=int, default=16384)
-    p_srv.add_argument("--temp", type=float, default=0.6)
+    p_srv.add_argument("--temp", type=float, default=None,
+                       help="Temperature bawaan bila request tidak menyebut (bawaan 0.6; paket Bihaba Modular: default modelnya)")
     p_srv.add_argument("--rep-penalty", type=float, default=1.0,
                        help="1.0 = mati (default). >1 merusak kode/JSON & menurunkan penerimaan spekulasi")
     p_srv.add_argument("--prefill-chunk", type=int, default=None, help="Token per langkah prefill (qwen35 dan transformer 1..512; 8 = perilaku lama)")

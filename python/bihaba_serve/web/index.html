@@ -418,6 +418,8 @@ const I18N = {
     "crd.done": "{c}: {a}", "crd.fail": "kartu {c}: {e}", "crd.mergedT": "{c} dilebur (α {a}) → {m}", "crd.unmerged": "lebur dilepas, kembali ke base",
     "crd.abNone": "Belum ada pesan untuk dibandingkan", "crd.abNoCard": "Nyalakan minimal satu kartu dulu", "crd.abRun": "menjawab dua kali…",
     "crd.abA": "A · BASE", "crd.abB": "B · KARTU", "chip.merged": "lebur",
+    "chip.loop": "loop dihentikan", "chip.loopT": "Jawaban berputar (48 token terakhir hanya ≤4 token berbeda) — dihentikan otomatis",
+    "p.resetModel": "Default sampling model {m} dipakai",
     "p.seed": "seed tetap (hasil bisa diulang)", "p.reset": "Reset default", "p.greedy": "Greedy (paling cepat)",
     "p.greedyT": "Temperature 0: output deterministik, spekulasi maksimal",
     "msg.you": "KAU", "msg.edit": "sunting", "msg.copy": "salin", "msg.regen": "ulang", "msg.copied": "Disalin", "msg.codeCopied": "Kode disalin",
@@ -494,6 +496,8 @@ const I18N = {
     "crd.done": "{c}: {a}", "crd.fail": "card {c}: {e}", "crd.mergedT": "{c} merged (α {a}) → {m}", "crd.unmerged": "merge dropped, back to base",
     "crd.abNone": "No message to compare yet", "crd.abNoCard": "Enable at least one card first", "crd.abRun": "answering twice…",
     "crd.abA": "A · BASE", "crd.abB": "B · CARDS", "chip.merged": "merged",
+    "chip.loop": "loop stopped", "chip.loopT": "The answer was looping (last 48 tokens had ≤4 distinct tokens) — stopped automatically",
+    "p.resetModel": "Using model {m} sampling defaults",
     "p.seed": "fixed seed (repeatable output)", "p.reset": "Reset defaults", "p.greedy": "Greedy (fastest)",
     "p.greedyT": "Temperature 0: deterministic output, maximum speculation",
     "msg.you": "YOU", "msg.edit": "edit", "msg.copy": "copy", "msg.regen": "retry", "msg.copied": "Copied", "msg.codeCopied": "Code copied",
@@ -675,7 +679,8 @@ async function loadModels() {
   try {
     const j = await api("/v1/models");
     sel.innerHTML = "";
-    modelVision = {};
+    modelVision = {}; modelDefaults = {};
+    for (const m of j.data || []) { if (m.defaults) modelDefaults[m.id] = m.defaults; }
     for (const m of j.data || []) { if (m.task === "transcription") continue; modelVision[m.id] = !!(m.vision ?? modelVision[m.parent]); sel.add(new Option(`${m.id}  · ${m.mode ? "🃏 " + (m.mode === "merged" ? t("crd.pLb") : t("crd.pRt")) : (m.arch || m.engine || "")}${m.vision ? " · 👁" : ""}`, m.id)); }
     if (!sel.options.length && health?.active_model) sel.add(new Option(health.active_model, health.active_model));
     if (health?.active_model) sel.value = health.active_model;
@@ -715,6 +720,7 @@ function statChips(st, ttft) {
   if (st.prefill_ms != null) c.push(`<span class="chip">prefill ${fmtMs(st.prefill_ms)}</span>`);
   if (st.tok_per_step) c.push(`<span class="chip c"><b>${st.tok_per_step}</b> ${t("chip.step")}</span>`);
   if (st.reused) c.push(`<span class="chip">reuse ${st.reused} tok</span>`);
+  if (st.loop_guard) c.push(`<span class="chip" title="${t("chip.loopT")}">⟲ ${t("chip.loop")}</span>`);
   if (st.cards) c.push(`<span class="chip c">🃏 <b>${esc(Object.entries(st.cards).map(([k, v]) => v === 1 ? k : k + " α" + v).join(" + "))}</b>${st.card_mode === "merged" ? " · " + t("chip.merged") : ""}</span>`);
   if (st.model) c.push(`<span class="chip">${esc(st.model)}</span>`);
   return `<div class="meta">${c.join("")}</div>`;
@@ -780,7 +786,13 @@ function renderParams() {
   const rst = document.createElement("div"); rst.className = "btnrow";
   rst.innerHTML = `<button class="btn" id="pReset">${t("p.reset")}</button><button class="btn" id="pGreedy">${t("p.greedy")}</button>`;
   box.appendChild(rst);
-  $("pReset").onclick = () => { params = Object.fromEntries(PARAMS.map((p) => [p.k, p.def])); store.set("params", params); renderParams(); };
+  $("pReset").onclick = () => {   // default bawaan model aktif bila ada (alias 'X+kartu' / '@merged' → base X)
+    const id = String($("model").value || health?.active_model || "").replace(/@merged$/i, "").split("+")[0];
+    const key = Object.keys(modelDefaults).find((k) => k.toLowerCase() === id.toLowerCase()), md = key ? modelDefaults[key] : null;
+    params = Object.assign(Object.fromEntries(PARAMS.map((p) => [p.k, p.def])), md || {});
+    store.set("params", params); renderParams();
+    if (md) toast(t("p.resetModel", { m: key }));
+  };
   $("pGreedy").onclick = () => { params.temperature = 0; store.set("params", params); renderParams(); toast(t("p.greedyT")); };
 }
 function drawSpark() {
@@ -905,6 +917,7 @@ async function generate() {
 }
 let pendingImgs = [];   // data URL gambar yang akan dikirim bersama pesan berikutnya
 let modelVision = {};  // id model → mendukung gambar
+let modelDefaults = {};  // id model → default sampling bawaan model (paket Bihaba Modular, P7)
 function renderThumbs() {
   const th = $("thumbs"); th.innerHTML = "";
   pendingImgs.forEach((u, i) => {

@@ -29,6 +29,7 @@ class ModelInfo:
     vision: bool = False  # engine qwen35 + vision_config + bobot vision ada di model (1.7.6)
     asr: bool = False     # speech-to-text (Qwen3-ASR): dipakai /v1/audio/transcriptions, bukan chat (1.8.5.dev7)
     cards_dir: Path | None = None   # 1.8.6.dev2: bank kartu Bihaba Modular (<model>/cards/meta.json), bila ada
+    modular: bool = False           # paket Bihaba Modular (base/ + cards/): default sampling + pengaman loop per model (P7)
 
 
 def _modular_base(p: Path) -> Path | None:
@@ -43,7 +44,7 @@ def detect_model(model_path: str | Path) -> ModelInfo:
     mb = None if cfg_path.exists() else _modular_base(p)
     if mb is not None:            # paket modular: model = base, nama = folder paket, bank kartu = <root>/cards
         info = detect_model(mb)
-        info.name, info.cards_dir = p.name, p / "cards"
+        info.name, info.cards_dir, info.modular = p.name, p / "cards", True
         return info
     if not cfg_path.exists():
         raise FileNotFoundError(f"No config.json found in {p}")
