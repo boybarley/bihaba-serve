@@ -13,18 +13,16 @@
 - **Privacy:** the files hold the conversation's token ids and state. Off by default; point it at a folder only you can read.
 - Tested off the Mac: the new index, spill, LRU, restart, promote and cleanup code compiled as C++ against the real `save_snapshot_file` with a stub queue (valgrind clean). The engine itself was not compiled here.
 
-### Pipelined decode for sampled chat (opt-in `BIHABA_PIPE_SAMPLE=1`, not yet measured)
-- **Why:** the pipelined decode (1.8.6.dev2, below) only covers greedy decoding, and everyday chat samples (temperature 0.6 by default, 0.8 for Bihaba Modular packages), so it gets none of the +3.9% (9B) / +8.1% (MoE). The next step needs the sampled token before the CPU has drawn it.
-- **How:** the GPU *guesses* the token. A one-thread kernel, `sample_top64_pp`, runs the same filter as `build_target_probs` (temperature, top-k, min-p, top-p) over the top-64 and picks with `u`, the next draw of a *copy* of the CPU's `mt19937`, so `r = total · u` as in `uniform_real_distribution(0, total)`. The next step is submitted with that guess. The CPU then samples exactly as before, with its own `rng`, from the same top-64. If the two tokens differ (GPU `exp` versus libm at a cumulative boundary, or the top-64 flag forcing `cpu_top64`), the next step is thrown away through the ping-pong state and submitted again with the CPU's token. **The emitted token always comes from the unchanged CPU path,** so answers with a seed stay identical to the normal loop; the `rng` is only peeked, never advanced, outside `sample_categorical`.
-- Logits and top-64 get a second slot (0.5 MB), because step N+1 overwrites them before the CPU reads step N's.
-- **Scope:** as the greedy pipe (M=1, no repetition penalty, not Qwen4, not images). When n-gram speculation has a draft, the in-flight step is finished and the normal loop takes over.
-- **Checked off the Mac:** the kernel's arithmetic, compiled as C++ against a copy of the CPU sampler with libstdc++ `mt19937`, chose the same token in 200,000 of 200,000 random top-64 rows (temperature 0.6, top-p 0.95, top-k 40, min-p 0.05). Offline test: `SampleParams` has the same fields in the same order on host and Metal.
-- **Bench:** with `BIHABA_PIPE_SAMPLE=1` a new line compares sampling with and without the pipe (seed 42, best of 3): `Sampling berpipa … tanpa pipa X | berpipa Y tok/s (identik N/N, tebakan GPU hit/total)`. `identik` must be full; the guess rate shows how often a step was thrown away.
-- **Fix after review:** the pipe handled an n-gram draft point the way the greedy pipe does, by *finishing* the in-flight M=1 step with one ordinary draw. For sampling that is not equivalent: at that point the normal loop runs a draft verification, which uses other rng draws (`u01` acceptance and a residual sample). With speculation on, as in the daemon, seeded output therefore drifted from the no-pipe path. The original bench missed this because it ran with `max_spec = 0`.
-  - At a draft point the in-flight step is now **discarded**, and the normal loop decides exactly as it would without the pipe.
-  - After a missed guess, the draft decision is checked before resubmitting.
-  - The bench also compares with speculation on (`dengan spekulasi identik N/N`).
-  - `scripts/cek_pipa_sampling.py` tests the real daemon path: 4 prompts (code, list, JSON, explanation), seed 42, speculation on. Thresholds: identical in every prompt, median tok/s not lower.
+### Pipelined decode for sampled chat: measured and rejected (patch withdrawn)
+- **Proposal** (from outside the conversation): the GPU *guesses* the sampled token with a copy of the CPU rng, so the next step can be submitted early; the CPU still samples and discards the step on a miss.
+- **Bug found in review:** at an n-gram draft point the patch *finished* the in-flight step with one ordinary draw (copied from the greedy pipe). With sampling that is not equivalent, because the normal loop runs a draft verification there with other rng draws. With speculation on, as in the daemon, seeded output therefore drifted from the no-pipe path. The patch's bench missed this (`max_spec = 0`). Fixed version: the step is discarded at draft points.
+- **Measured on the M1 Max** (9B, seed 42, T 0.7):
+  - bench without speculation: +1.5% (57.36 → 58.20), identical 128/128, GPU guess 473/473;
+  - real daemon path with speculation (`cek_pipa_sampling.py`, 4 prompts): median **−2.6%** (56.5 → 55.0);
+  - a prompt without drafts (tok/step 1.0) gained **0%**;
+  - JSON (tok/step 1.33) lost **−8.6%**, because every draft point throws away a whole step.
+- **Decision** (thresholds set beforehand: identical *and* not slower): **withdrawn.** Either it is fast but not identical (original version) or identical but slower (fixed version); in the real path it never gains.
+- Side note for later measurement: seeded output across *two engine processes* can differ, because each process measures its own step-cost table at start and that decides draft points. Within one process (as in the server) it stays deterministic (`cek_antrean`).
 
 ### Bihaba Modular, step 6b (P6b): parallel best-of-k (transformer engine)
 - **Basis (measured in P6):** a decode step with M=4 rows costs 3.94 ms against 3.36 ms for M=1, an ideal potential of 3.41× (threshold set beforehand: ≥ 2.0×).

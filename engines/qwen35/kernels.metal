@@ -36,7 +36,6 @@ struct TopKParams       { int M, E, top_k; };
 struct MoEProjParams    { int M, K, N, top_k, gs_shift; ulong stride_w, stride_s; int small; };   // small: expert ≤ small token → jalur g4 (1.8.5.dev7)
 struct DeltaNetInParams { int M, K, gs_shift, n_qkv, n_z, n_a, n_b; };
 struct FullQKVParams    { int M, K, gs_shift, n_q, n_k, n_v; };
-struct SampleParams     { float temperature, top_p; int top_k; float min_p, u; };   // 1.8.6.dev3: sampel GPU untuk decode berpipa
 
 // ─────────────────────── 0. Zero-Overhead Native FP16 / BF16 Scale-Bias Loader ───────────────────────
 inline half load_sb_h(device const ushort* ptr, ulong idx) {
@@ -5607,60 +5606,4 @@ kernel void moe_down_t32n64(
         const int col = row_base + sn * 16 + (tt & 1) * 8 + (e8 & 7);
         if (mi < Mt && col < N) moe_out[pairs[mi] * N + col] = half(cb[idx]);
     }
-}
-
-// ─── 1.8.6.dev3: sampel di GPU untuk decode berpipa dengan sampling ───
-// Salinan build_target_probs + sample_categorical (main.mm) di SATU thread, urutan penjumlahan sama. u = bilangan
-// kanonik [0,1) dari salinan mt19937 CPU yang sudah maju ke undian langkah ini → r = total · u seperti
-// uniform_real_distribution(0, total). Hasilnya hanya TEBAKAN untuk mengisi langkah berikutnya: CPU tetap mengambil
-// sampel dengan rng aslinya dari top-64 yang sama dan membuang langkah berikutnya bila tokennya beda (exp GPU dan
-// libm bisa beda 1 ulp di batas kumulatif). Keluaran ke pengguna tidak pernah berasal dari kernel ini.
-kernel void sample_top64_pp(
-    device const int*   ids   [[buffer(0)]],
-    device const float* vals  [[buffer(1)]],
-    constant SampleParams& p  [[buffer(2)]],
-    device int*         out   [[buffer(3)]],
-    uint tid [[thread_position_in_grid]])
-{
-    if (tid != 0) return;
-    float probs[64];
-    if (p.temperature <= 1e-4f) { out[0] = ids[0]; return; }
-    const float inv_t = 1.0f / p.temperature;
-    const float mx = vals[0];
-    float sum = 0.0f;
-    for (int i = 0; i < 64; ++i) {
-        const float q = (vals[i] > -1e20f) ? metal::precise::exp((vals[i] - mx) * inv_t) : 0.0f;
-        probs[i] = q;
-        sum += q;
-    }
-    const float inv_s = 1.0f / max(sum, 1e-12f);
-    for (int i = 0; i < 64; ++i) probs[i] *= inv_s;
-    const int k_lim = (p.top_k > 0 && p.top_k < 64) ? p.top_k : 64;
-    for (int i = k_lim; i < 64; ++i) probs[i] = 0.0f;
-    if (p.min_p > 0.0f) {
-        const float th = probs[0] * p.min_p;
-        for (int i = 1; i < k_lim; ++i) if (probs[i] < th) probs[i] = 0.0f;
-    }
-    if (p.top_p > 0.0f && p.top_p < 1.0f) {
-        float cs = 0.0f; bool cut = false;
-        for (int i = 0; i < k_lim; ++i) {
-            if (cut) { probs[i] = 0.0f; continue; }
-            cs += probs[i];
-            if (cs >= p.top_p) cut = true;
-        }
-    }
-    float fsum = 0.0f;
-    for (int i = 0; i < 64; ++i) fsum += probs[i];
-    if (fsum <= 1e-12f) { out[0] = ids[0]; return; }
-    const float inv_f = 1.0f / fsum;
-    float total = 0.0f;
-    for (int i = 0; i < 64; ++i) { probs[i] *= inv_f; total += probs[i]; }
-    if (total <= 1e-12f) { out[0] = ids[0]; return; }
-    const float r = total * p.u;
-    float acc = 0.0f;
-    for (int i = 0; i < 64; ++i) {
-        acc += probs[i];
-        if (r <= acc) { out[0] = ids[i]; return; }
-    }
-    out[0] = ids[0];
 }
