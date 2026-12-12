@@ -436,7 +436,7 @@ const I18N = {
     "best.btn": "⧉ jawaban", "best.t": "Minta beberapa jawaban sekaligus (satu prefill, cabang paralel), lalu pilih satu untuk melanjutkan",
     "best.k": "Jumlah jawaban", "best.run": "menjawab {n} kali…", "best.use": "pakai ini", "best.info": "{n} kandidat · {ms} ms · {mode}",
     "best.par": "paralel", "best.seq": "berurutan", "best.temp0": "Suhu 0: semua jawaban akan sama — naikkan suhu untuk variasi",
-    "best.empty": "Tulis pesan dulu", "best.cand": "JAWABAN {i}",
+    "best.empty": "Tulis pesan dulu", "best.cand": "JAWABAN {i}", "best.agg": "{v} tok/s gabungan",
     "chip.loop": "loop dihentikan", "chip.loopT": "Jawaban berputar (48 token terakhir hanya ≤4 token berbeda) — dihentikan otomatis",
     "p.resetModel": "Default sampling model {m} dipakai",
     "p.seed": "seed tetap (hasil bisa diulang)", "p.reset": "Reset default", "p.greedy": "Greedy (paling cepat)",
@@ -518,7 +518,7 @@ const I18N = {
     "best.btn": "⧉ answers", "best.t": "Ask for several answers at once (one prefill, parallel branches), then pick one to continue",
     "best.k": "Number of answers", "best.run": "answering {n} times…", "best.use": "use this", "best.info": "{n} candidates · {ms} ms · {mode}",
     "best.par": "parallel", "best.seq": "sequential", "best.temp0": "Temperature 0: every answer will be the same — raise it for variety",
-    "best.empty": "Write a message first", "best.cand": "ANSWER {i}",
+    "best.empty": "Write a message first", "best.cand": "ANSWER {i}", "best.agg": "{v} tok/s combined",
     "chip.loop": "loop stopped", "chip.loopT": "The answer was looping (last 48 tokens had ≤4 distinct tokens) — stopped automatically",
     "p.resetModel": "Using model {m} sampling defaults",
     "p.seed": "fixed seed (repeatable output)", "p.reset": "Reset defaults", "p.greedy": "Greedy (fastest)",
@@ -968,10 +968,13 @@ async function bestOf() {
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j?.error?.message || `HTTP ${r.status}`);
     const st = j.bihaba_stats || {}, cs = st.candidates || [];
-    $("bestInfo").textContent = t("best.info", { n: (j.choices || []).length, ms: Math.round(st.total_ms || 0), mode: t(st.branches ? "best.par" : "best.seq") });
+    // paralel: tok/s engine = throughput GABUNGAN semua cabang → di header, bukan per jawaban (menyesatkan)
+    $("bestInfo").textContent = t("best.info", { n: (j.choices || []).length, ms: Math.round(st.total_ms || 0), mode: t(st.branches ? "best.par" : "best.seq") })
+      + (st.branches && st.tps ? " · " + t("best.agg", { v: Math.round(st.tps) }) : "");
     $("bestCols").innerHTML = (j.choices || []).map((ch, i) => {
       const cst = Object.assign({}, st, cs[i] || {}, { model: j.model });
       delete cst.candidates;
+      if (st.branches) delete cst.tps;
       return `<div class="col"><h4>${t("best.cand", { i: i + 1 })}</h4><div class="bubble">${botHtml({ role: "assistant", content: ch.message?.content || "" }, false)}</div>
         ${statChips(cst, null)}<button class="use" data-i="${i}">${t("best.use")}</button></div>`;
     }).join("");

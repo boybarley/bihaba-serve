@@ -6,7 +6,7 @@
   - The message is sent with `n = k`, the same body as Send (`chatBody()`: model, sampling, seed, cards).
   - The candidates appear side by side, each with tok/s and a **use this** button that adds it to the conversation and continues from it.
   - Closing without choosing puts the message back in the input box.
-  - The header shows the candidate count, total time and the mode (parallel / sequential).
+  - The header shows the candidate count, total time and the mode (parallel / sequential). In parallel mode the engine tok/s is the combined throughput of all branches, so it is shown there as "tok/s combined", not on each answer.
   - With temperature 0 a hint says every answer will be the same.
 - **`serve --ckpt-dir DIR`** turns on the SSD checkpoints without typing the env (it sets `BIHABA_CKPT_DIR` before the engine starts). The banner shows `Ckpt : SSD … / RAM only`.
 - Checked in headless Chromium with a fake server:
