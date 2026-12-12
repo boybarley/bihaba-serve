@@ -209,6 +209,32 @@ def main() -> int:
                if m_ else "(lihat log_vision.txt)")
         baris.append(("vision (9B + gambar)", "-", "-", kol, ket, "LULUS" if ok else "GAGAL"))
 
+    # Suara (sejak 1.8.6.dev): TTS → STT → asisten suara lewat server sungguhan, patokan absolut (cek_suara.py):
+    # WER ≤ 20% (id & en), RTF TTS ≤ 0.5, jawaban lisan "Apa ibu kota Jepang?" memuat "Tokyo", audio pertama ≤ 3 s.
+    # Tidak butuh acuan tersimpan. Dilewati (bukan GAGAL) bila model STT/TTS tidak ada di ~/models.
+    voice_model = next((m for k, m, _ in MODEL if k == "qwen35 dense"), None)
+    mdir = HOME / "models"
+    ada_stt = any(mdir.glob("*ASR*")) if mdir.exists() else False
+    ada_tts = any(mdir.glob("supertonic*")) if mdir.exists() else False
+    if voice_model and voice_model.exists() and (not a.hanya or a.hanya in "suara"):
+        if ada_stt and ada_tts:
+            print("… suara: TTS → STT → asisten", flush=True)
+            r = sh([sys.executable, str(REPO / "scripts" / "cek_suara.py"), "--model", str(voice_model),
+                    "--models-dir", str(mdir)])
+            out = r.stdout + r.stderr
+            (ACUAN / "log_suara.txt").write_text(out)
+            try:
+                js = json.loads(out.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                js = {"ok": False, "ket": "(lihat log_suara.txt)", "checks": {}}
+            ok = bool(js.get("ok"))
+            gagal += 0 if ok else 1
+            stt_ok = all(v for k2, v in js.get("checks", {}).items() if k2.startswith("STT"))
+            baris.append(("suara (STT→LLM→TTS)", "-", "-", "transkrip ✓" if stt_ok else "transkrip ✗",
+                          js.get("ket", "")[:60], "LULUS" if ok else "GAGAL"))
+        else:
+            baris.append(("suara (STT→LLM→TTS)", "-", "-", "-", "dilewati: model STT/TTS tidak ada", "-"))
+
     if mode == "simpan":   # gabung: menyimpan satu kelas tidak menghapus acuan kelas lain
         (ACUAN / "angka.json").write_text(json.dumps({**angka_acuan, **angka_baru}, indent=1))
     print("\n{:<22} {:>9} {:>8} {:>18}  {:<34} {}".format("Kelas", "Prefill", "Greedy", "Jawaban", "decode/prefill/spek (tok/s)", "Hasil"))

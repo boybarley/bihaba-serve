@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Automatic voice regression test (`cek_suara.py`, new row in `uji_semua`)
+- The voice tools already existed (`cek_asisten_suara.py`, `cek_asr_api.py`, `cek_beban.py`), but they were all manual: they needed a running server and `afconvert`, and none gave a PASS/FAIL. Regressions in STT, TTS or the assistant pipeline could therefore slip through `uji_semua`.
+- **`scripts/cek_suara.py`** starts its own server (separate port, `--models-dir` to find Qwen3-ASR and Supertonic) and warms up STT/TTS, then runs three checks with no microphone and stdlib only:
+  1. **TTS:** Indonesian and English sentences give a valid WAV with a plausible duration and RTF ≤ 0.5.
+  2. **STT:** the TTS audio, resampled to 16 kHz, gives WER ≤ 20% in both languages.
+  3. **Assistant** (`ws /v1/audio/assistant`, temperature 0): the spoken question "Apa ibu kota Jepang?" gives a filled transcript, an answer containing "Tokyo", reply audio ≥ 0.3 s, and first audio ≤ 3 s after `reply.start`.
+- The thresholds were set before measuring. The last output line is a JSON summary.
+- **`uji_semua.py`** adds a row `suara (STT→LLM→TTS)` (LLM = the qwen35 dense class). It is *skipped* (not FAIL) if there is no STT/TTS model in `~/models`. Log: `~/bihaba-acuan/log_suara.txt`.
+
 ### Continuing a conversation after a restart: exact-token sessions saved alongside the disk checkpoints
 - **Problem (measured):** after a restart, continuing a long conversation fell back to the grid checkpoint (9B: 5.9 s for ±7.8k tokens). The end-of-turn snapshot was already on disk, but the Python map from conversation text to exact token ids (`_sessions`) was lost. The history re-rendered from text lacks the empty `<think>` block, so it no longer matched that snapshot.
 - **Fix, without touching the engine:** when `BIHABA_CKPT_DIR` / `--ckpt-dir` is set, the exact-token sessions (qwen35, at most 8 conversations) are also written to `<dir>/sessions/<model path hash>.json` (file 0600, folder 0700) after each turn, after `done`, so TTFT is not affected.

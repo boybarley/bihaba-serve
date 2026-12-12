@@ -1565,6 +1565,29 @@ for line in sys.stdin:
 
 
 @unittest.skipIf(os.name == "nt", "butuh pipe POSIX")
+class TestVoiceRegression(unittest.TestCase):
+    """cek_suara.py: WER & resample benar; uji_semua punya baris suara (dilewati bila model STT/TTS tidak ada)."""
+
+    def test_helpers_and_wiring(self):
+        import array, io, math, wave
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        import cek_suara as C
+        self.assertEqual(C.wer("Apa ibu kota Jepang?", "apa ibu kota jepang"), 0)
+        self.assertAlmostEqual(C.wer("a b c d e", "a b x d"), 0.4)
+        sr = 44100
+        x = array.array("h", (int(8000 * math.sin(2 * math.pi * 440 * i / sr)) for i in range(sr)))
+        bio = io.BytesIO()
+        with wave.open(bio, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr); w.writeframes(x.tobytes())
+        pcm, dur = C.to_16k_pcm(bio.getvalue())
+        self.assertAlmostEqual(dur, 1.0, places=5)
+        self.assertLessEqual(abs(len(pcm) // 2 - 16000), 1)
+        self.assertEqual((C.WER_MAKS, C.RTF_MAKS, C.AUDIO_PERTAMA_MAKS_MS), (0.20, 0.5, 3000))   # patokan tetap
+        u = (Path(__file__).resolve().parents[1] / "scripts/uji_semua.py").read_text()
+        self.assertIn('"cek_suara.py"', u)
+        self.assertIn("dilewati: model STT/TTS tidak ada", u)
+
+
 class TestSessionDisk(unittest.TestCase):
     """Sesi token-persis di SSD (BIHABA_CKPT_DIR): selamat dari restart; hanya untuk tokenizer/template yang sama;
     sesi berisi gambar tidak disimpan; file 0600; tanpa env tidak ada file."""
