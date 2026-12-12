@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### B3, step 1 (test only): `--qmv-bench` for 2–4-row qmv verification kernels
+- **Why:** on the 27B, n3/n4 cost 2.56× / 3.13× M=1. M=3 falls back to the old `qmvm` path, because `w16m3` measured slower (register pressure: `w16m` holds x for every input row in registers, 16·MM registers), and M ≥ 4 takes the MMA path padded to 8 rows.
+- **New variant `qmv_4b_w16t{2,3,4}[_r4]`:** the 4 simdgroups of a threadgroup *share* x. Each 1024-wide K chunk is loaded once into threadgroup memory, and each input row is read just before use, so x takes 16 registers whatever MM is. The arithmetic per (weight row, input row) is the same `dot_deq_reg` with the same accumulation order, so the output should be bit-identical to the M=1 path. `qmv_4b_w16m4` is added as a register-pressure comparison.
+- **`bihaba-qwen35 <model> --qmv-bench`:** for each tensor kind (gate/up/down/q/o/in_qkv/out_p/shared expert), M = 2..4 × {current path, w16m, w16t, w16t_r4}. It reports µs, × relative to M=1, and bit-identity with M=1 per row.
+  - Each variant cycles the same tensor through **all layers**, so the weights come from DRAM as in decode. One tensor repeated would be served from the 48 MB SLC and look too fast.
+- **Production paths are unchanged** (`enc_qmv` does not use the variants yet; checked by an offline test). Thresholds set before measuring: a variant enters production only if it is bit-identical, and gate/up/down M=4 ≤ 1.5× M=1 (target n4 ≤ 1.5×).
+
 ### Measured decisions: MoE fusions closed, 27B draft speculation waits for a 2–4-row kernel
 - **`BIHABA_BENCH_OVERHEAD` now always measures without the decode pipe.** With the pipe on by default, the command-buffer GPU time was unreadable: (a) showed "GPU −26721708 ms" and every a−x difference was garbage.
 - **MoE (Bihaba-bagus-pakai, top-k 4, pipe off):**

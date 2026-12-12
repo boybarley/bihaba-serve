@@ -1513,6 +1513,7 @@ struct Qwen35Engine {
         if (@available(macOS 15.0, *)) { opts.mathMode = MTLMathModeFast; }
         id<MTLLibrary> lib = [dev newLibraryWithSource:shaderSrc options:opts error:&serr];
         if (!lib) { fprintf(stderr, "Shader compile error:\n%s\n", [[serr localizedDescription] UTF8String]); return false; }
+        lib_keep = lib;   // B3: --qmv-bench membuat PSO varian uji sesudah load
 
         const bool bf = scales_bf16;
         g_dn_sig = dn_gate_sig;
@@ -3802,6 +3803,101 @@ struct Qwen35Engine {
         reset_states();
     }
 
+    // ─── B3 (uji): microbench qmv 4-bit M = 1..4 — jalur sekarang vs varian (w16m4, w16t x-di-threadgroup) ───
+    // Tiap varian diukur dengan MEMUTAR tensor yang sama dari semua layer (bobot dari DRAM seperti decode; satu tensor
+    // berulang akan dilayani cache SLC 48 MB → terlalu cepat). Identik: keluaran tiap varian dibandingkan bit demi bit
+    // dengan jalur M=1 per baris (enc_qmv M=1, in_row = out_row = m) di tensor layer pertama.
+    id<MTLLibrary> lib_keep = nil;
+    void bench_qmv() {
+        if (!lib_keep) return;
+        id<MTLComputePipelineState> t2[5] = {nil}, t4[5] = {nil}, m4 = make_pso(dev, lib_keep, "qmv_4b_w16m4", false, scales_bf16);
+        for (int mm = 2; mm <= 4; ++mm) {
+            t2[mm] = make_pso(dev, lib_keep, ("qmv_4b_w16t" + std::to_string(mm)).c_str(), false, scales_bf16);
+            t4[mm] = make_pso(dev, lib_keep, ("qmv_4b_w16t" + std::to_string(mm) + "_r4").c_str(), false, scales_bf16);
+        }
+        struct Kind { const char* name; std::vector<const QTensor*> ts; };
+        std::vector<Kind> kinds;
+        auto pick = [&](const char* nm, const QTensor LayerMeta::* f) {
+            Kind k{nm, {}};
+            for (const auto& L : layers) { const QTensor& q = L.*f; if (q.N > 0 && q.bits == 4 && w16_ok(q)) k.ts.push_back(&q); }
+            if (!k.ts.empty()) kinds.push_back(k);
+        };
+        pick("gate", &LayerMeta::gate); pick("up", &LayerMeta::up); pick("down", &LayerMeta::down);
+        pick("q", &LayerMeta::q); pick("o", &LayerMeta::o); pick("in_qkv", &LayerMeta::in_qkv); pick("out_p", &LayerMeta::out_p);
+        pick("sh_gp", &LayerMeta::sh_gp); pick("sh_dp", &LayerMeta::sh_dp);
+        if (kinds.empty()) { printf("▸ qmv-bench: tidak ada tensor 4-bit w16 di model ini\n"); return; }
+        int maxK = 0, maxN = 0;
+        for (const auto& k : kinds) for (const QTensor* t : k.ts) { maxK = std::max(maxK, t->K); maxN = std::max(maxN, t->N); }
+        auto nb = [&](size_t n) { return [dev newBufferWithLength:n options:MTLResourceStorageModeShared]; };   // mkbuf hanya ada di load()
+        id<MTLBuffer> bx = nb(size_t(4) * size_t(maxK) * 2), bo = nb(size_t(4) * size_t(maxN) * 2), br = nb(size_t(4) * size_t(maxN) * 2);
+        {   uint32_t st = 12345u; __fp16* xh = (__fp16*)[bx contents];
+            for (size_t i = 0; i < size_t(4) * size_t(maxK); ++i) { st = st * 1664525u + 1013904223u; xh[i] = __fp16(float(int(st >> 9) % 2001 - 1000) / 4000.0f); } }
+        // jenis varian: 0 = jalur sekarang (enc_qmv), 1 = w16m (M=2,3 produksi; M=4 uji), 2 = w16t R2, 3 = w16t R4
+        auto enc_var = [&](id<MTLComputeCommandEncoder> e, int var, int M, const QTensor& qt, id<MTLBuffer> out) -> bool {
+            if (var == 0) { enc_qmv(e, M, bx, qt, out, false); return true; }
+            id<MTLComputePipelineState> p = var == 1 ? (M == 4 ? m4 : pso_qmv_w16m[M]) : var == 2 ? t2[M] : t4[M];
+            if (!p) return false;
+            const int rows = var == 3 ? 16 : 8;
+            set_pso(e, p);
+            [e setBuffer:bx offset:0 atIndex:0];
+            [e setBuffer:qt.w_buf offset:qt.w atIndex:1]; [e setBuffer:qt.s_buf offset:qt.s atIndex:2]; [e setBuffer:qt.b_buf offset:qt.b atIndex:3];
+            [e setBuffer:out offset:0 atIndex:4];
+            QMVMultiParams mp{M, qt.K, qt.N, qt.gs_shift}; [e setBytes:&mp length:sizeof(mp) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake((qt.N + rows - 1) / rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return true;
+        };
+        // ms per dispatch (terbaik dari 3), memutar semua layer jenis ini; −1 bila varian tidak ada
+        auto timed = [&](const Kind& k, int var, int M) -> double {
+            double best = 1e30;
+            for (int t = 0; t < 4; ++t) {   // t = 0: pemanasan
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                const int reps = std::max(1, 192 / int(k.ts.size()));
+                for (int r = 0; r < reps; ++r) for (const QTensor* qt : k.ts) if (!enc_var(e, var, M, *qt, bo)) { [e endEncoding]; return -1; }
+                [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                if (t > 0) best = std::min(best, ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0 / double(reps * int(k.ts.size())));
+            }
+            return best;
+        };
+        // identik: varian vs M=1 per baris, tensor layer pertama
+        auto same = [&](const Kind& k, int var, int M) -> int {   // 1 identik, 0 beda, −1 tidak ada
+            const QTensor& qt = *k.ts[0];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            for (int m = 0; m < M; ++m) enc_qmv(e, 1, bx, qt, br, false, m, m);
+            const bool ok = enc_var(e, var, M, qt, bo);
+            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            if (!ok) return -1;
+            return memcmp([bo contents], [br contents], size_t(M) * size_t(qt.N) * 2) == 0 ? 1 : 0;
+        };
+        const char* vn[4] = {"sekarang", "w16m", "w16t", "w16t_r4"};
+        printf("▸ qmv-bench 4-bit (memutar semua layer → bobot dari DRAM; µs per tensor, × = terhadap M=1, '=' identik bit dengan M=1 per baris):\n");
+        double gsum[5][4] = {{0}}; int gcnt[5][4] = {{0}};
+        for (const auto& k : kinds) {
+            const QTensor& q0 = *k.ts[0];
+            const double t1 = timed(k, 0, 1);
+            const double mb = (double(q0.N) * q0.K / 2 + 2.0 * q0.N * (q0.K >> q0.gs_shift) * 2) / 1e6;
+            printf("  %-7s N=%-6d K=%-6d ×%-3zu  M=1 %8.1f µs (%5.0f GB/s)\n", k.name, q0.N, q0.K, k.ts.size(), t1 * 1000, mb / t1);
+            for (int M = 2; M <= 4; ++M) {
+                printf("            M=%d", M);
+                for (int var = 0; var < 4; ++var) {
+                    const double tm = timed(k, var, M);
+                    if (tm < 0) { printf("  %s —", vn[var]); continue; }
+                    const int sm = same(k, var, M);
+                    printf("  %s %7.1f (%4.2f×%s)", vn[var], tm * 1000, tm / t1, sm == 1 ? " =" : " ≠");
+                    gsum[M][var] += std::log(tm / t1); gcnt[M][var]++;
+                }
+                printf("\n");
+            }
+        }
+        printf("▸ rata-rata geometris × terhadap M=1 (semua jenis tensor):\n");
+        for (int M = 2; M <= 4; ++M) {
+            printf("    M=%d", M);
+            for (int var = 0; var < 4; ++var) if (gcnt[M][var]) printf("  %s %.2f×", vn[var], std::exp(gsum[M][var] / gcnt[M][var]));
+            printf("\n");
+        }
+    }
+
     void profile_xray(const double cost[9]) {
         const RepRowsParams no_rp{};
         int32_t d_in[8] = {16, 11, 220, 17, 11, 220, 18, 11}, o_out[8];
@@ -4178,11 +4274,12 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::string model_path = argv[1], state_path = "";
-        bool do_profile = false, daemon_mode = false, willneed = false;
+        bool do_profile = false, daemon_mode = false, willneed = false, do_qmv_bench = false;
         int bench_toks = 0, override_topk = 0, max_spec = 7, req_max_seq = 4096, prefill_chunk = 128;
         SamplingConfig def_sc;
         for (int i = 2; i < argc; ++i) {
             if (strcmp(argv[i], "--profile") == 0) do_profile = true;
+            if (strcmp(argv[i], "--qmv-bench") == 0) do_qmv_bench = true;
             else if (strcmp(argv[i], "--daemon") == 0) daemon_mode = true;
             else if (strcmp(argv[i], "--willneed") == 0) willneed = true;
             else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) bench_toks = atoi(argv[++i]);
@@ -4357,6 +4454,10 @@ int main(int argc, char** argv) {
 
         if (do_profile && !daemon_mode) {
             eng.profile_xray(cost);
+        }
+        if (do_qmv_bench && !daemon_mode) {   // B3 (uji): microbench qmv 2–4 baris
+            eng.bench_qmv();
+            return 0;
         }
 
         if (bench_toks > 0 && !daemon_mode) {
