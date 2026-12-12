@@ -18,17 +18,21 @@
 #include <pthread.h>
 #include <mach-o/dyld.h>
 #include <libgen.h>
+#include <dirent.h>
+#include <dispatch/dispatch.h>
 
 #include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <memory>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -746,7 +750,8 @@ struct Qwen35Engine {
         s.end_turn = true;
         ckpt_add(std::move(s));
     }
-    void ckpt_add(StateSnapshot&& s) {
+    // to_disk = false saat snapshot baru saja dimuat DARI disk (sudah ada di sana).
+    void ckpt_add(StateSnapshot&& s, bool to_disk = true) {
         for (size_t i = 0; i < ckpts.size(); ++i)
             if (ckpts[i].ids == s.ids) { ckpt_used[i] = ++ckpt_clock; return; }
         const size_t need = s.bytes();
@@ -754,9 +759,185 @@ struct Qwen35Engine {
         while (!ckpts.empty() && ckpt_bytes() + need > ckpt_budget) {
             size_t lru = 0;
             for (size_t i = 1; i < ckpts.size(); ++i) if (ckpt_used[i] < ckpt_used[lru]) lru = i;
+            if (dk_on()) dk_spill(std::move(ckpts[lru]));   // 1.8.6.dev4: tergusur dari RAM → ke disk (bila belum ada)
             ckpts.erase(ckpts.begin() + long(lru)); ckpt_used.erase(ckpt_used.begin() + long(lru));
         }
+        if (to_disk && dk_on() && dk_write_through) { StateSnapshot c = s; dk_spill(std::move(c)); }
         ckpts.push_back(std::move(s)); ckpt_used.push_back(++ckpt_clock);
+    }
+
+    // ─── 1.8.6.dev4 (opt-in): tingkat disk untuk checkpoint (BIHABA_CKPT_DIR) ───
+    // Checkpoint RAM (2 GB) hilang saat tergusur, saat engine diganti (model lain) atau restart → percakapan/dokumen
+    // panjang harus di-prefill ulang dari nol (9B ±300 tok/s: 16k token ≈ 55 s). Di sini checkpoint juga ditulis ke
+    // <dir>/<sidik jari model>/ sebagai .tstate v2 (format bake yang sudah ada, sidik jari + ukuran dicek saat muat).
+    // Muat = salinan byte persis → jawaban sama dengan restore dari RAM. Semua operasi file di satu antrean serial
+    // (urutan tulis/hapus terjaga); snapshot yang belum selesai ditulis dipakai langsung dari memori.
+    // Env: BIHABA_CKPT_DIR (mati bila kosong), BIHABA_CKPT_DISK_MB (default 20480), BIHABA_CKPT_DISK_MODE=evict
+    // (hanya yang tergusur; default "all" = tulis juga saat dibuat, agar selamat dari restart / ganti model).
+    struct DiskJob  { StateSnapshot snap; std::atomic<int> state{0}; };   // 0 menulis, 1 selesai, 2 gagal
+    struct DiskCkpt { std::vector<int32_t> ids; std::string path; uint64_t bytes = 0; uint64_t used = 0; bool end_turn = false; std::shared_ptr<DiskJob> job; };
+    std::string dk_dir;
+    uint64_t dk_budget = uint64_t(20480) << 20;
+    bool dk_write_through = true;
+    std::vector<DiskCkpt> dckpts;
+    uint64_t dk_clock = 0;
+    dispatch_queue_t dk_q = nullptr;
+    int last_dk_hit = 0;
+    bool dk_on() const { return !dk_dir.empty() && dk_q != nullptr; }
+    uint64_t dk_bytes() const { uint64_t b = 0; for (const auto& d : dckpts) b += d.bytes; return b; }
+
+    // Header .tstate saja (ids + validasi sidik jari/arsitektur) — untuk indeks saat start, tanpa membaca data layer.
+    // 1 = cocok, 0 = sah tetapi tidak muat di --max-seq ini (file dibiarkan), -1 = rusak / bukan untuk model ini.
+    int peek_snapshot_ids(const std::string& path, std::vector<int32_t>& ids) const {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) return -1;
+        char magic[8] = {0}; int32_t hdr[8] = {0}; uint64_t fp = 0;
+        int r = (fread(magic, 1, 8, f) == 8 && memcmp(magic, "TSTATE02", 8) == 0 &&
+                 fread(hdr, sizeof(int32_t), 8, f) == 8 && fread(&fp, sizeof(fp), 1, f) == 1 && fp == model_fp &&
+                 hdr[0] == n_layers && hdr[1] == dim && hdr[2] == n_kv_heads && hdr[3] == head_dim &&
+                 hdr[6] == top_k && hdr[7] == vocab && hdr[4] > 0 && hdr[5] == hdr[4]) ? 1 : -1;
+        if (r == 1 && hdr[4] + 9 > max_seq) r = 0;
+        if (r == 1) {
+            ids.resize(size_t(hdr[5]));
+            if (fread(ids.data(), sizeof(int32_t), ids.size(), f) != ids.size()) r = -1;
+        }
+        fclose(f);
+        return r;
+    }
+
+    void ckpt_disk_init() {
+        const char* d = getenv("BIHABA_CKPT_DIR");
+        if (!d || !*d || ckpt_budget == 0) return;
+        if (const char* mb = getenv("BIHABA_CKPT_DISK_MB")) dk_budget = uint64_t(std::max(0, atoi(mb))) << 20;
+        if (const char* md = getenv("BIHABA_CKPT_DISK_MODE")) dk_write_through = strcmp(md, "evict") != 0;
+        if (dk_budget == 0) return;
+        char fph[17]; snprintf(fph, sizeof(fph), "%016llx", (unsigned long long)model_fp);
+        std::string base = d;
+        mkdir(base.c_str(), 0700);
+        dk_dir = base + "/" + fph;
+        if (mkdir(dk_dir.c_str(), 0700) != 0 && errno != EEXIST) {
+            fprintf(stderr, "✗ BIHABA_CKPT_DIR: tidak bisa membuat %s, tingkat disk mati\n", dk_dir.c_str());
+            dk_dir.clear(); return;
+        }
+        dk_q = dispatch_queue_create("bihaba.ckpt.disk", DISPATCH_QUEUE_SERIAL);
+        struct Found { std::string path; time_t mt; uint64_t bytes; };
+        std::vector<Found> found;
+        if (DIR* dp = opendir(dk_dir.c_str())) {
+            while (struct dirent* de = readdir(dp)) {
+                const std::string n = de->d_name;
+                const std::string full = dk_dir + "/" + n;
+                if (n.size() > 4 && n.compare(n.size() - 4, 4, ".tmp") == 0) { unlink(full.c_str()); continue; }   // tulis terputus
+                if (n.compare(0, 3, "ck-") != 0 || n.size() < 10 || n.compare(n.size() - 7, 7, ".tstate") != 0) continue;
+                struct stat st; if (stat(full.c_str(), &st) != 0) continue;
+                found.push_back({full, st.st_mtime, uint64_t(st.st_size)});
+            }
+            closedir(dp);
+        }
+        std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.mt < b.mt; });
+        for (const auto& fo : found) {
+            DiskCkpt e; e.path = fo.path; e.bytes = fo.bytes;
+            const int pk = peek_snapshot_ids(fo.path, e.ids);
+            if (pk < 0) unlink(fo.path.c_str());   // rusak / terpotong
+            if (pk != 1) continue;                  // 0: untuk --max-seq yang lebih besar, dibiarkan
+            e.used = ++dk_clock;
+            dckpts.push_back(std::move(e));
+        }
+        dk_trim();
+        fprintf(stderr, "▸ checkpoint disk: %s (%zu file, %.0f MB, batas %.0f MB, mode %s)\n", dk_dir.c_str(),
+                dckpts.size(), dk_bytes() / 1e6, dk_budget / 1e6, dk_write_through ? "all" : "evict");
+    }
+
+    // Bebaskan salinan memori dari tulisan yang sudah selesai; buang entri yang gagal ditulis.
+    void dk_reap() {
+        for (size_t i = 0; i < dckpts.size(); ) {
+            auto& e = dckpts[i];
+            const int st = e.job ? e.job->state.load() : 1;
+            if (st == 2) { dckpts.erase(dckpts.begin() + long(i)); continue; }
+            if (st == 1) e.job.reset();
+            ++i;
+        }
+    }
+
+    void dk_remove_at(size_t i) {
+        std::string path = dckpts[i].path;
+        dispatch_async(dk_q, ^{ unlink(path.c_str()); });   // antrean serial: setelah tulisan yang mungkin tertunda
+        dckpts.erase(dckpts.begin() + long(i));
+    }
+
+    void dk_trim() {
+        while (!dckpts.empty() && dk_bytes() > dk_budget) {
+            size_t lru = 0;
+            for (size_t i = 1; i < dckpts.size(); ++i) if (dckpts[i].used < dckpts[lru].used) lru = i;
+            dk_remove_at(lru);
+        }
+    }
+
+    void dk_spill(StateSnapshot&& s) {
+        dk_reap();
+        const uint64_t need = s.bytes();
+        if (need == 0 || need > dk_budget || s.ids.empty()) return;
+        for (const auto& e : dckpts) if (e.ids == s.ids) return;   // sudah ada di disk (urutan LRU tidak disentuh)
+        // Snapshot akhir giliran yang lebih baru menggantikan yang lama dari percakapan yang sama (seperti di RAM).
+        if (s.end_turn)
+            for (size_t i = 0; i < dckpts.size(); ) {
+                const auto& e = dckpts[i];
+                if (e.end_turn && e.ids.size() < s.ids.size() && std::equal(e.ids.begin(), e.ids.end(), s.ids.begin())) dk_remove_at(i);
+                else ++i;
+            }
+        char nm[64];
+        snprintf(nm, sizeof(nm), "ck-%016llx-%zu.tstate",
+                 (unsigned long long)fnv1a(1469598103934665603ULL, s.ids.data(), s.ids.size() * sizeof(int32_t)), s.ids.size());
+        const std::string path = dk_dir + "/" + nm;
+        for (const auto& e : dckpts) if (e.path == path) return;   // tabrakan hash dengan id lain: lewati
+        DiskCkpt e; e.ids = s.ids; e.path = path; e.bytes = need; e.used = ++dk_clock; e.end_turn = s.end_turn;
+        e.job = std::make_shared<DiskJob>();
+        e.job->snap = std::move(s);
+        std::shared_ptr<DiskJob> job = e.job;
+        dckpts.push_back(std::move(e));
+        dispatch_async(dk_q, ^{
+            const bool ok = this->save_snapshot_file(job->snap, path);
+            job->state.store(ok ? 1 : 2);
+        });
+        dk_trim();
+    }
+
+    // Muat checkpoint disk terpanjang yang id-nya prefix dari prompt (dan lebih panjang dari `have`) ke LRU RAM,
+    // lalu pemilihan biasa (Level 3) memakainya. Tidak untuk state bergambar.
+    void dk_promote(const std::vector<int32_t>& pids, size_t have) {
+        last_dk_hit = 0;
+        if (!dk_on() || vis.active) return;
+        dk_reap();
+        int best = -1; size_t lcp = have;
+        for (size_t i = 0; i < dckpts.size(); ++i) {
+            const auto& e = dckpts[i];
+            if (e.ids.size() >= pids.size() || e.ids.size() <= lcp) continue;
+            if (std::equal(e.ids.begin(), e.ids.end(), pids.begin())) { best = int(i); lcp = e.ids.size(); }
+        }
+        if (best < 0) return;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        auto& e = dckpts[size_t(best)];
+        StateSnapshot s;
+        bool ok;
+        if (e.job) { s = e.job->snap; ok = true; }        // masih ditulis → salinan memori
+        else ok = load_snapshot_file(s, e.path);
+        if (!ok || s.ids != e.ids) { dk_remove_at(size_t(best)); return; }
+        e.used = ++dk_clock;
+        const double mb = s.bytes() / 1e6;
+        if (s.bytes() > ckpt_budget) return;   // RAM tidak muat (BIHABA_CKPT_MB diperkecil sejak ditulis)
+        ckpt_add(std::move(s), false);
+        last_dk_hit = int(lcp);
+        fprintf(stderr, "▸ checkpoint disk dipakai: %zu token, %.0f MB, %.0f ms\n", lcp, mb,
+                std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count());
+    }
+
+    void dk_touch(const std::vector<int32_t>& ids) {   // checkpoint RAM dipakai → salinan disknya juga baru dipakai
+        for (auto& e : dckpts) if (e.ids == ids) { e.used = ++dk_clock; return; }
+    }
+
+    void dk_clear() {
+        if (!dk_on()) return;
+        while (!dckpts.empty()) dk_remove_at(dckpts.size() - 1);
+        dispatch_sync(dk_q, ^{});
     }
 
     bool is_eos(int32_t t) const {
@@ -3597,6 +3778,13 @@ struct Qwen35Engine {
         // Level 3: checkpoint per pesan — terpanjang yang id-nya prefix dari prompt baru
         const int ck_at = pending_ckpt_at; pending_ckpt_at = -1;
         last_ckpt_hit = 0;
+        if (dk_on()) {   // 1.8.6.dev4: tingkat disk — hanya bila lebih panjang dari live / bake / checkpoint RAM
+            size_t have = std::max(hit_live ? lcp_live : size_t(0), hit_snap ? lcp_snap : size_t(0));
+            for (const auto& c : ckpts)
+                if (c.ids.size() < pids.size() && c.ids.size() > have && std::equal(c.ids.begin(), c.ids.end(), pids.begin()))
+                    have = c.ids.size();
+            dk_promote(pids, have);
+        }
         int best_c = -1; size_t lcp_ck = 0;
         for (size_t c = 0; c < ckpts.size(); ++c) {
             const auto& s = ckpts[c];
@@ -3612,6 +3800,7 @@ struct Qwen35Engine {
         } else if (best_c >= 0 && lcp_ck > snap_v) {
             restore_snapshot(ckpts[size_t(best_c)]);
             ckpt_used[size_t(best_c)] = ++ckpt_clock;
+            if (dk_on()) dk_touch(ckpts[size_t(best_c)].ids);
             start = lcp_ck;
             reused_out = int(lcp_ck);
             last_ckpt_hit = int(lcp_ck);
@@ -4165,6 +4354,7 @@ int main(int argc, char** argv) {
         Qwen35Engine eng;
         eng.prefill_chunk = prefill_chunk;
         if (!eng.load(model_path, override_topk, willneed, req_max_seq)) return 1;
+        eng.ckpt_disk_init();   // 1.8.6.dev4: opt-in BIHABA_CKPT_DIR
 
         // 1.7.6.dev8 — vision V3: gambar + prompt (id token sudah berisi token pad gambar) → greedy, dibandingkan dengan mlx-vlm
         //   bihaba-qwen35 <model_dir> --vision-gen <gambar> <ids.txt> [n_token]
@@ -4727,11 +4917,13 @@ int main(int argc, char** argv) {
 
                 NSString* cmd = req[@"cmd"];
                 if (cmd && [cmd isEqualToString:@"clear_state"]) {
-                    // Buang snapshot prefix di RAM + cache percakapan. File .tstate di disk tidak disentuh.
+                    // Buang snapshot prefix di RAM + cache percakapan. File .tstate hasil bake tidak disentuh;
+                    // checkpoint tingkat disk (BIHABA_CKPT_DIR) adalah cache percakapan → ikut dihapus.
                     const double freed = eng.ram_snap.bytes() / 1e6;
-                    const double freed_ck = eng.ckpt_bytes() / 1e6;
+                    const double freed_ck = (eng.ckpt_bytes() + eng.dk_bytes()) / 1e6;
                     eng.ram_snap = StateSnapshot{};
                     eng.ckpt_clear();
+                    eng.dk_clear();
                     eng.reset_states();
                     eng.vis = Qwen35Engine::VisCtx{}; vis_tainted = false;
                     printf("{\"cleared\":true,\"mb\":%.1f}\n", freed + freed_ck);
@@ -4845,9 +5037,9 @@ int main(int argc, char** argv) {
                 SpecStats st = generate_adaptive(eng, pids, prefix_len, mt, sp_k, sc, cost, true);
                 int n_dec = std::max(0, int(st.tokens.size()) - 1);
                 double tps = (st.decode_ms > 0.0) ? (n_dec * 1000.0 / st.decode_ms) : 0.0;
-                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"proposed\":%d,\"accepted\":%d,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"vit_ms\":%.1f,\"prompt_toks\":%zu,\"vis_reuse\":%s,\"cancelled\":%s}\n",
+                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"proposed\":%d,\"accepted\":%d,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"ckpt_disk\":%d,\"vit_ms\":%.1f,\"prompt_toks\":%zu,\"vis_reuse\":%s,\"cancelled\":%s}\n",
                        n_dec, st.decode_ms, st.prefill_ms, st.reused, eng.ram_snap.pos, tps, double(n_dec) / std::max(st.steps, 1),
-                       st.proposed, st.accepted, eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6, vit_ms, pids.size(), vis_compat ? "true" : "false",
+                       st.proposed, st.accepted, eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6, eng.last_dk_hit, vit_ms, pids.size(), vis_compat ? "true" : "false",
                        g_cancel.load(std::memory_order_relaxed) ? "true" : "false");
                 fflush(stdout);
                 // setelah "done" terkirim (tidak menambah latensi klien); tidak untuk gambar (token pad sama untuk gambar berbeda)

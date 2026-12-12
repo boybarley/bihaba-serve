@@ -1279,6 +1279,26 @@ class TestQwen35Pipe(unittest.TestCase):
         self.assertEqual(fields(k), [("float", "temperature"), ("float", "top_p"), ("int", "top_k"),
                                      ("float", "min_p"), ("float", "u")])
 
+    def test_ckpt_disk_tier_opt_in(self):
+        """Checkpoint tingkat disk (1.8.6.dev4): mati tanpa BIHABA_CKPT_DIR, folder per sidik jari 0700,
+        dibersihkan oleh clear_state, tidak untuk state bergambar, dan dilaporkan di baris done."""
+        m = (self.ROOT / "engines/qwen35/main.mm").read_text()
+        self.assertIn('getenv("BIHABA_CKPT_DIR")', m)
+        self.assertIn('getenv("BIHABA_CKPT_DISK_MB")', m)
+        self.assertIn('getenv("BIHABA_CKPT_DISK_MODE")', m)
+        self.assertIn("if (!d || !*d || ckpt_budget == 0) return;", m)      # tanpa env → tidak ada efek
+        self.assertIn("mkdir(dk_dir.c_str(), 0700)", m)
+        self.assertIn("eng.ckpt_disk_init();", m)
+        self.assertLess(m.index("if (!eng.load(model_path, override_topk, willneed, req_max_seq)) return 1;"),
+                        m.index("eng.ckpt_disk_init();"))                   # sesudah sidik jari model final
+        clear = m[m.index('isEqualToString:@"clear_state"'):]
+        self.assertIn("eng.dk_clear();", clear[:1500])
+        self.assertIn("if (!dk_on() || vis.active) return;", m)
+        self.assertIn('\\"ckpt_disk\\":%d', m)
+        # Muat dari disk memakai validasi .tstate v2 yang sama dengan bake (sidik jari + ukuran per layer).
+        promote = m[m.index("void dk_promote("):m.index("void dk_touch(")]
+        self.assertIn("load_snapshot_file(s, e.path)", promote)
+
     def test_mma_threshold_default_unchanged(self):
         m = (self.ROOT / "engines/qwen35/main.mm").read_text()
         self.assertIn("static int g_mma_min_m4 = 4;", m)    # ambang bawaan tetap 4, env hanya untuk uji

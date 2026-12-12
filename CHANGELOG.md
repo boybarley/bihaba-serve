@@ -1,6 +1,18 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Conversation checkpoints on disk (opt-in `BIHABA_CKPT_DIR`, not yet measured)
+- **Why:** the per-message checkpoints live only in RAM (2 GB LRU). They are lost when they are evicted, when the pool switches to another model, and when the server restarts. A long conversation or a pasted document then has to be prefilled from zero: on the 9B (about 300 tok/s) a 16k-token history is about 55 s before the first token.
+- **How:** with `BIHABA_CKPT_DIR=<dir>` the qwen35 engine also writes each checkpoint as a `.tstate` v2 file (the existing bake format, with its model fingerprint and per-layer size checks) into `<dir>/<model fingerprint>/` (created 0700).
+  - Default mode `all` writes every checkpoint when it is made, so it survives restarts and model switches. `BIHABA_CKPT_DISK_MODE=evict` writes only checkpoints that leave RAM.
+  - `BIHABA_CKPT_DISK_MB` (default 20480) caps the folder per model; the least recently used files are deleted.
+  - Writes run on one serial background queue. A checkpoint still being written is served from its in-memory copy.
+  - At start the folder is indexed from the file headers only. Interrupted writes (`.tmp`) and damaged files are deleted; files made for a larger `--max-seq` are kept and skipped.
+- **Use:** before the usual checkpoint choice, the longest disk checkpoint whose tokens are a prefix of the prompt, and longer than the live state, the baked prefix and every RAM checkpoint, is loaded into the RAM LRU. The normal path then restores it. A restore is a byte copy, so the answer is the same as a restore from RAM. Not used for conversations with images.
+- `clear_state` also deletes the disk checkpoints (they are a conversation cache); baked `.tstate` files are untouched. The `done` line reports `ckpt_disk` (tokens restored from disk).
+- **Privacy:** the files hold the conversation's token ids and state. Off by default; point it at a folder only you can read.
+- Tested off the Mac: the new index, spill, LRU, restart, promote and cleanup code compiled as C++ against the real `save_snapshot_file` with a stub queue (valgrind clean). The engine itself was not compiled here.
+
 ### Pipelined decode for sampled chat (opt-in `BIHABA_PIPE_SAMPLE=1`, not yet measured)
 - **Why:** the pipelined decode (1.8.6.dev2, below) only covers greedy decoding, and everyday chat samples (temperature 0.6 by default, 0.8 for Bihaba Modular packages), so it gets none of the +3.9% (9B) / +8.1% (MoE). The next step needs the sampled token before the CPU has drawn it.
 - **How:** the GPU *guesses* the token. A one-thread kernel, `sample_top64_pp`, runs the same filter as `build_target_probs` (temperature, top-k, min-p, top-p) over the top-64 and picks with `u`, the next draw of a *copy* of the CPU's `mt19937`, so `r = total · u` as in `uniform_real_distribution(0, total)`. The next step is submitted with that guess. The CPU then samples exactly as before, with its own `rng`, from the same top-64. If the two tokens differ (GPU `exp` versus libm at a cumulative boundary, or the top-64 flag forcing `cpu_top64`), the next step is thrown away through the ping-pong state and submitted again with the CPU's token. **The emitted token always comes from the unchanged CPU path,** so answers with a seed stay identical to the normal loop; the `rng` is only peeked, never advanced, outside `sample_categorical`.
