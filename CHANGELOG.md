@@ -9,6 +9,8 @@
   - **Guard:** the file is used only if the tokenizer fingerprint (`tokenizer.json` etc.), template and `enable_thinking` match. A different model at the same path is ignored.
   - Conversations that contain images are not saved; vision-capable models without images are.
 - Tests: `TestSessionDisk` (survives a "restart", exact ids including the think block, image sessions skipped, another tokenizer ignored, permissions, off without the env). In `cek_ckpt_disk.py`, B2 is now a threshold: ≤ 1 s.
+- **Measured** (9B Qwythos, `cek_ckpt_disk.py`, with a server restart): continuing a ±7.8k-token conversation **0.31 s**, reusing 7816 of 7841 tokens. That compares with 5.9 s using the disk grid checkpoint alone, ±28 s cold, and 0.24 s inside one process. The same document in a new conversation stays at 5.7 s with an identical answer.
+- The first version of the test sent A2 again, which is a *regenerate*, not a continuation: that session had already been replaced by the A2 turn itself. B2 is now a real continuation after the last turn, and the cold time is estimated from A1's prefill rate.
 
 ### Console best-of-k and `--ckpt-dir`
 - **Best-of-k in the Web Console:** a k selector (2/3/4) and a **⧉ answers** button next to Send.
