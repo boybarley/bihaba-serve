@@ -4130,6 +4130,7 @@ static SpecStats generate_adaptive(
                 if (tok != guess) {                                   // tebakan GPU meleset: buang, kirim ulang dengan token CPU
                     eng.pipe_s_miss++;
                     eng.pipe_discard(slot ^ 1);
+                    if (want_draft_after()) break;                    // loop biasa akan memakai draf di sini → serahkan
                     eng.pipe_submit_s(&nxt, 0, pos, slot ^ 1, mk_sp(peek_u(0)));
                     slot ^= 1;
                     continue;
@@ -4137,9 +4138,12 @@ static SpecStats generate_adaptive(
                 eng.pipe_s_hit++;
                 const bool draft_next = want_draft_after();
                 slot ^= 1;
-                if (draft_next) {                                     // selesaikan langkah yang sedang jalan, lalu ke loop biasa
-                    int32_t g2 = 0;
-                    emit(cpu_sample(slot, g2));
+                if (draft_next) {
+                    // BEDA dengan pipa greedy: langkah yang sedang jalan DIBUANG (bukan diselesaikan). Di titik ini loop
+                    // biasa menjalankan verifikasi draf, yang memakai undian rng lain (u01 penerimaan + sampel residu);
+                    // menyelesaikan langkah M=1 dengan satu undian biasa akan menggeser urutan rng → keluaran ber-seed
+                    // menyimpang dari jalur tanpa pipa. Untuk greedy keduanya setara, untuk sampling tidak.
+                    eng.pipe_discard(slot);
                     break;
                 }
             }
@@ -4859,7 +4863,7 @@ int main(int argc, char** argv) {
                        tps[0], tps[1], 100.0 * (tps[1] / std::max(tps[0], 1e-9) - 1.0), same, lim2);
             }
             if (eng.pipe_samp_ready()) {   // 1.8.6.dev3 (BIHABA_PIPE_SAMPLE=1): sampling tanpa pipa vs berpipa, seed 42, M=1
-                std::vector<int32_t> seq[2]; double tps[2] = {0, 0};
+                std::vector<int32_t> seq[2], seq_spec[2]; double tps[2] = {0, 0};
                 const bool sv = eng.pipe_samp;
                 long hit = 0, miss = 0;
                 for (int v = 0; v < 2; ++v) {
@@ -4870,14 +4874,20 @@ int main(int argc, char** argv) {
                         const int n = std::max(0, int(g.tokens.size()) - 1);
                         best = std::max(best, n * 1000.0 / std::max(g.decode_ms, 0.01)); seq[v] = g.tokens;
                     }
+                    // + spekulasi n-gram AKTIF (seperti daemon, max_spec): titik draf harus diserahkan ke loop biasa
+                    // tanpa menggeser rng → urutan token tetap identik dengan tanpa pipa.
+                    SpecStats gs2 = generate_adaptive(eng, prompt_user2, sys_len, bench_toks, max_spec, sc_samp, cost, false, true);
+                    seq_spec[v] = gs2.tokens;
                     if (v == 1) { hit = eng.pipe_s_hit - h0; miss = eng.pipe_s_miss - m0; }
                     tps[v] = best;
                 }
                 eng.pipe_samp = sv;
                 int same = 0; const int lim2 = int(std::min(seq[0].size(), seq[1].size()));
                 while (same < lim2 && seq[0][same] == seq[1][same]) ++same;
-                printf("▸ Sampling berpipa (seed 42, M=1, terbaik dari 3): tanpa pipa %.2f | berpipa %.2f tok/s (%+.1f%%, identik %d/%d, tebakan GPU %ld/%ld)\n",
-                       tps[0], tps[1], 100.0 * (tps[1] / std::max(tps[0], 1e-9) - 1.0), same, lim2, hit, hit + miss);
+                int same_s = 0; const int lim_s = int(std::min(seq_spec[0].size(), seq_spec[1].size()));
+                while (same_s < lim_s && seq_spec[0][same_s] == seq_spec[1][same_s]) ++same_s;
+                printf("▸ Sampling berpipa (seed 42, M=1, terbaik dari 3): tanpa pipa %.2f | berpipa %.2f tok/s (%+.1f%%, identik %d/%d, dengan spekulasi identik %d/%d, tebakan GPU %ld/%ld)\n",
+                       tps[0], tps[1], 100.0 * (tps[1] / std::max(tps[0], 1e-9) - 1.0), same, lim2, same_s, lim_s, hit, hit + miss);
             }
             return 0;
         }

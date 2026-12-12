@@ -1279,6 +1279,17 @@ class TestQwen35Pipe(unittest.TestCase):
         self.assertEqual(fields(k), [("float", "temperature"), ("float", "top_p"), ("int", "top_k"),
                                      ("float", "min_p"), ("float", "u")])
 
+    def test_pipe_sample_hands_draft_points_to_normal_loop(self):
+        """Titik draf n-gram di pipa SAMPLING: langkah yang sedang jalan dibuang (bukan diselesaikan) dan setelah tebakan
+        meleset dicek dulu — supaya urutan undian rng sama dengan loop biasa (verifikasi draf memakai undian lain)."""
+        m = (self.ROOT / "engines/qwen35/main.mm").read_text()
+        blk = m[m.index("if (eng.pipe_samp_ready() && do_sample"):]
+        blk = blk[:blk.index("eng.run_step_m(batch, M, pos, out_ids, true, rp, nullptr, do_sample, t64_ids, t64_vals);")]
+        self.assertIn("if (want_draft_after()) break;", blk)
+        self.assertIn("eng.pipe_discard(slot);\n                    break;", blk)
+        self.assertNotIn("emit(cpu_sample(slot, g2));", blk)
+        self.assertIn("dengan spekulasi identik", m)
+
     def test_ckpt_disk_tier_opt_in(self):
         """Checkpoint tingkat disk (1.8.6.dev4): mati tanpa BIHABA_CKPT_DIR, folder per sidik jari 0700,
         dibersihkan oleh clear_state, tidak untuk state bergambar, dan dilaporkan di baris done."""

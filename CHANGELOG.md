@@ -20,6 +20,11 @@
 - **Scope:** as the greedy pipe (M=1, no repetition penalty, not Qwen4, not images). When n-gram speculation has a draft, the in-flight step is finished and the normal loop takes over.
 - **Checked off the Mac:** the kernel's arithmetic, compiled as C++ against a copy of the CPU sampler with libstdc++ `mt19937`, chose the same token in 200,000 of 200,000 random top-64 rows (temperature 0.6, top-p 0.95, top-k 40, min-p 0.05). Offline test: `SampleParams` has the same fields in the same order on host and Metal.
 - **Bench:** with `BIHABA_PIPE_SAMPLE=1` a new line compares sampling with and without the pipe (seed 42, best of 3): `Sampling berpipa … tanpa pipa X | berpipa Y tok/s (identik N/N, tebakan GPU hit/total)`. `identik` must be full; the guess rate shows how often a step was thrown away.
+- **Fix after review:** the pipe handled an n-gram draft point the way the greedy pipe does, by *finishing* the in-flight M=1 step with one ordinary draw. For sampling that is not equivalent: at that point the normal loop runs a draft verification, which uses other rng draws (`u01` acceptance and a residual sample). With speculation on, as in the daemon, seeded output therefore drifted from the no-pipe path. The original bench missed this because it ran with `max_spec = 0`.
+  - At a draft point the in-flight step is now **discarded**, and the normal loop decides exactly as it would without the pipe.
+  - After a missed guess, the draft decision is checked before resubmitting.
+  - The bench also compares with speculation on (`dengan spekulasi identik N/N`).
+  - `scripts/cek_pipa_sampling.py` tests the real daemon path: 4 prompts (code, list, JSON, explanation), seed 42, speculation on. Thresholds: identical in every prompt, median tok/s not lower.
 
 ### Bihaba Modular, step 6b (P6b): parallel best-of-k (transformer engine)
 - **Basis (measured in P6):** a decode step with M=4 rows costs 3.94 ms against 3.36 ms for M=1, an ideal potential of 3.41× (threshold set beforehand: ≥ 2.0×).
