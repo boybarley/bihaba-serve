@@ -1,7 +1,20 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
-### Conversation checkpoints on disk (opt-in `BIHABA_CKPT_DIR`, not yet measured)
+### Conversation checkpoints on disk (opt-in `BIHABA_CKPT_DIR`, measured on the M1 Max)
+- **Measured** (9B Qwythos, `scripts/cek_ckpt_disk.py`, two phases with a server restart between them):
+
+  | After restart | Before (cold) | With disk checkpoint |
+  |---|---|---|
+  | same ±7.8k-token document in a new conversation | 25.3 s | **5.6 s (4.5×)**, reused 6144 |
+  | continuing the old conversation | 25.3 s | **5.9 s**, reused 6144 |
+
+  - Answers are identical before and after the restart.
+  - An ordinary follow-up: 161 → 165 ms (+4 ms; threshold 30 ms).
+- **Only grid checkpoints are written.** Checkpoints are taken only at grid points (multiples of 2048 from the start of the full prefill path), so `cek_ttft.py` never creates a reusable one: its paste is the third message and its prefill starts at token 66. The disk tier helps where a grid checkpoint exists: a document as the first message, and continuing after a restart.
+- **The end-of-turn snapshot does not match after a restart.** The history re-rendered from text differs right after the assistant header (empty `<think>` block), so a continuation falls back to the grid (this limit was noted by the patch author).
+- **Candidate for later:** a snapshot right at the end of the prompt (the re-render is identical up to there) would take a continuation to ±0.3 s, at the cost of one state copy per turn. To be measured first.
+
 - **Why:** the per-message checkpoints live only in RAM (2 GB LRU). They are lost when they are evicted, when the pool switches to another model, and when the server restarts. A long conversation or a pasted document then has to be prefilled from zero: on the 9B (about 300 tok/s) a 16k-token history is about 55 s before the first token.
 - **How:** with `BIHABA_CKPT_DIR=<dir>` the qwen35 engine also writes each checkpoint as a `.tstate` v2 file (the existing bake format, with its model fingerprint and per-layer size checks) into `<dir>/<model fingerprint>/` (created 0700).
   - Default mode `all` writes every checkpoint when it is made, so it survives restarts and model switches. `BIHABA_CKPT_DISK_MODE=evict` writes only checkpoints that leave RAM.
