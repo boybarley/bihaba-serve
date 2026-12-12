@@ -1920,6 +1920,19 @@ class TestCardsAPI(unittest.TestCase):
         self.assertTrue(keys(ids.group(1)))
         self.assertEqual(keys(ids.group(1)), keys(ids.group(2)))              # teks kartu ada di kedua bahasa
 
+    def test_console_best_of_k_and_ckpt_dir(self):
+        """Console best-of-k memakai body yang sama dengan Kirim (chatBody: sampling, seed, kartu) + n; batal → pesan
+        kembali ke input. --ckpt-dir mengisi BIHABA_CKPT_DIR sebelum engine dibuat; banner menyebutnya."""
+        root = Path(__file__).resolve().parents[1]
+        ui = (root / "python/bihaba_serve/web/index.html").read_text()
+        self.assertIn("Object.assign(chatBody(buildMessages(c)), { stream: true })", ui)   # Kirim
+        self.assertIn("Object.assign(chatBody(buildMessages(c)), { n: k })", ui)            # best-of-k
+        self.assertIn('$("input").value = best.text;', ui)
+        cli = (root / "python/bihaba_serve/cli.py").read_text()
+        i = cli.index('os.environ["BIHABA_CKPT_DIR"]')
+        self.assertLess(i, cli.index("pool = ModelPool(", i))
+        self.assertIn("Ckpt   :", (root / "python/bihaba_serve/server.py").read_text())
+
     def test_network_card_changes_need_api_key(self):
         sv = (Path(__file__).resolve().parents[1] / "python/bihaba_serve/server.py").read_text()
         self.assertIn('if not api_key and host not in ("127.0.0.1", "localhost", "::1"):', sv)

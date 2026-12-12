@@ -316,6 +316,10 @@ curl localhost:8090/v1/chat/completions -d '{"cards":{"coding":0.7},"messages":[
 - The session cache keys on the card set and alpha.
 - When a card change fails, the old engine keeps serving.
 
+**Best-of-k.** In the console, pick k (2–4) and press **⧉ answers**: k answers appear side by side, and you choose one to continue. The API equivalent is `"n": k`. On transformer models the candidates are decoded as parallel branches (best-of-4 is ±3.3× faster than sequential).
+
+**SSD checkpoints (qwen35).** `serve --ckpt-dir ~/.bihaba/ckpt` keeps conversation checkpoints across restarts and model switches. On the 9B, a ±7.8k-token document sent again after a restart comes back in 5.6 s instead of 25 s, with an identical answer. The folder holds conversation tokens (0700). Size cap: `BIHABA_CKPT_DISK_MB`.
+
 **Model defaults.** Modular packages get their own sampling defaults: `generation_config.json`, otherwise 0.8 / 0.8 / 20. Their answers also stop automatically when they start looping (the last 48 tokens contain ≤ 4 distinct tokens). Other models are unchanged.
 
 **Console.** When the active model has a bank, the CARDS section appears in the right panel. It has per-card on/off with an α slider, load/unload/merge, **A/B** (the last message answered by the base and by the cards side by side, same seed) and the last tok/s per mode.

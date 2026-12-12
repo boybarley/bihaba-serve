@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Console best-of-k and `--ckpt-dir`
+- **Best-of-k in the Web Console:** a k selector (2/3/4) and a **⧉ answers** button next to Send.
+  - The message is sent with `n = k`, the same body as Send (`chatBody()`: model, sampling, seed, cards).
+  - The candidates appear side by side, each with tok/s and a **use this** button that adds it to the conversation and continues from it.
+  - Closing without choosing puts the message back in the input box.
+  - The header shows the candidate count, total time and the mode (parallel / sequential).
+  - With temperature 0 a hint says every answer will be the same.
+- **`serve --ckpt-dir DIR`** turns on the SSD checkpoints without typing the env (it sets `BIHABA_CKPT_DIR` before the engine starts). The banner shows `Ckpt : SSD … / RAM only`.
+- Checked in headless Chromium with a fake server:
+  - ordinary Send still sends the same parameters;
+  - best-of-k shows 3 candidates; choosing one adds exactly the user message and that answer;
+  - cancelling puts the text back in the input;
+  - 0 JS errors.
+
 ### B3, 2–4-row verification kernel: measured and closed for this design (`--qmv-bench` kept)
 - **Tested** (`--qmv-bench`, which cycles a tensor through all layers so the weights come from DRAM; 27B, two consistent runs; geometric mean × relative to M=1):
 

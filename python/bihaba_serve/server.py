@@ -12,6 +12,7 @@ Keamanan (default aman untuk laptop di jaringan publik):
 from __future__ import annotations
 
 import hmac
+import os
 import urllib.parse
 import json
 import re
@@ -773,6 +774,8 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
         print(f"   STT    : {', '.join(getattr(pool, 'asr_catalog', {}))} (dimuat saat transkripsi pertama)")
     print(f"   Auth   : {'API key aktif' if api_key else 'TANPA API key'} | CORS: {cors_origin or 'mati'} | "
           f"state-dir: {state_dir or '(bake ke file via HTTP mati)'}")
+    ck = os.environ.get("BIHABA_CKPT_DIR")
+    print(f"   Ckpt   : {('SSD ' + ck + ' (qwen35; berisi token percakapan)') if ck else 'RAM saja (--ckpt-dir untuk menyimpan ke SSD)'}")
     if exposed and not api_key:
         print("   ⚠ Server terbuka ke jaringan TANPA API key. Siapa pun di jaringan ini bisa memakainya. "
               "Tambahkan --api-key atau pakai --host 127.0.0.1.")

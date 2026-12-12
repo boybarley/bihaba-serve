@@ -190,6 +190,13 @@ dialog.ab .col+.col{border-left:1px solid var(--line)}
 dialog.ab .col h4{margin:0 0 6px;font:600 11px var(--mono);letter-spacing:.1em;color:var(--dim)}
 dialog.ab .col h4 span{color:var(--cyan)}
 dialog.ab .bubble{font-size:13.5px}
+#bestK{flex:0 0 auto;width:auto;min-width:0}
+#bestBtn{white-space:nowrap;flex:0 0 auto}
+dialog.ab.best .cols{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+dialog.ab.best .col{display:flex;flex-direction:column}
+dialog.ab.best .col .bubble{flex:1}
+dialog.ab.best .use{margin-top:10px;align-self:flex-start;background:none;border:1px solid var(--cyan);color:var(--cyan);border-radius:7px;font:12px var(--mono);padding:4px 12px}
+dialog.ab.best .use:hover{background:var(--cyan);color:#000}
 @media (max-width:760px){dialog.ab .cols{grid-template-columns:1fr} dialog.ab .col+.col{border-left:0;border-top:1px solid var(--line)}}
 .svcsel{width:auto;max-width:150px;padding:2px 4px!important;font:11px var(--mono)!important}
 .memline{font:11px var(--mono);color:var(--mute);margin-top:6px}
@@ -276,6 +283,8 @@ body.srv .app{grid-template-columns:1fr 320px}
           <button class="attach" id="ttsAuto" data-i18n-title="tts.autoT" aria-pressed="false" hidden>🔊</button>
           <select class="miclang" id="ttsVoice" data-i18n-title="tts.voice" data-i18n-aria="tts.voice" hidden><option value="" data-i18n="tts.voiceDef">suara bawaan</option></select>
           <span class="hint" id="hint" data-i18n="in.hint">⌘K percakapan baru · Esc hentikan</span>
+          <select class="miclang" id="bestK" data-i18n-title="best.k" data-i18n-aria="best.k" title="Jumlah jawaban" aria-label="Jumlah jawaban"><option>2</option><option selected>3</option><option>4</option></select>
+          <button class="attach" id="bestBtn" data-i18n="best.btn" data-i18n-title="best.t" title="Minta beberapa jawaban sekaligus, lalu pilih satu">⧉ jawaban</button>
           <button class="send" id="send" disabled>Kirim</button>
         </div>
       </div>
@@ -322,6 +331,12 @@ body.srv .app{grid-template-columns:1fr 320px}
         <div class="crdnote" id="crdNote"></div>
       </div>
     </section>
+
+    <dialog class="ab best" id="bestDlg">
+      <header><b>⧉</b><span id="bestInfo"></span><button class="iconbtn" id="bestClose">✕</button></header>
+      <div class="q" id="bestQ"></div>
+      <div class="cols" id="bestCols"></div>
+    </dialog>
 
     <dialog class="ab" id="abDlg">
       <header><b>A/B</b><span id="abInfo"></span><button class="iconbtn" id="abClose">✕</button></header>
@@ -418,6 +433,10 @@ const I18N = {
     "crd.done": "{c}: {a}", "crd.fail": "kartu {c}: {e}", "crd.mergedT": "{c} dilebur (α {a}) → {m}", "crd.unmerged": "lebur dilepas, kembali ke base",
     "crd.abNone": "Belum ada pesan untuk dibandingkan", "crd.abNoCard": "Nyalakan minimal satu kartu dulu", "crd.abRun": "menjawab dua kali…",
     "crd.abA": "A · BASE", "crd.abB": "B · KARTU", "chip.merged": "lebur",
+    "best.btn": "⧉ jawaban", "best.t": "Minta beberapa jawaban sekaligus (satu prefill, cabang paralel), lalu pilih satu untuk melanjutkan",
+    "best.k": "Jumlah jawaban", "best.run": "menjawab {n} kali…", "best.use": "pakai ini", "best.info": "{n} kandidat · {ms} ms · {mode}",
+    "best.par": "paralel", "best.seq": "berurutan", "best.temp0": "Suhu 0: semua jawaban akan sama — naikkan suhu untuk variasi",
+    "best.empty": "Tulis pesan dulu", "best.cand": "JAWABAN {i}",
     "chip.loop": "loop dihentikan", "chip.loopT": "Jawaban berputar (48 token terakhir hanya ≤4 token berbeda) — dihentikan otomatis",
     "p.resetModel": "Default sampling model {m} dipakai",
     "p.seed": "seed tetap (hasil bisa diulang)", "p.reset": "Reset default", "p.greedy": "Greedy (paling cepat)",
@@ -496,6 +515,10 @@ const I18N = {
     "crd.done": "{c}: {a}", "crd.fail": "card {c}: {e}", "crd.mergedT": "{c} merged (α {a}) → {m}", "crd.unmerged": "merge dropped, back to base",
     "crd.abNone": "No message to compare yet", "crd.abNoCard": "Enable at least one card first", "crd.abRun": "answering twice…",
     "crd.abA": "A · BASE", "crd.abB": "B · CARDS", "chip.merged": "merged",
+    "best.btn": "⧉ answers", "best.t": "Ask for several answers at once (one prefill, parallel branches), then pick one to continue",
+    "best.k": "Number of answers", "best.run": "answering {n} times…", "best.use": "use this", "best.info": "{n} candidates · {ms} ms · {mode}",
+    "best.par": "parallel", "best.seq": "sequential", "best.temp0": "Temperature 0: every answer will be the same — raise it for variety",
+    "best.empty": "Write a message first", "best.cand": "ANSWER {i}",
     "chip.loop": "loop stopped", "chip.loopT": "The answer was looping (last 48 tokens had ≤4 distinct tokens) — stopped automatically",
     "p.resetModel": "Using model {m} sampling defaults",
     "p.seed": "fixed seed (repeatable output)", "p.reset": "Reset defaults", "p.greedy": "Greedy (fastest)",
@@ -843,6 +866,17 @@ function buildMessages(c) {
   }
   return out;
 }
+// Body request chat yang sama untuk Kirim dan best-of-k: model, sampling, seed, kartu.
+function chatBody(messages) {
+  const body = {
+    messages, model: $("model").value || undefined,
+    temperature: params.temperature, top_p: params.top_p, top_k: params.top_k, min_p: params.min_p,
+    repetition_penalty: params.repetition_penalty, max_tokens: params.max_tokens,
+  };
+  if (params.fixed_seed) body.seed = 42;
+  const rc = reqCards(); if (rc) body.cards = rc;
+  return body;
+}
 async function generate() {
   const c = current(); if (!c) return;
   const bot = { role: "assistant", content: "" };
@@ -869,14 +903,7 @@ async function generate() {
   };
   const paint = () => { raf = 0; bubble.innerHTML = botHtml(bot, true); const near = log.scrollHeight - log.scrollTop - log.clientHeight < 140; if (near) log.scrollTop = log.scrollHeight; };
   try {
-    const body = {
-      messages: buildMessages(c),
-      model: $("model").value || undefined, stream: true,
-      temperature: params.temperature, top_p: params.top_p, top_k: params.top_k, min_p: params.min_p,
-      repetition_penalty: params.repetition_penalty, max_tokens: params.max_tokens,
-    };
-    if (params.fixed_seed) body.seed = 42;
-    const rc = reqCards(); if (rc) body.cards = rc;
+    const body = Object.assign(chatBody(buildMessages(c)), { stream: true });
     const { base } = conn();
     const r = await fetch(base + "/v1/chat/completions", { method: "POST", headers: headers(true), body: JSON.stringify(body), signal: controller.signal });
     if (!r.ok || !r.body) {
@@ -915,6 +942,66 @@ async function generate() {
     renderSide(); updateTelemetry(stats, ttft); notePerf(stats); refreshHealth();
   }
 }
+// ───────────────────────── best-of-k (n kandidat, pilih satu) ─────────────────────────
+// Pesan pengguna + n=k (tanpa stream). Kandidat berdampingan; "pakai ini" menambahkan jawaban itu ke percakapan.
+// Ditutup tanpa memilih → pesan pengguna dikembalikan ke kotak input (tidak ada yang hilang).
+const best = { text: "", imgs: null, chosen: false };
+async function bestOf() {
+  if (busy) return;
+  const text = $("input").value.trim();
+  if (!text && !pendingImgs.length) { toast(t("best.empty")); return; }
+  const k = Number($("bestK").value) || 3;
+  if (params.temperature <= 0) toast(t("best.temp0"));
+  if (!current()) newChat();
+  const c = current(), m = { role: "user", content: text };
+  if (pendingImgs.length) { m.images = pendingImgs; pendingImgs = []; renderThumbs(); }
+  best.text = text; best.imgs = m.images || null; best.chosen = false;
+  c.messages.push(m); $("input").value = ""; autosize(); renderLog();
+  $("bestQ").textContent = text || "🖼"; $("bestInfo").textContent = t("best.run", { n: k });
+  $("bestCols").innerHTML = Array.from({ length: k }, (_, i) => `<div class="col"><h4>${t("best.cand", { i: i + 1 })}</h4><div class="bubble"><span class="caret"></span></div></div>`).join("");
+  $("bestDlg").showModal();
+  setBusy(true); controller = new AbortController();
+  try {
+    const { base } = conn();
+    const r = await fetch(base + "/v1/chat/completions", { method: "POST", headers: headers(true),
+      body: JSON.stringify(Object.assign(chatBody(buildMessages(c)), { n: k })), signal: controller.signal });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j?.error?.message || `HTTP ${r.status}`);
+    const st = j.bihaba_stats || {}, cs = st.candidates || [];
+    $("bestInfo").textContent = t("best.info", { n: (j.choices || []).length, ms: Math.round(st.total_ms || 0), mode: t(st.branches ? "best.par" : "best.seq") });
+    $("bestCols").innerHTML = (j.choices || []).map((ch, i) => {
+      const cst = Object.assign({}, st, cs[i] || {}, { model: j.model });
+      delete cst.candidates;
+      return `<div class="col"><h4>${t("best.cand", { i: i + 1 })}</h4><div class="bubble">${botHtml({ role: "assistant", content: ch.message?.content || "" }, false)}</div>
+        ${statChips(cst, null)}<button class="use" data-i="${i}">${t("best.use")}</button></div>`;
+    }).join("");
+    best.res = { j, st };
+  } catch (e) {
+    $("bestCols").innerHTML = `<div class="col"><div class="bubble">✗ ${esc(e.name === "AbortError" ? t("msg.stopped") : e.message)}</div></div>`;
+    best.res = null;
+  }
+  setBusy(false); controller = null;
+}
+$("bestBtn").onclick = bestOf;
+$("bestCols").addEventListener("click", (e) => {
+  const b = e.target.closest("button.use"); if (!b || !best.res) return;
+  const i = Number(b.dataset.i), { j, st } = best.res, c = current();
+  const cst = Object.assign({}, st, (st.candidates || [])[i] || {}, { model: j.model }); delete cst.candidates;
+  c.messages.push({ role: "assistant", content: j.choices[i].message?.content || "", stats: cst });
+  best.chosen = true; $("bestDlg").close();
+  if (isUntitled(c)) { const u = c.messages.find((m) => m.role === "user"); if (u) { c.title = (u.content || "🖼").slice(0, 48); c.untitled = false; } }
+  saveChats(); renderLog(); renderSide(); updateTelemetry(cst, null); notePerf(cst);
+});
+$("bestDlg").addEventListener("close", () => {
+  if (busy) controller?.abort();
+  if (best.chosen) return;
+  const c = current();   // tidak memilih → pesan pengguna kembali ke kotak input
+  if (c && c.messages.length && c.messages[c.messages.length - 1].role === "user") c.messages.pop();
+  $("input").value = best.text; autosize();
+  if (best.imgs) { pendingImgs = best.imgs; renderThumbs(); }
+  best.chosen = true; renderLog();
+});
+$("bestClose").onclick = () => $("bestDlg").close();
 let pendingImgs = [];   // data URL gambar yang akan dikirim bersama pesan berikutnya
 let modelVision = {};  // id model → mendukung gambar
 let modelDefaults = {};  // id model → default sampling bawaan model (paket Bihaba Modular, P7)

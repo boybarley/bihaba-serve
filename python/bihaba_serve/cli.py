@@ -133,6 +133,10 @@ def main() -> None:
                        help="Wajibkan 'Authorization: Bearer <key>' (atau env BIHABA_API_KEY)")
     p_srv.add_argument("--cors", default=None, help="Aktifkan CORS untuk origin ini, mis. '*' atau 'http://localhost:3000'")
     p_srv.add_argument("--state-dir", default=None, help="Folder tempat POST /v1/state/bake boleh menyimpan .tstate")
+    p_srv.add_argument("--ckpt-dir", default=None,
+                       help="Checkpoint percakapan di SSD (engine qwen35): dokumen/percakapan panjang tidak di-prefill ulang "
+                            "setelah restart / ganti model. Folder dibuat 0700; berisi token percakapan. Sama dengan env "
+                            "BIHABA_CKPT_DIR; batas ukuran: BIHABA_CKPT_DISK_MB (bawaan 20480)"),
     p_srv.add_argument("--cards-dir", default=None,
                        help="Bank kartu Bihaba Modular (meta.json + <kartu>.safetensors). Satu-satunya folder tempat "
                             "POST /v1/cards/load boleh memuat kartu. Bawaan: <model>/cards bila ada")
@@ -311,6 +315,8 @@ def main() -> None:
 
     if args.cmd == "serve":
         sys_text = Path(args.system_file).expanduser().read_text() if args.system_file else None
+        if args.ckpt_dir:   # engine membaca env saat start; proses engine mewarisi lingkungan server
+            os.environ["BIHABA_CKPT_DIR"] = str(Path(args.ckpt_dir).expanduser().resolve())
         pool = ModelPool(
             repo, default_model=args.model, models_dir=args.models_dir, asr_model=args.asr_model,
             tts_model=args.tts_model, cards_dir=args.cards_dir,
