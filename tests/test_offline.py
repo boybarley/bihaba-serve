@@ -1565,6 +1565,61 @@ for line in sys.stdin:
 
 
 @unittest.skipIf(os.name == "nt", "butuh pipe POSIX")
+class TestSessionDisk(unittest.TestCase):
+    """Sesi token-persis di SSD (BIHABA_CKPT_DIR): selamat dari restart; hanya untuk tokenizer/template yang sama;
+    sesi berisi gambar tidak disimpan; file 0600; tanpa env tidak ada file."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.model = Path(self.td.name) / "m"
+        self.model.mkdir()
+        (self.model / "tokenizer.json").write_text('{"v": 1}')
+        self._env = os.environ.get("BIHABA_CKPT_DIR")
+        os.environ["BIHABA_CKPT_DIR"] = str(Path(self.td.name) / "ck")
+
+    def tearDown(self):
+        if self._env is None:
+            os.environ.pop("BIHABA_CKPT_DIR", None)
+        else:
+            os.environ["BIHABA_CKPT_DIR"] = self._env
+        self.td.cleanup()
+
+    def _d(self, engine="qwen35"):
+        from types import SimpleNamespace as NS
+        from collections import OrderedDict
+        d = object.__new__(_RealEngineDaemon)
+        d.info = NS(path=self.model, engine=engine, vision=True)
+        d.tok = NS(template="qwen35")
+        d.enable_thinking, d.session_cache, d._sessions = False, True, OrderedDict()
+        d._sess_file = d._sess_disk_path()
+        d._sess_disk_load()
+        return d
+
+    def _put(self, d, key, ids, has_img=False):
+        k = [("user", key), ("assistant", "jawab")]
+        d._sessions[((), tuple(k))] = {"key": k, "cards": (), "ids": ids, "prefix_len": 3, "vision": True, "has_img": has_img}
+
+    def test_survives_restart_and_guards(self):
+        a = self._d()
+        self._put(a, "dokumen panjang", [1, 2, 3, 65534, 271, 65535, 271, 9, 7])
+        self._put(a, "ada gambar", [5, 6], has_img=True)
+        a._sess_disk_save()
+        self.assertEqual(oct(a._sess_file.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(oct(a._sess_file.parent.stat().st_mode & 0o777), "0o700")
+        b = self._d()                                                     # "restart"
+        got = list(b._sessions.values())
+        self.assertEqual(len(got), 1)                                     # sesi bergambar tidak disimpan
+        self.assertEqual(got[0]["ids"], [1, 2, 3, 65534, 271, 65535, 271, 9, 7])   # id persis, termasuk blok think
+        self.assertTrue(got[0]["vision"])                                 # model ber-visi tanpa gambar tetap disimpan
+        (self.model / "tokenizer.json").write_text('{"v": 2}')            # model lain di path yang sama
+        self.assertEqual(len(self._d()._sessions), 0)
+
+    def test_off_without_env_or_other_engine(self):
+        self.assertIsNone(self._d(engine="transformer")._sess_file)
+        os.environ.pop("BIHABA_CKPT_DIR")
+        self.assertIsNone(self._d()._sess_file)
+
+
 class TestBestOfK(unittest.TestCase):
     """P6: n kandidat berurutan; kandidat ke-2.. meminta engine memakai ulang KV prompt ('fork'), seed s, s+1, …"""
 

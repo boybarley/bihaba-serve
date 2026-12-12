@@ -15,8 +15,9 @@ mulai di token 66) tidak sejajar grid → tidak membuat checkpoint sama sekali. 
      B1  dokumen yang sama di percakapan baru                          → checkpoint grid dari disk
 
 Patokan (ditetapkan sebelum diukur): jawaban fase baca IDENTIK dengan fase tulis (restore = salinan byte);
-B1 memakai ulang ≥ 6144 token dan TTFT-nya < separuh A1; B2 ≤ 1 s (ideal) — bila B2 hanya memakai grid, dilaporkan
-apa adanya (batas yang dicatat penulis patch: riwayat yang di-render ulang bisa beda dari token hasil model).
+B1 memakai ulang ≥ 6144 token dan TTFT-nya < separuh A1; B2 ≤ 1 s — sejak sesi token-persis Python ikut disimpan di
+folder checkpoint (<dir>/sessions/), lanjutan setelah restart memakai id yang sama dengan sebelum restart sehingga
+snapshot akhir giliran cocok. (Sebelumnya B2 jatuh ke grid: 5.9 s.)
 
     python3 scripts/cek_ckpt_disk.py --fase tulis      # lalu restart server
     python3 scripts/cek_ckpt_disk.py --fase baca
@@ -80,11 +81,8 @@ def main():
     check("jawaban identik dengan fase tulis", b1 == s["a1"] and b2 == s["a2"])
     check("B1 memakai checkpoint grid dari disk", rb1 >= 6144 and tb1 < s["ttft_a1"] / 2,
           f"dipakai {rb1}, TTFT {tb1:.0f} ms vs dingin {s['ttft_a1']:.0f} ms")
-    if tb2 <= 1000:
-        print(f"  ✓ B2 ≤ 1 s — snapshot akhir giliran dipakai (dipakai {rb2})")
-    else:
-        print(f"  • B2 {tb2:.0f} ms, dipakai {rb2}: snapshot akhir giliran TIDAK cocok setelah render ulang "
-              f"(hanya grid) — batas yang memang dicatat penulis patch; dicatat, bukan GAGAL")
+    check("B2 lanjutan setelah restart ≤ 1 s (sesi token-persis + snapshot akhir giliran)", tb2 <= 1000,
+          f"TTFT {tb2:.0f} ms, dipakai {rb2}" + ("" if tb2 <= 1000 else " — hanya grid: sesi token-persis tidak terbaca?"))
     print("LULUS" if ok else "GAGAL")
     sys.exit(0 if ok else 1)
 

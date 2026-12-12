@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Continuing a conversation after a restart: exact-token sessions saved alongside the disk checkpoints
+- **Problem (measured):** after a restart, continuing a long conversation fell back to the grid checkpoint (9B: 5.9 s for ±7.8k tokens). The end-of-turn snapshot was already on disk, but the Python map from conversation text to exact token ids (`_sessions`) was lost. The history re-rendered from text lacks the empty `<think>` block, so it no longer matched that snapshot.
+- **Fix, without touching the engine:** when `BIHABA_CKPT_DIR` / `--ckpt-dir` is set, the exact-token sessions (qwen35, at most 8 conversations) are also written to `<dir>/sessions/<model path hash>.json` (file 0600, folder 0700) after each turn, after `done`, so TTFT is not affected.
+  - They are read again when the engine starts, so after a restart or a model switch a continuation uses the *same ids* as inside one process.
+  - **Correctness does not depend on this file:** the engine still matches token ids itself, and if the snapshot is gone it prefills those same ids.
+  - **Guard:** the file is used only if the tokenizer fingerprint (`tokenizer.json` etc.), template and `enable_thinking` match. A different model at the same path is ignored.
+  - Conversations that contain images are not saved; vision-capable models without images are.
+- Tests: `TestSessionDisk` (survives a "restart", exact ids including the think block, image sessions skipped, another tokenizer ignored, permissions, off without the env). In `cek_ckpt_disk.py`, B2 is now a threshold: ≤ 1 s.
+
 ### Console best-of-k and `--ckpt-dir`
 - **Best-of-k in the Web Console:** a k selector (2/3/4) and a **⧉ answers** button next to Send.
   - The message is sent with `n = k`, the same body as Send (`chatBody()`: model, sampling, seed, cards).

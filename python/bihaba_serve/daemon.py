@@ -278,6 +278,8 @@ class EngineDaemon:
         self.step_ms = list(meta.get("step_ms") or [])      # biaya langkah decode M = 1, 2, 4, 8 (dasar keputusan batch)
         self.preempt = None                                 # kait dari ModelPool.session: .should() / .pause() → bool
         self._im_end = self.tok.token_id("<|im_end|>")
+        self._sess_file = self._sess_disk_path()
+        self._sess_disk_load()
 
     def _cancel(self) -> None:
         """Hentikan generasi engine sekarang (stop sequence cocok / klien putus), bukan menunggu max_tokens."""
@@ -526,6 +528,80 @@ class EngineDaemon:
 
     SESSION_LRU = 8   # percakapan yang diingat (id token persis); state GPU-nya di LRU checkpoint engine (snap_end)
 
+    # ── Sesi token-persis di SSD (bersama BIHABA_CKPT_DIR / --ckpt-dir) ──────────────────────────────────────────
+    # Snapshot akhir giliran sudah ditulis engine ke disk, tetapi setelah restart / ganti model peta teks → id token
+    # persis (_sessions) hilang: riwayat di-render ulang dari teks (tanpa blok <think> kosong) → tidak cocok dengan
+    # snapshot itu → lanjutan jatuh ke checkpoint grid (terukur 9B: 5.9 s untuk ±7.8k token). Dengan peta ini disimpan,
+    # lanjutan setelah restart memakai id yang SAMA seperti di dalam satu proses → snapshot akhir giliran cocok.
+    # Aman: engine tetap mencocokkan id token sendiri (snapshot hilang → prefill biasa dengan id yang sama). File hanya
+    # dipakai bila sidik jari tokenizer + template + enable_thinking sama (model lain di path yang sama → id lain).
+    # Isinya id token percakapan → file 0600 di folder 0700, sama seperti checkpoint engine. Sesi yang BERISI gambar tidak
+    # disimpan (engine juga tidak menulis checkpoint disk untuk state bergambar); model ber-visi tanpa gambar tetap disimpan.
+    SESS_DISK_V = 1
+
+    def _sess_disk_fp(self) -> str:
+        h = hashlib.sha256()
+        tdir = Path(getattr(self.tok, "path", None) or self.info.path)
+        for name in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "tokenizer.model"):
+            f = tdir / name
+            if f.exists():
+                h.update(name.encode()); h.update(f.read_bytes())
+        h.update(f"|{self.tok.template}|{bool(self.enable_thinking)}".encode())
+        return h.hexdigest()
+
+    def _sess_disk_path(self) -> Path | None:
+        d = os.environ.get("BIHABA_CKPT_DIR")
+        if not d or not self.session_cache or getattr(self.info, "engine", None) != "qwen35":
+            return None
+        try:
+            self._sess_fp = self._sess_disk_fp()
+        except OSError:
+            return None
+        root = Path(d).expanduser() / "sessions"
+        try:
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError:
+            return None
+        return root / (hashlib.sha256(str(Path(self.info.path).resolve()).encode()).hexdigest()[:16] + ".json")
+
+    def _sess_disk_load(self) -> None:
+        f = getattr(self, "_sess_file", None)
+        if not f or not f.exists():
+            return
+        try:
+            j = json.loads(f.read_text())
+        except (OSError, ValueError):
+            return
+        if j.get("v") != self.SESS_DISK_V or j.get("fp") != getattr(self, "_sess_fp", None):
+            return                                  # tokenizer/template lain → id tidak berlaku untuk model ini
+        lru = self._sess_lru()
+        for e in j.get("sessions", [])[-self.SESSION_LRU:]:
+            try:
+                key = [(str(r), str(t)) for r, t in e["key"]]
+                csig = tuple((str(n), float(a)) for n, a in e.get("cards", []))
+                lru[(csig, tuple(key))] = {"key": key, "cards": csig, "ids": [int(x) for x in e["ids"]],
+                                           "prefix_len": int(e.get("prefix_len", 0)), "vision": bool(e.get("vision", False)),
+                                           "has_img": False}
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    def _sess_disk_save(self) -> None:
+        f = getattr(self, "_sess_file", None)
+        if not f:
+            return
+        data = {"v": self.SESS_DISK_V, "fp": getattr(self, "_sess_fp", None),
+                "sessions": [{"key": s["key"], "cards": list(s.get("cards", ())), "ids": s["ids"],
+                              "prefix_len": s.get("prefix_len", 0), "vision": bool(s.get("vision"))}
+                             for s in self._sess_lru().values() if not s.get("has_img")]}
+        tmp = f.with_suffix(".tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                json.dump(data, fh, separators=(",", ":"))
+            os.replace(tmp, f)
+        except OSError:
+            pass
+
     def _sess_lru(self) -> "OrderedDict[tuple, dict]":
         lru = getattr(self, "_sessions", None)
         if lru is None:
@@ -701,7 +777,8 @@ class EngineDaemon:
                 # <|im_end|> → id sesi = prompt + raw + <|im_end|>, selalu memuat state engine sebagai prefix.
                 new = {"key": key + [("assistant", _norm_assistant("".join(text)))], "cards": csig,
                        "ids": prompt_ids + raw + [self._im_end], "prefix_len": prefix_len,
-                       "vision": bool(images) or bool(getattr(self, "info", None) and self.info.vision)}
+                       "vision": bool(images) or bool(getattr(self, "info", None) and self.info.vision),
+                       "has_img": bool(images)}
                 lru = self._sess_lru()
                 if hit:
                     lru.pop(hit_key, None)          # giliran lama percakapan ini sudah tergantikan
@@ -711,6 +788,8 @@ class EngineDaemon:
                 while len(lru) > self.SESSION_LRU:
                     lru.popitem(last=False)
                 self._sess = new
+                if not new["has_img"]:
+                    self._sess_disk_save()      # setelah "done" (tidak menambah TTFT); selamat dari restart / ganti model
             if "stats" in ev:
                 ev["stats"]["session_hit"] = bool(hit)
             yield ev
