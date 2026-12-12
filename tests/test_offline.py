@@ -1254,18 +1254,15 @@ class TestQwen35Pipe(unittest.TestCase):
         self.assertIn('getenv("BIHABA_PIPE")', m)
         self.assertIn("!q4 && !vis.active", m)            # Qwen4 dan visi tidak ikut
 
-    def test_qmv_bench_b3_variants(self):
-        """B3 (uji): varian qmv 2–4 baris ada, hanya dipakai --qmv-bench (jalur produksi enc_qmv tidak berubah),
-        dan bench memutar semua layer (bukan satu tensor yang tersaji dari cache SLC)."""
+    def test_qmv_bench_production_only(self):
+        """--qmv-bench mengukur jalur produksi M=1..4 dengan memutar semua layer; varian uji B3 (w16t, w16m4) ditarik."""
         k = (self.ROOT / "engines/qwen35/kernels.metal").read_text()
         m = (self.ROOT / "engines/qwen35/main.mm").read_text()
-        for n in ("qmv_4b_w16t2", "qmv_4b_w16t3", "qmv_4b_w16t4", "qmv_4b_w16t4_r4", "qmv_4b_w16m4"):
-            self.assertIn(n, k)
+        self.assertNotIn("qmv_4b_w16t", k)
+        self.assertNotIn("qmv_4b_w16m4", k)
         self.assertIn('"--qmv-bench"', m)
-        enc = m[m.index("    void enc_qmv("):m.index("    void enc_swiglu(")]
-        self.assertNotIn("w16t", enc)                                  # produksi belum memakai varian uji
         bench = m[m.index("    void bench_qmv() {"):m.index("    void profile_xray(")]
-        self.assertIn("for (const QTensor* qt : k.ts)", bench)          # memutar semua layer
+        self.assertIn("for (const QTensor* qt : k.ts)", bench)
 
     def test_ckpt_disk_tier_opt_in(self):
         """Checkpoint tingkat disk (1.8.6.dev4): mati tanpa BIHABA_CKPT_DIR, folder per sidik jari 0700,

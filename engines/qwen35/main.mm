@@ -3803,18 +3803,14 @@ struct Qwen35Engine {
         reset_states();
     }
 
-    // ─── B3 (uji): microbench qmv 4-bit M = 1..4 — jalur sekarang vs varian (w16m4, w16t x-di-threadgroup) ───
-    // Tiap varian diukur dengan MEMUTAR tensor yang sama dari semua layer (bobot dari DRAM seperti decode; satu tensor
-    // berulang akan dilayani cache SLC 48 MB → terlalu cepat). Identik: keluaran tiap varian dibandingkan bit demi bit
-    // dengan jalur M=1 per baris (enc_qmv M=1, in_row = out_row = m) di tensor layer pertama.
+    // ─── --qmv-bench: biaya qmv 4-bit jalur PRODUKSI untuk M = 1..4 (alat untuk eksperimen kernel verifikasi) ───
+    // Memutar tensor yang sama dari semua layer (bobot dari DRAM seperti decode; satu tensor berulang dilayani cache SLC
+    // 48 MB → terlalu cepat). Identik: keluaran dibandingkan bit demi bit dengan jalur M=1 per baris.
+    // B3 (diukur, ditolak): w16t (x di threadgroup) 2.05× / 3.00× / 4.43× dan w16m MM=3/4 9.5× / 12.8× vs produksi
+    // 1.43× / 2.77× / 3.28× (27B). Varian dikeluarkan; tambahkan kembali di enc_var bila menguji desain baru.
     id<MTLLibrary> lib_keep = nil;
     void bench_qmv() {
         if (!lib_keep) return;
-        id<MTLComputePipelineState> t2[5] = {nil}, t4[5] = {nil}, m4 = make_pso(dev, lib_keep, "qmv_4b_w16m4", false, scales_bf16);
-        for (int mm = 2; mm <= 4; ++mm) {
-            t2[mm] = make_pso(dev, lib_keep, ("qmv_4b_w16t" + std::to_string(mm)).c_str(), false, scales_bf16);
-            t4[mm] = make_pso(dev, lib_keep, ("qmv_4b_w16t" + std::to_string(mm) + "_r4").c_str(), false, scales_bf16);
-        }
         struct Kind { const char* name; std::vector<const QTensor*> ts; };
         std::vector<Kind> kinds;
         auto pick = [&](const char* nm, const QTensor LayerMeta::* f) {
@@ -3832,18 +3828,10 @@ struct Qwen35Engine {
         id<MTLBuffer> bx = nb(size_t(4) * size_t(maxK) * 2), bo = nb(size_t(4) * size_t(maxN) * 2), br = nb(size_t(4) * size_t(maxN) * 2);
         {   uint32_t st = 12345u; __fp16* xh = (__fp16*)[bx contents];
             for (size_t i = 0; i < size_t(4) * size_t(maxK); ++i) { st = st * 1664525u + 1013904223u; xh[i] = __fp16(float(int(st >> 9) % 2001 - 1000) / 4000.0f); } }
-        // jenis varian: 0 = jalur sekarang (enc_qmv), 1 = w16m (M=2,3 produksi; M=4 uji), 2 = w16t R2, 3 = w16t R4
+        // varian: 0 = jalur produksi (enc_qmv). Desain kernel baru: tambahkan cabang var ≥ 1 di sini (lihat riwayat B3).
         auto enc_var = [&](id<MTLComputeCommandEncoder> e, int var, int M, const QTensor& qt, id<MTLBuffer> out) -> bool {
-            if (var == 0) { enc_qmv(e, M, bx, qt, out, false); return true; }
-            id<MTLComputePipelineState> p = var == 1 ? (M == 4 ? m4 : pso_qmv_w16m[M]) : var == 2 ? t2[M] : t4[M];
-            if (!p) return false;
-            const int rows = var == 3 ? 16 : 8;
-            set_pso(e, p);
-            [e setBuffer:bx offset:0 atIndex:0];
-            [e setBuffer:qt.w_buf offset:qt.w atIndex:1]; [e setBuffer:qt.s_buf offset:qt.s atIndex:2]; [e setBuffer:qt.b_buf offset:qt.b atIndex:3];
-            [e setBuffer:out offset:0 atIndex:4];
-            QMVMultiParams mp{M, qt.K, qt.N, qt.gs_shift}; [e setBytes:&mp length:sizeof(mp) atIndex:5];
-            [e dispatchThreadgroups:MTLSizeMake((qt.N + rows - 1) / rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (var != 0) return false;
+            enc_qmv(e, M, bx, qt, out, false);
             return true;
         };
         // ms per dispatch (terbaik dari 3), memutar semua layer jenis ini; −1 bila varian tidak ada
@@ -3870,9 +3858,10 @@ struct Qwen35Engine {
             if (!ok) return -1;
             return memcmp([bo contents], [br contents], size_t(M) * size_t(qt.N) * 2) == 0 ? 1 : 0;
         };
-        const char* vn[4] = {"sekarang", "w16m", "w16t", "w16t_r4"};
+        const char* vn[1] = {"produksi"};
+        const int NV = 1;
         printf("▸ qmv-bench 4-bit (memutar semua layer → bobot dari DRAM; µs per tensor, × = terhadap M=1, '=' identik bit dengan M=1 per baris):\n");
-        double gsum[5][4] = {{0}}; int gcnt[5][4] = {{0}};
+        double gsum[5][1] = {{0}}; int gcnt[5][1] = {{0}};
         for (const auto& k : kinds) {
             const QTensor& q0 = *k.ts[0];
             const double t1 = timed(k, 0, 1);
@@ -3880,7 +3869,7 @@ struct Qwen35Engine {
             printf("  %-7s N=%-6d K=%-6d ×%-3zu  M=1 %8.1f µs (%5.0f GB/s)\n", k.name, q0.N, q0.K, k.ts.size(), t1 * 1000, mb / t1);
             for (int M = 2; M <= 4; ++M) {
                 printf("            M=%d", M);
-                for (int var = 0; var < 4; ++var) {
+                for (int var = 0; var < NV; ++var) {
                     const double tm = timed(k, var, M);
                     if (tm < 0) { printf("  %s —", vn[var]); continue; }
                     const int sm = same(k, var, M);
@@ -3893,7 +3882,7 @@ struct Qwen35Engine {
         printf("▸ rata-rata geometris × terhadap M=1 (semua jenis tensor):\n");
         for (int M = 2; M <= 4; ++M) {
             printf("    M=%d", M);
-            for (int var = 0; var < 4; ++var) if (gcnt[M][var]) printf("  %s %.2f×", vn[var], std::exp(gsum[M][var] / gcnt[M][var]));
+            for (int var = 0; var < NV; ++var) if (gcnt[M][var]) printf("  %s %.2f×", vn[var], std::exp(gsum[M][var] / gcnt[M][var]));
             printf("\n");
         }
     }
