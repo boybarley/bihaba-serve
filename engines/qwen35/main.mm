@@ -4530,7 +4530,14 @@ int main(int argc, char** argv) {
             if (const char* kv = getenv("BIHABA_BENCH_KERNELS")) { if (atoi(kv) > 0) eng.bench_kernels(); }
             if (const char* pv = getenv("BIHABA_BENCH_PREFILL")) { if (atoi(pv) > 0) eng.bench_prefill_attr(); }
             if (const char* ov = getenv("BIHABA_BENCH_OVERHEAD")) {   // Fase 0 (opt-in): biaya dispatch/barrier
-                if (atoi(ov) > 0) eng.bench_overhead(std::max(64, bench_toks / 2));
+                if (atoi(ov) > 0) {
+                    // Pipa decode (bawaan sejak 1.8.6.dev2) membuat waktu GPU command buffer tidak terbaca → (a) dan semua
+                    // selisih a−x jadi sampah (terukur: "GPU -26721708 ms"). Ukur selalu tanpa pipa, lalu kembalikan.
+                    const bool pv = eng.pipe;
+                    eng.pipe = false;
+                    eng.bench_overhead(std::max(64, bench_toks / 2));
+                    eng.pipe = pv;
+                }
             }
 
             {   // Decode di konteks panjang: attention lama vs split-sequence (kebijakan B: dicek token + selisih logit)

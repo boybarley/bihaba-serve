@@ -1,6 +1,16 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Measured decisions: MoE fusions closed, 27B draft speculation waits for a 2–4-row kernel
+- **`BIHABA_BENCH_OVERHEAD` now always measures without the decode pipe.** With the pipe on by default, the command-buffer GPU time was unreadable: (a) showed "GPU −26721708 ms" and every a−x difference was garbage.
+- **MoE (Bihaba-bagus-pakai, top-k 4, pipe off):**
+  - GPU 8.40 ms/token, of which barriers are 2.73 ms (32%), spread thinly: the largest single point is ±0.5 ms (qmv 0.50, expert 0.49, deltanet 0.47, norm 0.37 in column g).
+  - The two fusions proposed from outside fall far below the threshold set beforehand (g ≥ 0.3 ms): router→expert 0.008 ms, combine→rms 0.174 ms. **Closed.**
+  - Where the time actually goes: qmv projections 3.36 ms (40%), MoE experts 1.77 ms (21%), lm_head 0.92 ms (11%).
+- **27B (`--profile`):** n1 51.8, n2 80.3 (1.55×), n3 132.9 (2.56×), n4 162.3 (3.13×), n8 165.3 ms (3.19×).
+  - n3 and n4 cost almost as much as M=8, because they take the MMA path padded to 8 rows.
+  - Threshold n4 ≤ 2.0× was not met, so draft speculation on the 27B would lose today. The 2–4-row verification kernel comes first, target n4 ≤ 1.5×.
+
 ### Conversation checkpoints on disk (opt-in `BIHABA_CKPT_DIR`, measured on the M1 Max)
 - **Measured** (9B Qwythos, `scripts/cek_ckpt_disk.py`, two phases with a server restart between them):
 
