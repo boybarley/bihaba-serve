@@ -670,6 +670,8 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     st["cards"], st["card_mode"] = lebur, "merged"
                 elif req_cards:
                     st["cards"], st["card_mode"] = dict(req_cards), "runtime"
+                    if len(req_cards) > 1:            # komposisi beberapa kartu: lab masih mengukur manfaatnya
+                        st["cards_experimental"] = True
             stream = bool(req.get("stream", False))
             cid = f"chatcmpl-bihaba-{int(time.time() * 1000)}"
             created = int(time.time())

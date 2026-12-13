@@ -58,6 +58,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--modular", default="~/models/Bihaba-Modular-1-0.3B-preview-modular")
     ap.add_argument("--golden", default=None, help="folder golden (bawaan: <modular>/golden/golden-<kartu>)")
+    ap.add_argument("--kartu", default=None, help="kartu yang diuji (bawaan: dari nama folder golden, atau kartu pertama)")
     ap.add_argument("--toleransi", type=float, default=0.35,
                     help="beda token di posisi dengan selisih top1-top2 golden di bawah ini = nyaris seri (sah). "
                          "Acuan: runtime vs merged milik trainer sendiri berselisih logit 0,25–0,31")
@@ -99,7 +100,14 @@ def main():
             print(f"  ✗ {exc}")
             ok = False
 
-    gdir = Path(a.golden).expanduser() if a.golden else root / "golden" / f"golden-{next(iter(bank.cards))}"
+    sel = a.kartu
+    if not sel and a.golden:
+        nm = Path(a.golden).name
+        sel = nm[len("golden-"):] if nm.startswith("golden-") and nm[len("golden-"):] in bank.cards else None
+    sel = sel or next(iter(bank.cards))
+    if sel not in bank.cards:
+        raise SystemExit(f"kartu {sel!r} tidak ada di bank ({', '.join(bank.cards)})")
+    gdir = Path(a.golden).expanduser() if a.golden else root / "golden" / f"golden-{sel}"
     g = json.loads((gdir / "golden.json").read_text())
 
     # 3) engine memuat kartu (P1 sisi engine) — hasil harus sama dengan pembacaan Python
@@ -150,7 +158,7 @@ def main():
     stops = set(g["decoding"].get("stop_ids") or [])
     max_new = int(g["decoding"].get("max_new", 48))
     info = detect_model(base)
-    card0 = next(iter(bank.cards.values()))
+    card0 = bank.cards[sel]
     print(f"▸ golden {gdir.name}: {len(g['prompts'])} prompt, greedy {max_new}; engine {info.engine}, model_type {info.model_type}")
     speed = {}
 
@@ -222,6 +230,37 @@ def main():
                             speed.setdefault(mode_key, []).append(tps)
             finally:
                 d.close()
+    # D. SEMUA kartu resident: ganti kartu per request tanpa reload; token kartu uji tetap = golden-nya; komposisi
+    #    semua kartu α 1 = EKSPERIMENTAL (lab masih mengukur manfaatnya) → hanya dilaporkan, tanpa golden.
+    others = [c for c in bank.cards.values() if c.name != card0.name]
+    if others and "runtime" in g["modes"] and "base" in g["modes"]:
+        allc = [(c.name, c.path, None) for c in bank.cards.values()]
+        comp = {c.name: 1.0 for c in bank.cards.values()}
+        print(f"  ── D. semua kartu resident ({', '.join(bank.cards)}), ganti per request; komposisi = EKSPERIMENTAL")
+        d = EngineDaemon(info, ROOT, max_spec=7, session_cache=False, cards=allc)
+        swap = {}
+        try:
+            for p in g["prompts"]:
+                ok &= check(d, p, "base", None)[0]
+                ok &= check(d, p, "runtime", {card0.name: 1.0})[0]
+                for c in others + [None]:
+                    req = comp if c is None else {c.name: 1.0}
+                    lab = "komposisi" if c is None else c.name
+                    raw, st = [], {}
+                    for ev in d.stream_prompt_ids(list(p["ids"]), max_tokens=max_new, temperature=0.0, seed=0, cards=req):
+                        if ev.get("done"):
+                            st = ev.get("stats") or {}
+                    swap.setdefault(lab, []).append((st.get("prefill_ms"), st.get("tps")))
+                ok &= check(d, p, "runtime", {card0.name: 1.0})[0]   # kembali ke kartu uji: tetap = golden
+                ok &= check(d, p, "base", None)[0]
+        finally:
+            d.close()
+        for lab, rows in swap.items():
+            pf = [r[0] for r in rows if r[0] is not None]
+            tp = [r[1] for r in rows if r[1]]
+            print(f"    • {lab}: prefill setelah ganti kartu median {sorted(pf)[len(pf) // 2] if pf else 0:.1f} ms, "
+                  f"decode median {sorted(tp)[len(tp) // 2] if tp else 0:.0f} tok/s"
+                  + (" (EKSPERIMENTAL, tanpa golden)" if lab == "komposisi" else " (tanpa golden kartu ini di sini)"))
     if speed:
         med = {m: sorted(v)[len(v) // 2] for m, v in speed.items()}
         line = ", ".join(f"{m} {v:.0f}" for m, v in med.items())

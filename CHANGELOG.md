@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Bihaba Modular release 03b: checks for two cards
+- `cek_template.py` checks **every** `golden-*` folder (not just the first). It also checks `template_kwargs`: it must contain `enable_thinking: false`, the server's format.
+- `cek_kartu.py --kartu NAME`: the card under test follows the golden name (`golden-indonesian` → card `indonesian`).
+  - New variant **D**: *all* cards resident, switched per request with no reload: base → the card under test (= golden) → the other card → composition → back to the card under test (still = golden) → base.
+  - It reports prefill after a card switch and decode tok/s per mode.
+- **Composing several cards** (`"cards": {"coding":1,"indonesian":1}`) already worked since P5. `bihaba_stats` now marks it `cards_experimental: true`, because the lab is still measuring whether it beats a single card.
+
 ### Constrained decoding: `response_format: {"type": "json_object"}` (transformer engine, step 1)
 - **Result guaranteed to be a valid JSON object**, OpenAI style. `json_schema` gets 400 (not yet). `text` = as before.
 - **Design (lockstep), with no 248K mask on the GPU:**
