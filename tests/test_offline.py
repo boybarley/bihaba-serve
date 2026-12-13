@@ -3181,6 +3181,59 @@ class _CaptureWs:
             self.ev.append(o); self.bin.append(data)
 
 
+class TestVoiceWarm(unittest.TestCase):
+    """Pemanasan prompt sistem suara: bake sekali saat sesi mulai (background), dilewati bila tidak aman/perlu."""
+
+    def _pool(self, template="chatml"):
+        from bihaba_serve.tokenizer import ResilientTokenizer
+        pool = _VoicePool("Halo.")
+        tok = object.__new__(ResilientTokenizer)
+        tok.template, tok.jinja, tok._keep_ids = template, None, set()
+        tok.encode_raw = lambda s: s.split()                      # ±1 token per kata (prompt "x" = 2 token)
+        d = pool.active
+        d.tok, d.enable_thinking, d.baked_toks, d.bakes = tok, False, 0, []
+
+        def bake(text, path=None):
+            d.bakes.append(text)
+            n = len(tok.encode_raw(f"<|im_start|>system\n{text}<|im_end|>\n"))
+            d.baked_toks = n
+            return {"baked": True, "tokens": n, "ms": 1.0}
+        d.bake_system_prompt = bake
+        return pool, d
+
+    def _session(self, pool, opts):
+        from bihaba_serve.voice import Assistant
+        a = Assistant(_CaptureWs(), None, pool.tts, pool, dict({"language": "id"}, **opts))
+        import time as _t
+        for _ in range(100):
+            if a.turns.empty() and not a.worker.is_alive() or getattr(a, "warm_ms", None) is not None:
+                break
+            _t.sleep(0.01)
+        a.close()
+        return a
+
+    def test_bakes_system_once_and_skips_when_present(self):
+        from bihaba_serve.voice import DEFAULT_SYSTEM
+        pool, d = self._pool()
+        self._session(pool, {})
+        self.assertEqual(d.bakes, [DEFAULT_SYSTEM])
+        self._session(pool, {})                                   # snapshot masih ada → tidak di-bake ulang
+        self.assertEqual(d.bakes, [DEFAULT_SYSTEM])
+        self._session(pool, {"system": "Prompt sistem lain " + "yang cukup panjang untuk dipotret oleh engine " * 3})
+        self.assertEqual(len(d.bakes), 2)
+
+    def test_opt_out_llama3_and_short(self):
+        pool, d = self._pool()
+        self._session(pool, {"warm": False})
+        self.assertEqual(d.bakes, [])
+        pool, d = self._pool("llama3")
+        self._session(pool, {})
+        self.assertEqual(d.bakes, [])
+        pool, d = self._pool()
+        self._session(pool, {"system": "x"})                      # prefix < 16 token: engine tidak memotret
+        self.assertEqual(d.bakes, [])
+
+
 class TestAssistant(unittest.TestCase):
     REPLY = "Halo, saya asisten suara. Pelabuhan dibuka jam enam pagi! Sampai jumpa"
 

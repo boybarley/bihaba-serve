@@ -14,6 +14,16 @@
   - Without streaming, as before, any error means the whole answer is raw text.
 - Requests without `tools` use the old streaming path unchanged.
 
+### Voice assistant: system prompt warmed at session start
+- When a `/v1/audio/assistant` session starts, the session worker bakes its system prompt into the engine snapshot (the existing `bake` command), at background priority, while the user is still speaking. The first turn then restores the snapshot instead of prefilling about 100 system-prompt tokens; on a 9B model that is most of the first-token time.
+- **Correctness does not depend on it:**
+  - the engine uses the snapshot only when its ids are exactly the start of the prompt, and the prefill splits are the same as on the cold path;
+  - it is skipped when the rendered prefix differs from the bake string, the prefix is under 16 tokens, the template is llama3, or the snapshot is already there;
+  - it is cancelled when the first turn arrives first.
+- `"warm": false` in the `start` message turns it off.
+- Reply stats now include `prefill_ms` and `reused`.
+- `cek_suara.py --banding N`: N rounds of cold vs warm. Each round starts from `/v1/state/clear`. Thresholds set before measuring: first token at least 100 ms lower (median), and the same reply in every round.
+
 ## v1.9.0
 bihaba-serve becomes a full local assistant stack: voice in and out (speech-to-text → LLM → native Metal text-to-speech), Bihaba Modular skill cards that can be switched per request, function calling with the model's own chat template, guaranteed-valid JSON and tool calls, and conversations that survive a server restart. All 6 text classes, the vision row and the new voice row pass `scripts/uji_semua.py` with answers identical to the baseline.
 

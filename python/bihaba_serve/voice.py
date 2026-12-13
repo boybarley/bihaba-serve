@@ -161,7 +161,37 @@ class Assistant:
             return self.language.lower()
         return self.iso(asr_lang or self.language) or None
 
+    def _warm(self) -> None:
+        """Prefill prompt sistem suara ke snapshot engine (perintah bake) saat sesi dimulai — selagi pengguna masih
+        bicara — agar giliran pertama tidak mem-prefill ±100 token sistem. Kebenaran tidak bergantung padanya: engine
+        hanya memakai snapshot bila id-nya persis awalan prompt, dan pembagian prefill-nya sama dengan jalur dingin
+        (0..prefix, prefix..akhir). Prioritas background; dibatalkan bila giliran pertama datang lebih dulu."""
+        sys_msg = self.history[0]
+        try:
+            with self.pool.session(self.model, prio="background", client=self.client,
+                                   cancelled=lambda: not self.turns.empty()) as d:
+                tok, bake = getattr(d, "tok", None), getattr(d, "bake_system_prompt", None)
+                if tok is None or bake is None or getattr(tok, "template", "") == "llama3":
+                    return
+                ids, pre = tok.format_chat_with_prefix([sys_msg, {"role": "user", "content": "."}],
+                                                       enable_thinking=bool(getattr(d, "enable_thinking", False)))
+                want = tok.encode_raw(f"<|im_start|>system\n{sys_msg['content']}<|im_end|>\n")
+                if pre < 16 or ids[:pre] != want:     # engine tidak memotret prefix pendek / render beda → lewati
+                    return
+                if getattr(d, "_voice_warm", None) == (sys_msg["content"], getattr(d, "baked_toks", 0)):
+                    return                            # snapshot ini masih ada (sesi suara sebelumnya)
+                res = bake(sys_msg["content"])
+                if res.get("baked") and int(res.get("tokens", 0)) == pre:
+                    d._voice_warm = (sys_msg["content"], pre)
+                    self.warm_ms = res.get("ms")
+        except (Busy, Cancelled):
+            pass
+        except Exception:                             # noqa: BLE001 — pemanasan opsional, tidak pernah menggagalkan sesi
+            pass
+
     def _loop(self) -> None:
+        if self.opts.get("warm", True) is not False:
+            self._warm()
         while True:
             job = self.turns.get()
             if job is None:
@@ -210,7 +240,8 @@ class Assistant:
                     elif "error" in ev:
                         err = ev["error"]
                     elif "stats" in ev:
-                        stats["llm"] = {k: ev["stats"].get(k) for k in ("tokens", "decode_tps", "prefill_tps")
+                        stats["llm"] = {k: ev["stats"].get(k) for k in ("tokens", "decode_tps", "prefill_tps",
+                                                                        "prefill_ms", "reused")
                                         if k in ev["stats"]}
             finally:
                 gen.close()
