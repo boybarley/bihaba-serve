@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased (1.9.1.dev1)
+### Constrained decoding on the qwen35 engine (Qwen3.5/3.6 dense and MoE, Qwen4)
+- `generate_lockstep` is now in the qwen35 engine too, as an exact copy of the transformer engine's version: the same protocol (`cand`/`lv` → `allow`/`force`/`stop`), the same sampling, no speculation, no pipe, no checkpoint. The ready line announces `lockstep`, so `response_format: {"type": "json_object"}` (and constrained tool calls, once a model uses a Jinja template) now work on 9B/27B/MoE as well.
+- Requests with images use the normal path; JSON mode still refuses them.
+- The normal decode path is untouched: the lockstep branch only runs when `lockstep` is set in the request.
+
 ## v1.9.0
 bihaba-serve becomes a full local assistant stack: voice in and out (speech-to-text → LLM → native Metal text-to-speech), Bihaba Modular skill cards that can be switched per request, function calling with the model's own chat template, guaranteed-valid JSON and tool calls, and conversations that survive a server restart. All 6 text classes, the vision row and the new voice row pass `scripts/uji_semua.py` with answers identical to the baseline.
 

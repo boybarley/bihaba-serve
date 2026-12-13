@@ -1254,6 +1254,20 @@ class TestQwen35Pipe(unittest.TestCase):
         self.assertIn('getenv("BIHABA_PIPE")', m)
         self.assertIn("!q4 && !vis.active", m)            # Qwen4 dan visi tidak ikut
 
+    def test_lockstep_contract(self):
+        """Constrained decoding (JSON / tool call) di qwen35: protokol sama dengan engine transformer, tanpa pipa/spekulasi,
+        tidak untuk gambar, tidak menulis checkpoint; ready mengumumkan lockstep agar Python mengaktifkan jalurnya."""
+        m = (self.ROOT / "engines/qwen35/main.mm").read_text()
+        t = (self.ROOT / "engines/transformer/main.mm").read_text()
+        self.assertIn('\\"yield\\":true,\\"lockstep\\":true', m)
+        self.assertIn('if ([req[@"lockstep"] boolValue] && !has_img)', m)
+        body = lambda src: src[src.index("static int generate_lockstep("):].split("\n}\n", 1)[0]   # noqa: E731
+        bq, bt = body(m), body(t)
+        self.assertEqual(bq.replace("Qwen35Engine", "X"), bt.replace("TransformerEngine", "X"))   # salinan persis
+        self.assertNotIn("pipe_submit", bq)
+        i = m.index('if ([req[@"lockstep"] boolValue] && !has_img)')
+        self.assertIn("eng.pending_ckpt_at = -1;", m[i:i + 400])
+
     def test_qmv_bench_production_only(self):
         """--qmv-bench mengukur jalur produksi M=1..4 dengan memutar semua layer; varian uji B3 (w16t, w16m4) ditarik."""
         k = (self.ROOT / "engines/qwen35/kernels.metal").read_text()
