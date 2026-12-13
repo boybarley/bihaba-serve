@@ -1673,6 +1673,160 @@ class TestJsonMode(unittest.TestCase):
         self.assertIn('\\"lockstep\\":true', mm)
 
 
+_TPL = Path(__file__).resolve().parent / "data" / "bihaba_chat_template.jinja"
+_WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "Cuaca kota",
+                                             "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                                                            "required": ["city"]}}}
+
+
+class _ToolD(_FakeDaemon):
+    """Daemon tiruan untuk tools: mencatat kwargs, mengeluarkan teks yang diatur tes."""
+    out = ""
+    seen: list = []
+
+    def stream_tokens(self, messages, **kw):
+        _ToolD.seen.append(kw)
+        if kw.get("tool_force"):
+            yield {"delta": kw["tool_force"]}
+        yield {"delta": _ToolD.out}
+        yield {"done": True, "stats": {"tokens": 5, "prompt_tokens": 9, "finish_reason": "stop"}, "raw_ids": [1]}
+
+
+class TestTools(unittest.TestCase):
+    """B: function calling — render oleh template Jinja model (identik HF), parse <tool_call> tanpa menebak."""
+
+    def _t(self):
+        from bihaba_serve.templates import JinjaChatTemplate
+        return JinjaChatTemplate(_TPL.read_text())
+
+    def test_render_matches_template_semantics(self):
+        from bihaba_serve.templates import jinja_messages
+        t = self._t()
+        self.assertEqual(t.render([{"role": "user", "content": "hai"}], enable_thinking=False),
+                         "<|im_start|>user\nhai<|im_end|>\n<|im_start|>assistant\n")      # TANPA blok <think>
+        m = [{"role": "system", "content": "S."}, {"role": "user", "content": "Cuaca?"},
+             {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
+                 "name": "get_weather", "arguments": "{\"city\": \"Jakarta\"}"}}]},
+             {"role": "tool", "tool_call_id": "c1", "content": "31"}, {"role": "tool", "content": "32"}]
+        out = t.render(jinja_messages(m), tools=[_WEATHER])
+        self.assertTrue(out.startswith("<|im_start|>system\nS.\n\n# Tools\n"))
+        self.assertIn('<tools>\n{"type": "function", "function": {"name": "get_weather", "description": "Cuaca kota"', out)
+        self.assertIn('<|im_start|>assistant\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Jakarta"}}\n'
+                      '</tool_call><|im_end|>\n', out)
+        self.assertIn("<|im_start|>user\n<tool_response>\n31\n</tool_response>\n<tool_response>\n32\n</tool_response>"
+                      "<|im_end|>\n<|im_start|>assistant\n", out)       # tool berturut-turut = satu giliran user
+        self.assertEqual(t.render([{"role": "user", "content": [{"type": "text", "text": "a"}]}]),
+                         "<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n")       # HF: list mentah → ''
+        self.assertIn("user\na<|im_end|>", t.render(jinja_messages([{"role": "user", "content": [{"type": "text", "text": "a"}]}])))
+        self.assertIn("é 🚀", t.render([{"role": "user", "content": "x"}], tools=[{"type": "function", "function": {
+            "name": "f", "description": "é 🚀"}}]))                          # tojson HF: ensure_ascii=False
+
+    def test_tokenizer_prefix_and_guard(self):
+        from bihaba_serve.tokenizer import ResilientTokenizer
+        tok = object.__new__(ResilientTokenizer)
+        tok.template, tok.jinja, tok._keep_ids = "jinja", self._t(), set()
+        tok.encode_raw = lambda s: [ord(c) for c in s]
+        ids, pre = tok.format_chat_with_prefix([{"role": "user", "content": "x"}], tools=[_WEATHER])
+        txt = "".join(map(chr, ids))
+        self.assertEqual(txt[:pre], txt[:txt.index("<|im_end|>\n") + 11])    # prefix = blok system (+ tools)
+        ids, pre = tok.format_chat_with_prefix([{"role": "user", "content": "x"}])
+        self.assertEqual(pre, 0)
+        tok.jinja, tok.template = None, "qwen35"
+        with self.assertRaises(ValueError):
+            tok.format_chat_with_prefix([{"role": "user", "content": "x"}], tools=[_WEATHER])
+
+    def test_detector_modular_uses_jinja(self):
+        from bihaba_serve.detector import detect_model
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "pkg"
+            (root / "base").mkdir(parents=True); (root / "cards").mkdir()
+            (root / "base" / "config.json").write_text(json.dumps({"model_type": "qwen3", "num_hidden_layers": 2}))
+            (root / "cards" / "meta.json").write_text("{}")
+            self.assertEqual(detect_model(root).template, "qwen35")                 # tanpa template → seperti dulu
+            (root / "base" / "chat_template.jinja").write_text(_TPL.read_text())
+            self.assertEqual(detect_model(root).template, "jinja")
+            self.assertEqual(detect_model(root / "base").template, "qwen35")         # model biasa tidak berubah
+
+    def test_parse_and_validate(self):
+        from bihaba_serve.tools import parse_tool_calls, validate_tools
+        T = [_WEATHER]
+        c, calls, e = parse_tool_calls('Sebentar.\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Bandung"}}\n'
+                                       '</tool_call>', T)
+        self.assertEqual((c, e), ("Sebentar.", []))
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "Bandung"})
+        self.assertTrue(calls[0]["id"].startswith("call_"))
+        for bad in ('<tool_call>\n{"name": "get_weather", "arguments": {"city": }\n</tool_call>',
+                    '<tool_call>{"name": "rm_rf", "arguments": {}}</tool_call>',
+                    '<tool_call>{"name": "get_weather", "arguments": "x"}</tool_call>',
+                    '<tool_call>{"name": "get_weather", "arguments": {"city": "A"}}</tool_call><tool_call>{"name"'):
+            c, calls, e = parse_tool_calls(bad, T)
+            self.assertEqual((c, calls), (bad, []), bad)              # tidak ditebak: teks mentah + error
+            self.assertTrue(e)
+        self.assertEqual(parse_tool_calls("halo", T), ("halo", [], []))
+        self.assertEqual(validate_tools(None, None), (None, None))
+        self.assertEqual(validate_tools(T, "none"), (None, None))
+        self.assertEqual(validate_tools(T, "required")[1], '<tool_call>\n{"name": "')
+        self.assertEqual(validate_tools(T, {"type": "function", "function": {"name": "get_weather"}})[1],
+                         '<tool_call>\n{"name": "get_weather", "arguments": ')
+        for tools, ch in ((T, {"type": "function", "function": {"name": "x"}}), ([{"name": "f"}], None), ([], None),
+                          (None, "required"), (T, "kadang")):
+            with self.assertRaises(ValueError):
+                validate_tools(tools, ch)
+
+    def test_http(self):
+        import socket, time
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+        pool = _FakePool()
+        pool.active = _ToolD()
+        out = sys.stdout
+        sys.stdout = io.StringIO()
+        threading.Thread(target=srv.run_server, args=(pool, "127.0.0.1", port), daemon=True).start()
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.05)
+        sys.stdout = out
+
+        def post(body):
+            r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(body).encode(),
+                                       headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+        msgs = [{"role": "user", "content": "Cuaca Bandung?"}]
+        _ToolD.seen = []
+        _ToolD.out = '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Bandung"}}\n</tool_call>'
+        code, r = post({"messages": msgs, "tools": [_WEATHER]})
+        ch = r["choices"][0]
+        self.assertEqual((code, ch["finish_reason"], ch["message"]["content"]), (200, "tool_calls", None))
+        self.assertEqual(ch["message"]["tool_calls"][0]["function"]["name"], "get_weather")
+        self.assertEqual(_ToolD.seen[-1].get("tools"), [_WEATHER])
+        _ToolD.out = '{"city": "Bandung"}}\n</tool_call>'                       # sisa setelah awalan paksa
+        code, r = post({"messages": msgs, "tools": [_WEATHER],
+                        "tool_choice": {"type": "function", "function": {"name": "get_weather"}}})
+        self.assertEqual(json.loads(r["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]), {"city": "Bandung"})
+        _ToolD.out = '<tool_call>{"name": "get_weather", "arguments": {city}}</tool_call>'
+        code, r = post({"messages": msgs, "tools": [_WEATHER]})
+        ch = r["choices"][0]
+        self.assertEqual((ch["message"]["content"], ch["finish_reason"]), (_ToolD.out, "stop"))
+        self.assertTrue(ch["bihaba_tool_call_error"])
+        _ToolD.out = "Biasa saja."
+        code, r = post({"messages": msgs, "tools": [_WEATHER], "tool_choice": "none"})
+        self.assertNotIn("tools", _ToolD.seen[-1])
+        self.assertEqual(r["choices"][0]["message"], {"role": "assistant", "content": "Biasa saja."})
+        code, r = post({"messages": msgs})                                       # tanpa tools: respons seperti dulu
+        self.assertEqual(r["choices"][0]["message"], {"role": "assistant", "content": "Biasa saja."})
+        for body in ({"tools": [_WEATHER], "stream": True}, {"tools": [_WEATHER], "n": 2},
+                     {"tools": [_WEATHER], "response_format": {"type": "json_object"}},
+                     {"tools": [{"type": "function"}]}, {"tool_choice": "required"}):
+            code, r = post(dict(body, messages=msgs))
+            self.assertEqual(code, 400, body)
+
+
 class TestVoiceRegression(unittest.TestCase):
     """cek_suara.py: WER & resample benar; uji_semua punya baris suara (dilewati bila model STT/TTS tidak ada)."""
 

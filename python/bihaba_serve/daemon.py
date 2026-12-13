@@ -632,7 +632,9 @@ class EngineDaemon:
             return None
         k, s = best
         lru.move_to_end(k)
-        _, tail = format_messages(messages[len(s["key"]):], template=self.tok.template,
+        # Jinja (paket modular): giliran user/assistant biasa dirender identik dengan ChatML (sesi tanpa tools saja)
+        tpl = "chatml" if self.tok.template == "jinja" else self.tok.template
+        _, tail = format_messages(messages[len(s["key"]):], template=tpl,
                                   enable_thinking=self.enable_thinking, vision=s.get("vision", False))
         return s["ids"] + self.tok.encode_raw("\n" + tail), s["prefix_len"], k
 
@@ -824,6 +826,8 @@ class EngineDaemon:
             kwargs.pop("fork", None); kwargs.pop("stop", None)
             yield from self._stream_json(messages, **kwargs)
             return
+        tools = kwargs.pop("tools", None)
+        force = kwargs.pop("tool_force", None) or ""
         chatml = self.tok.template != "llama3" and self._im_end is not None
         # vision: gambar → tanpa cache sesi & checkpoint (token pad sama untuk gambar berbeda); engine mengekspansi pad.
         try:
@@ -836,7 +840,8 @@ class EngineDaemon:
             return
         if images:
             kwargs["images"] = images
-        use_sess = self.session_cache and chatml and not self.enable_thinking
+        use_sess = (self.session_cache and chatml and not self.enable_thinking and not tools and not force
+                    and not any(m.get("role") == "tool" or m.get("tool_calls") for m in messages))
         key = _msg_key(messages) if use_sess else []
         csig = tuple(sorted((str(k), float(v)) for k, v in (kwargs.get("cards") or {}).items()))
         hit = self._session_prompt(messages, key, csig) if use_sess else None
@@ -844,8 +849,17 @@ class EngineDaemon:
             prompt_ids, prefix_len, hit_key = hit
         else:
             fmt_kw = {"vision": True} if images else {}
-            prompt_ids, prefix_len = self.tok.format_chat_with_prefix(messages, enable_thinking=self.enable_thinking,
-                                                                      **fmt_kw)
+            if tools:
+                fmt_kw["tools"] = tools
+            try:
+                prompt_ids, prefix_len = self.tok.format_chat_with_prefix(messages, enable_thinking=self.enable_thinking,
+                                                                          **fmt_kw)
+            except Exception as exc:                       # template Jinja: raise_exception / input tidak cocok
+                yield {"error": f"chat template: {exc}"}
+                return
+            if force:                                      # tool_choice wajib/bernama: awal <tool_call> dipaksakan
+                prompt_ids = prompt_ids + self.tok.encode_raw(force)
+                yield {"delta": force}
         ck = None
         if not hit and not images and chatml and getattr(getattr(self, "info", None), "engine", None) == "qwen35":
             if getattr(self, "_asst_hdr", None) is None:

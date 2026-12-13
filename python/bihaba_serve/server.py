@@ -24,6 +24,7 @@ from pathlib import Path
 
 from . import __version__
 from .daemon import ModelPool, model_gen_defaults, system_ram_bytes
+from .tools import parse_tool_calls, validate_tools
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_AUDIO_BYTES = 200 * 1024 * 1024   # /v1/audio/transcriptions (multipart)
@@ -645,6 +646,23 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 return
             if rf_type == "json_object":
                 gen_kw["json_mode"] = True
+            # Function calling: dirender oleh chat template Jinja model (identik dengan HF apply_chat_template)
+            try:
+                tools, tool_force = validate_tools(req.get("tools"), req.get("tool_choice"))
+            except ValueError as exc:
+                self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                return
+            if tools or tool_force:
+                bad = ("stream" if req.get("stream") else "n > 1" if req.get("n") not in (None, 1, "1")
+                       else "response_format json_object" if rf_type == "json_object" else None)
+                if bad:
+                    self._send_json(400, {"error": {"message": f"tools + {bad} belum didukung",
+                                                    "type": "invalid_request_error"}})
+                    return
+                if tools:
+                    gen_kw["tools"] = tools
+                if tool_force:
+                    gen_kw["tool_force"] = tool_force
             # P6 best-of-k: 'n' kandidat (1–8). best_of_check TIDAK dijalankan di server (kode model tidak pernah
             # dieksekusi di proses server): klien memilih/menguji kandidat sendiri, atau lewat proses ber-sandbox terpisah.
             if req.get("best_of_check") is not None:
@@ -761,10 +779,19 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     st["queue_ms"] = round(getattr(daemon, "queue_ms", 0.0) or 0.0, 1)
                     card_stats(st, daemon)
                     self._mx.update(tokens_in=st.get("prompt_tokens"), tokens_out=st.get("tokens"), tps=st.get("tps"))
+                    msg = {"role": "assistant", "content": "".join(parts)}
+                    choice = {"index": 0, "message": msg, "finish_reason": st.get("finish_reason", "stop")}
+                    if tools:
+                        content, calls, errs = parse_tool_calls(msg["content"], tools)
+                        msg["content"] = content
+                        if calls:
+                            msg["tool_calls"] = calls
+                            choice["finish_reason"] = "tool_calls"
+                        if errs:
+                            choice["bihaba_tool_call_error"] = errs
                     self._send_json(200, {
                         "id": cid, "object": "chat.completion", "created": created, "model": daemon.model_name,
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(parts)},
-                                     "finish_reason": st.get("finish_reason", "stop")}],
+                        "choices": [choice],
                         "usage": {"prompt_tokens": st.get("prompt_tokens", 0),
                                   "completion_tokens": st.get("tokens", 0),
                                   "total_tokens": st.get("prompt_tokens", 0) + st.get("tokens", 0)},

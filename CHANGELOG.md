@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Bihaba Modular: chat template Jinja model + function calling (B)
+- **Template fix (Policy B):** modular packages are now rendered with their own model's Jinja chat template (`base/chat_template.jinja`), exactly like HF `apply_chat_template`. Previously every `qwen3` model got the built-in `qwen35` renderer, which appends an empty `<think>\n\n</think>\n\n` block, while the Bihaba template knows nothing about thinking. As a result the server prompt was 4 tokens longer than the golden and than HF.
+  - Other models (9B/27B/…) are unchanged.
+  - Without `jinja2` the server falls back to ChatML with a warning.
+- **`tools` + `tool_choice`** (`auto` / `none` / `required` / named) on `/v1/chat/completions`:
+  - `tools` → `<tools>` block in the system prompt, assistant `tool_calls` → `<tool_call>`, role `tool` → `<tool_response>`; all of it via the model's Jinja.
+  - Responses carry `message.tool_calls` (OpenAI) and `finish_reason: "tool_calls"`.
+  - Invalid JSON, an unknown function or an unclosed tag → raw text plus `bihaba_tool_call_error`, never guessed.
+  - `required` / named: the start of `<tool_call>` is forced as a prompt prefix, written exactly the way the template renders a tool call.
+  - `none`: tools are not rendered at all.
+  - Not yet supported (400): `stream`, `n > 1`, `json_object` combined with tools.
+  - Tool tags that are 'special' in the vocab are kept when decoding.
+- `scripts/cek_tools.py`: 5 test conversations, server tokens vs HF `apply_chat_template` (text + tokens), a token render example for the lab; `--jalan` = tool call end-to-end on the 0.3B.
+
 ### Bihaba Modular release 03b: checks for two cards
 - `cek_template.py` checks **every** `golden-*` folder (not just the first). It also checks `template_kwargs`: it must contain `enable_thinking: false`, the server's format.
 - `cek_kartu.py --kartu NAME`: the card under test follows the golden name (`golden-indonesian` → card `indonesian`).

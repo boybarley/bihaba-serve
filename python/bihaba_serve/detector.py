@@ -45,6 +45,10 @@ def detect_model(model_path: str | Path) -> ModelInfo:
     if mb is not None:            # paket modular: model = base, nama = folder paket, bank kartu = <root>/cards
         info = detect_model(mb)
         info.name, info.cards_dir, info.modular = p.name, p / "cards", True
+        # Bihaba Modular: chat template Jinja milik base = sumber kebenaran (tanpa blok <think>; tools/role tool)
+        from .templates import load_chat_template_source
+        if load_chat_template_source(info.path):
+            info.template = "jinja"
         return info
     if not cfg_path.exists():
         raise FileNotFoundError(f"No config.json found in {p}")
