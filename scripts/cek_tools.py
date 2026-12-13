@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "python"))
 from bihaba_serve.detector import detect_model          # noqa: E402
 from bihaba_serve.templates import jinja_messages       # noqa: E402
 from bihaba_serve.tokenizer import ResilientTokenizer   # noqa: E402
-from bihaba_serve.tools import parse_tool_calls, validate_tools   # noqa: E402
+from bihaba_serve.tools import ToolStream, parse_tool_calls, validate_tools   # noqa: E402
 
 W = {"type": "function", "function": {"name": "get_weather", "description": "Ambil cuaca terkini sebuah kota.",
                                       "parameters": {"type": "object", "properties": {
@@ -144,6 +144,14 @@ def main():
                 print(f"     tool_calls  : {json.dumps([c['function'] for c in calls], ensure_ascii=False)}"
                       + (f"   ⚠ error: {errs}" if errs else ""))
                 print(f"     content     : {content!r}"[:220])
+                if t_:                                   # streaming: delta asli engine → hasil sama dengan non-stream
+                    tsm = ToolStream(t_)
+                    evs = [e for p_ in parts for e in tsm.feed(p_)] + tsm.finish()
+                    s_content = "".join(e.get("content", "") for e in evs) or None
+                    s_calls = [e["tool_call"]["function"] for e in evs if "tool_call" in e]
+                    same = errs or (s_content, s_calls) == (content, [c["function"] for c in calls])
+                    print(f"     stream      : {'✓ sama dengan non-stream' if same else '✗ BEDA'} ({len(parts)} delta)")
+                    ok &= bool(same)
         finally:
             d.close()
     print("\nLULUS — render tools server IDENTIK dengan HF apply_chat_template" if ok else "\nGAGAL")

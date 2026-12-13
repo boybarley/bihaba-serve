@@ -24,7 +24,7 @@ from pathlib import Path
 
 from . import __version__
 from .daemon import ModelPool, model_gen_defaults, system_ram_bytes
-from .tools import parse_tool_calls, validate_tools
+from .tools import ToolStream, parse_tool_calls, validate_tools
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_AUDIO_BYTES = 200 * 1024 * 1024   # /v1/audio/transcriptions (multipart)
@@ -653,7 +653,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
                 return
             if tools or tool_force:
-                bad = ("stream" if req.get("stream") else "n > 1" if req.get("n") not in (None, 1, "1")
+                bad = ("n > 1" if req.get("n") not in (None, 1, "1")
                        else "response_format json_object" if rf_type == "json_object" else None)
                 if bad:
                     self._send_json(400, {"error": {"message": f"tools + {bad} belum didukung",
@@ -729,8 +729,26 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     self.close_connection = True
                     gen = daemon.stream_tokens(messages, **gen_kw)
                     t_req = time.monotonic()
+                    ts = ToolStream(tools) if tools else None
+
+                    def tool_chunks(evs):
+                        for x in evs:
+                            d = ({"content": x["content"]} if "content" in x else
+                                 {"tool_calls": [{"index": x["tool_call"]["index"], "id": x["tool_call"]["id"],
+                                                  "type": "function", "function": x["tool_call"]["function"]}]})
+                            c = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": daemon.model_name,
+                                 "choices": [{"index": 0, "delta": d, "finish_reason": None}]}
+                            self.wfile.write(f"data: {json.dumps(c)}\n\n".encode())
+                        self.wfile.flush()
                     try:
                         for ev in gen:
+                            if ts is not None and "delta" in ev:        # tools: teks mengalir, <tool_call> ditahan sampai tutup
+                                if "ttft_ms" not in self._mx:
+                                    self._mx["ttft_ms"] = (time.monotonic() - t_req) * 1000.0
+                                tool_chunks(ts.feed(ev["delta"]))
+                                continue
+                            if ts is not None and "stats" in ev:
+                                tool_chunks(ts.finish())
                             if "delta" in ev and "ttft_ms" not in self._mx:
                                 self._mx["ttft_ms"] = (time.monotonic() - t_req) * 1000.0
                             if "stats" in ev:
@@ -746,9 +764,14 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                                 st = ev["stats"]
                                 st["queue_ms"] = round(getattr(daemon, "queue_ms", 0.0) or 0.0, 1)
                                 card_stats(st, daemon)
+                                fin = {"index": 0, "delta": {}, "finish_reason": st.get("finish_reason", "stop")}
+                                if ts is not None and ts.n:
+                                    fin["finish_reason"] = "tool_calls"
+                                if ts is not None and ts.errors:
+                                    fin["bihaba_tool_call_error"] = ts.errors
                                 chunk = {"id": cid, "object": "chat.completion.chunk", "created": created,
                                          "model": daemon.model_name,
-                                         "choices": [{"index": 0, "delta": {}, "finish_reason": st.get("finish_reason", "stop")}],
+                                         "choices": [fin],
                                          "usage": {"prompt_tokens": st.get("prompt_tokens", 0),
                                                    "completion_tokens": st.get("tokens", 0),
                                                    "total_tokens": st.get("prompt_tokens", 0) + st.get("tokens", 0)},

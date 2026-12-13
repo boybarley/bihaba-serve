@@ -1834,11 +1834,60 @@ class TestTools(unittest.TestCase):
         self.assertEqual(r["choices"][0]["message"], {"role": "assistant", "content": "Biasa saja."})
         code, r = post({"messages": msgs})                                       # tanpa tools: respons seperti dulu
         self.assertEqual(r["choices"][0]["message"], {"role": "assistant", "content": "Biasa saja."})
-        for body in ({"tools": [_WEATHER], "stream": True}, {"tools": [_WEATHER], "n": 2},
+        for body in ({"tools": [_WEATHER], "n": 2},
                      {"tools": [_WEATHER], "response_format": {"type": "json_object"}},
                      {"tools": [{"type": "function"}]}, {"tool_choice": "required"}):
             code, r = post(dict(body, messages=msgs))
             self.assertEqual(code, 400, body)
+
+        def stream(body):
+            r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                                       data=json.dumps(dict(body, stream=True)).encode(),
+                                       headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                lines = [ln[6:] for ln in resp.read().decode().split("\n\n") if ln.startswith("data: ")]
+            self.assertEqual(lines[-1], "[DONE]")
+            return [json.loads(x) for x in lines[:-1]]
+        _ToolD.out = 'Saya cek.\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Bandung"}}\n</tool_call>'
+        ch = stream({"messages": msgs, "tools": [_WEATHER]})
+        deltas = [c["choices"][0]["delta"] for c in ch]
+        self.assertEqual("".join(d.get("content", "") for d in deltas), "Saya cek.")
+        tc = [d["tool_calls"][0] for d in deltas if "tool_calls" in d]
+        self.assertEqual((len(tc), tc[0]["index"], tc[0]["type"], tc[0]["function"]["name"]), (1, 0, "function", "get_weather"))
+        self.assertEqual(json.loads(tc[0]["function"]["arguments"]), {"city": "Bandung"})
+        self.assertEqual(ch[-1]["choices"][0]["finish_reason"], "tool_calls")
+        _ToolD.out = "halo <b>"                                                  # tanpa tool call: teks utuh
+        ch = stream({"messages": msgs, "tools": [_WEATHER]})
+        self.assertEqual("".join(c["choices"][0]["delta"].get("content", "") for c in ch), "halo <b>")
+        self.assertEqual(ch[-1]["choices"][0]["finish_reason"], "stop")
+        ch = stream({"messages": msgs})                                           # tanpa tools: jalur lama
+        self.assertEqual([c["choices"][0]["delta"] for c in ch[:-1]], [{"content": "halo <b>"}])   # delta apa adanya
+        self.assertNotIn("bihaba_tool_call_error", ch[-1]["choices"][0])
+
+    def test_tool_stream_equals_nonstream(self):
+        from bihaba_serve.tools import ToolStream, parse_tool_calls
+        T = [_WEATHER, {"type": "function", "function": {"name": "calc"}}]
+        cases = ['  Sebentar.\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "A"}}\n</tool_call>\n'
+                 '<tool_call>\n{"name": "calc", "arguments": {"e": "1<2"}}\n</tool_call>\n',
+                 "teks biasa dengan < dan <tool tanpa tag",
+                 '<tool_call>{"name": "get_weather", "arguments": {"city": "B"}}</tool_call>',
+                 "", "\n\n"]
+        for text in cases:
+            for step in (1, 2, 5, 1000):
+                st = ToolStream(T)
+                evs = []
+                for i in range(0, len(text), step):
+                    evs += st.feed(text[i:i + step])
+                evs += st.finish()
+                content = "".join(e.get("content", "") for e in evs) or None
+                calls = [e["tool_call"]["function"] for e in evs if "tool_call" in e]
+                c, ref, e = parse_tool_calls(text, T)
+                self.assertEqual((content, calls, st.errors), (c, [x["function"] for x in ref], e), (text, step))
+                self.assertEqual([e["tool_call"]["index"] for e in evs if "tool_call" in e], list(range(len(calls))))
+        st = ToolStream(T)                                                        # blok rusak / tidak ditutup
+        evs = st.feed('<tool_call>{"name": "x"}</tool_call> lalu <tool_call>{"na') + st.finish()
+        self.assertEqual("".join(e["content"] for e in evs), '<tool_call>{"name": "x"}</tool_call>lalu<tool_call>{"na')
+        self.assertEqual(len(st.errors), 2)
 
 
 class _TTok:

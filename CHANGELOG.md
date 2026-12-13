@@ -6,6 +6,14 @@
 - Requests with images use the normal path; JSON mode still refuses them.
 - The normal decode path is untouched: the lockstep branch only runs when `lockstep` is set in the request.
 
+### Streaming with tools (`stream: true` + `tools`)
+- Plain text flows as `content` deltas as usual. A `<tool_call>…</tool_call>` block is held until it closes and is then sent as one OpenAI `tool_calls` delta (`index`, `id`, `type`, `function{name, arguments}`). The last chunk carries `finish_reason: "tool_calls"`.
+- Text that might be the start of the tag, and whitespace next to a tool call, is held back. The result is the same as without streaming; this is tested by cutting the text into deltas of 1, 2 and 5 characters, and `cek_tools.py --jalan` checks it with real engine deltas.
+- **Invalid blocks:**
+  - With streaming, valid calls that were already sent stay, and a block that does not parse is sent as raw content with `bihaba_tool_call_error` in the last chunk.
+  - Without streaming, as before, any error means the whole answer is raw text.
+- Requests without `tools` use the old streaming path unchanged.
+
 ## v1.9.0
 bihaba-serve becomes a full local assistant stack: voice in and out (speech-to-text → LLM → native Metal text-to-speech), Bihaba Modular skill cards that can be switched per request, function calling with the model's own chat template, guaranteed-valid JSON and tool calls, and conversations that survive a server restart. All 6 text classes, the vision row and the new voice row pass `scripts/uji_semua.py` with answers identical to the baseline.
 

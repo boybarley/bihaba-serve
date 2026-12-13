@@ -137,3 +137,63 @@ class ToolCallPrefix:
         if self.js.done:
             return CALL_END
         return self.js.force_char()
+
+
+_OPEN, _CLOSE = "<tool_call>", "</tool_call>"
+
+
+class ToolStream:
+    """Streaming parse of tool calls: plain text flows as content; a <tool_call>…</tool_call> block is held until it closes,
+    then becomes one `tool_calls` delta (OpenAI: index, id, type, function{name, arguments}). Text that might be the start
+    of the tag, and whitespace next to tool calls, is held back (same result as the non-stream strip()).
+    A block that does not parse is emitted as raw content and recorded in `errors` (never guessed)."""
+
+    def __init__(self, tools):
+        self.tools, self.buf, self.in_call, self.edge, self.n, self.errors = tools, "", False, True, 0, []
+
+    def _text(self, s: str) -> list[dict]:
+        if self.edge:
+            s = s.lstrip()
+        if not s:
+            return []
+        self.edge = False
+        return [{"content": s}]
+
+    def feed(self, delta: str) -> list[dict]:
+        self.buf += delta
+        out: list[dict] = []
+        while True:
+            if self.in_call:
+                j = self.buf.find(_CLOSE)
+                if j < 0:
+                    return out
+                block = _OPEN + self.buf[:j] + _CLOSE
+                self.buf, self.in_call, self.edge = self.buf[j + len(_CLOSE):], False, True
+                _, calls, errs = parse_tool_calls(block, self.tools)
+                if errs:
+                    self.errors += errs
+                    out.append({"content": block})
+                else:
+                    out.append({"tool_call": dict(calls[0], index=self.n)})
+                    self.n += 1
+                continue
+            i = self.buf.find(_OPEN)
+            if i >= 0:
+                out += self._text(self.buf[:i].rstrip())
+                self.buf, self.in_call = self.buf[i + len(_OPEN):], True
+                continue
+            keep = next((k for k in range(min(len(_OPEN) - 1, len(self.buf)), 0, -1) if _OPEN.startswith(self.buf[-k:])), 0)
+            safe = self.buf[:len(self.buf) - keep]
+            emit = safe.rstrip()
+            self.buf = safe[len(emit):] + self.buf[len(safe):]
+            out += self._text(emit)
+            return out
+
+    def finish(self) -> list[dict]:
+        if self.in_call:
+            self.errors.append("tag <tool_call> tidak ditutup (max_tokens habis?)")
+            out = [{"content": _OPEN + self.buf}]
+        else:
+            out = self._text(self.buf.rstrip())
+        self.buf = ""
+        return out
