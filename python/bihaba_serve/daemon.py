@@ -275,6 +275,7 @@ class EngineDaemon:
         self.can_yield = bool(meta.get("yield", False))     # SIGUSR2: berhenti + simpan state (preemption antar giliran)
         self.can_fork = bool(meta.get("fork", False))       # P6: best-of-k memakai ulang KV prompt
         self.max_branches = int(meta.get("branches", 0) or 0)   # P6b: best-of-k paralel (0 = tidak didukung)
+        self.can_lockstep = bool(meta.get("lockstep", False))     # constrained decoding (response_format JSON)
         self.step_ms = list(meta.get("step_ms") or [])      # biaya langkah decode M = 1, 2, 4, 8 (dasar keputusan batch)
         self.preempt = None                                 # kait dari ModelPool.session: .should() / .pause() → bool
         self._im_end = self.tok.token_id("<|im_end|>")
@@ -665,8 +666,8 @@ class EngineDaemon:
         memakai jalur berurutan (gambar, repetition penalty, memori cabang tidak cukup). Stop sequence / pengaman loop /
         EOS per cabang ditangani di sini; engine tetap melangkah untuk cabang itu sampai EOS/max (tanpa sinyal per
         cabang), keluarannya diabaikan."""
-        if collect_image_refs(messages):
-            return None
+        if collect_image_refs(messages) or kwargs.get("json_mode"):
+            return None                    # gambar / response_format JSON → jalur berurutan
         rep = kwargs.get("rep_penalty")
         if (self.default_rep_pen if rep is None else float(rep)) > 1.0001:
             return None
@@ -732,7 +733,97 @@ class EngineDaemon:
             res.append({"text": "".join(text[b]), "stats": st})
         return res
 
+    def _stream_json(self, messages: list[dict], **kwargs):
+        """response_format json_object: engine mengirim top-64 kandidat per langkah, automaton JSON (jsonmode) memilih
+        yang sah ({"allow"}), memaksa karakter struktural bila tak ada ({"force"}), dan berhenti saat objek tingkat atas
+        tertutup. Sisa anggaran token ≤ panjang penutup → penutup dipaksa, jadi hasilnya JSON valid selama max_tokens
+        cukup untuk menutupnya. Tanpa spekulasi/pipa/sesi; preemption tidak dipakai (generasi biasanya pendek)."""
+        from .jsonmode import JsonPrefix
+        if not getattr(self, "can_lockstep", False):
+            yield {"error": "response_format JSON belum didukung engine model ini"}
+            return
+        if collect_image_refs(messages):
+            yield {"error": "response_format JSON belum didukung untuk pesan bergambar"}
+            return
+        prompt_ids, prefix_len = self.tok.format_chat_with_prefix(messages, enable_thinking=self.enable_thinking)
+        payload, err = self._payload(prompt_ids, prefix_len, kwargs.get("max_tokens", 512), kwargs.get("temperature"),
+                                     kwargs.get("top_p"), kwargs.get("top_k"), kwargs.get("min_p"), 1.0,
+                                     kwargs.get("seed"), cards=kwargs.get("cards"))
+        if err:
+            yield {"error": err}
+            return
+        payload["lockstep"] = True
+        mt = int(payload["max_tokens"])
+        js, dec, n_tok = JsonPrefix(), StreamDecoder(self.tok), 0
+        piece_cache: dict[int, str] = getattr(self, "_piece_cache", None) or {}
+        self._piece_cache = piece_cache
+        eos = set(self.tok.eos_ids)
+        greedy = (self.default_temp if kwargs.get("temperature") is None else float(kwargs["temperature"])) <= 1e-4
+
+        def piece(t: int) -> str:
+            p = piece_cache.get(t)
+            if p is None:
+                p = piece_cache[t] = self.tok.decode([t])
+            return p
+
+        def tok_id(ch: str) -> int:
+            ids = self.tok.encode_raw(ch)
+            return int(ids[0])
+
+        with self.lock:
+            if self.proc.poll() is not None:
+                yield {"error": "engine tidak berjalan"}
+                return
+            self.proc.stdin.write(json.dumps(payload) + "\n")
+            self.proc.stdin.flush()
+            while True:
+                line = self.proc.stdout.readline()
+                if not line:
+                    yield {"error": "engine berhenti di tengah generasi"}
+                    return
+                obj = json.loads(line)
+                if "cand" in obj:
+                    if js.done:
+                        reply = {"stop": True}
+                    else:
+                        close = js.closing()
+                        if mt - n_tok <= len(close) + 1:          # anggaran hampir habis → tutup dokumen
+                            reply = {"force": tok_id(close[0])}
+                        else:
+                            allow = []
+                            for i, t in enumerate(obj["cand"]):
+                                if t in eos:
+                                    continue
+                                p = piece(int(t))
+                                if p and js.clone().feed(p):
+                                    allow.append(i)
+                                    if greedy:
+                                        break                      # engine memilih yang sah tertinggi
+                            reply = {"allow": allow} if allow else {"force": tok_id(js.force_char())}
+                    self.proc.stdin.write(json.dumps(reply) + "\n")
+                    self.proc.stdin.flush()
+                elif "tok" in obj:
+                    t = int(obj["tok"])
+                    n_tok += 1
+                    js.feed(piece(t))
+                    out = dec.push(t)
+                    if out:
+                        yield {"delta": out}
+                elif obj.get("done"):
+                    tail = dec.flush() if hasattr(dec, "flush") else ""
+                    if tail:
+                        yield {"delta": tail}
+                    obj["finish_reason"] = "stop" if js.done else "length"
+                    obj["json_valid"] = js.done
+                    obj["prompt_tokens"] = int(obj.get("prompt_toks", len(prompt_ids)))
+                    yield {"done": True, "stats": obj}
+                    return
+
     def stream_tokens(self, messages: list[dict], **kwargs):
+        if kwargs.pop("json_mode", False):              # response_format json_object → jalur constrained
+            kwargs.pop("fork", None); kwargs.pop("stop", None)
+            yield from self._stream_json(messages, **kwargs)
+            return
         chatml = self.tok.template != "llama3" and self._im_end is not None
         # vision: gambar → tanpa cache sesi & checkpoint (token pad sama untuk gambar berbeda); engine mengekspansi pad.
         try:

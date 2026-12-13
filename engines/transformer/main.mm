@@ -2135,6 +2135,66 @@ static bool generate_branches(TransformerEngine& eng, const std::vector<int32_t>
     return true;
 }
 
+// Constrained decoding (lockstep, response_format JSON): tiap langkah engine mengirim top-64 kandidat
+// {"cand":[id…],"lv":[logit…]} lalu MENUNGGU satu baris dari Python: {"allow":[indeks…]} (hanya kandidat itu yang
+// boleh — sampling dengan kode yang sama: suhu/top-k/top-p/min-p/seed; greedy = kandidat sah tertinggi),
+// {"force":id} (token di luar top-64, mis. karakter struktural wajib), atau {"stop":true}. Token terpilih dikirim
+// {"tok":id}. Tanpa spekulasi/pipa (tiap token butuh keputusan grammar). Kembali jumlah token.
+static int generate_lockstep(TransformerEngine& eng, const std::vector<int32_t>& pids, int prefix_len, int max_tokens,
+                             const SamplingConfig& sc, double& prefill_ms, double& decode_ms, int& reused, int& forced)
+{
+    const bool do_sample = (sc.temperature > 1e-4f);
+    std::mt19937 rng(sc.seed ? sc.seed : uint32_t(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
+    int pos = 0; int32_t t64_ids[64]; float t64_vals[64], probs[64];
+    auto tp0 = std::chrono::high_resolution_clock::now();
+    eng.prefill_incremental(pids, prefix_len, pos, reused, true, t64_ids, t64_vals);
+    prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp0).count();
+    auto td0 = std::chrono::high_resolution_clock::now();
+    const RepRowsParams no_rp{};
+    int n = 0; forced = 0;
+    std::string line;
+    while (n < max_tokens && pos < eng.max_seq - 9 && !g_cancel.load(std::memory_order_relaxed)) {
+        std::string c = "{\"cand\":[";
+        for (int i = 0; i < 64; ++i) c += (i ? "," : "") + std::to_string(t64_ids[i]);
+        c += "],\"lv\":[";
+        char buf[32];
+        for (int i = 0; i < 64; ++i) { snprintf(buf, sizeof(buf), "%s%.4g", i ? "," : "", t64_vals[i]); c += buf; }
+        c += "]}\n";
+        fputs(c.c_str(), stdout); fflush(stdout);
+        if (!std::getline(std::cin, line)) break;
+        NSDictionary* d = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line.data() length:line.size()] options:0 error:nil];
+        if (![d isKindOfClass:[NSDictionary class]] || [d[@"stop"] boolValue]) break;
+        int32_t tok = -1;
+        if (d[@"force"]) { tok = int32_t([d[@"force"] intValue]); forced++; }
+        else {
+            NSArray* al = d[@"allow"];
+            if (![al isKindOfClass:[NSArray class]] || al.count == 0) break;
+            bool ok[64] = {false};
+            for (id v in al) { const int k = [v intValue]; if (k >= 0 && k < 64) ok[k] = true; }
+            if (!do_sample) { for (int i = 0; i < 64 && tok < 0; ++i) if (ok[i]) tok = t64_ids[i]; }
+            else {
+                float masked[64];
+                for (int i = 0; i < 64; ++i) masked[i] = ok[i] ? t64_vals[i] : -1e30f;
+                // top-64 terurut menurun; setelah masking urutan tetap → filter sampling berlaku atas kandidat SAH
+                int32_t ids2[64]; float vals2[64]; int m = 0;
+                for (int i = 0; i < 64; ++i) if (ok[i]) { ids2[m] = t64_ids[i]; vals2[m] = masked[i]; ++m; }
+                for (int i = m; i < 64; ++i) { ids2[i] = ids2[0]; vals2[i] = -1e30f; }
+                build_target_probs(vals2, sc, probs);
+                tok = sample_categorical(ids2, probs, rng);
+            }
+        }
+        if (tok < 0) break;
+        printf("{\"tok\":%d}\n", tok); fflush(stdout);
+        ++n;
+        int32_t out_id = 0;
+        eng.run_step_m(&tok, 1, pos, &out_id, true, no_rp, nullptr, true, t64_ids, t64_vals);
+        eng.cached_ids.push_back(tok);
+        pos += 1;
+    }
+    decode_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - td0).count();
+    return n;
+}
+
 #include "audio.h"   // 1.8.5.dev4: encoder audio Qwen3-ASR (hanya dipakai untuk model ASR)
 
 // 1.8.6.dev2: uji kernel kartu terhadap vektor golden (bihaba-golden/1): x (M×K, BF16), A, B (f32), y_base, y_lora
@@ -2624,7 +2684,7 @@ int main(int argc, char** argv) {
                         g_rset.n, g_rset.bytes / 1e9, g_rset.keep_s);
             // fork: P6 best-of-k (KV prompt dipakai ulang); step_ms: biaya satu langkah decode untuk M = 1, 2, 4, 8 baris
             // (terukur saat start) — dasar keputusan decode paralel untuk best-of-k.
-            printf("{\"ready\":true,\"cancel\":true,\"fork\":true,\"branches\":%d,\"version\":\"1.1\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":0,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d,\"step_ms\":[%.3f,%.3f,%.3f,%.3f]}\n",
+            printf("{\"ready\":true,\"cancel\":true,\"fork\":true,\"lockstep\":true,\"branches\":%d,\"version\":\"1.1\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":0,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d,\"step_ms\":[%.3f,%.3f,%.3f,%.3f]}\n",
                    TransformerEngine::MAX_M, eng.arch_name.c_str(), eng.model_dir.c_str(), max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk,
                    cost[1], cost[2], cost[4], cost[8]);
             fflush(stdout);
@@ -2740,6 +2800,15 @@ int main(int argc, char** argv) {
                 g_req_fresh_oa = req[@"seed"] != nil;
 
                 g_cancel.store(false, std::memory_order_relaxed);
+                if ([req[@"lockstep"] boolValue] && !audio_tok) {   // constrained decoding (JSON): Python memilih per token
+                    double pf = 0, dm = 0; int reused = 0, forced = 0;
+                    eng.fork_next = false;
+                    const int n = generate_lockstep(eng, pids, prefix_len, mt, sc, pf, dm, reused, forced);
+                    printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"forced\":%d,\"prompt_toks\":%zu}\n",
+                           n, dm, pf, reused, eng.ram_snap.pos, dm > 0 ? n * 1000.0 / dm : 0.0, forced, pids.size());
+                    fflush(stdout);
+                    continue;
+                }
                 const int nbr = req[@"branches"] ? [req[@"branches"] intValue] : 0;   // P6b best-of-k paralel
                 if (nbr >= 2 && nbr <= TransformerEngine::MAX_M && !audio_tok && sc.rep_pen <= 1.0001f) {
                     BranchStats bs;

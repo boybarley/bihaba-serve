@@ -1564,7 +1564,115 @@ for line in sys.stdin:
 '''
 
 
+FAKE_LOCKSTEP_ENGINE = r"""
+import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    order = req.get("_order") or [7, 9, 2, 1, 4, 5, 6, 3, 8, 10]
+    cand = (order * 64)[:64]
+    n = 0
+    while n < req["max_tokens"]:
+        print(json.dumps({"cand": cand, "lv": [0.0] * 64}), flush=True)
+        r = json.loads(sys.stdin.readline())
+        if r.get("stop"):
+            break
+        t = r["force"] if "force" in r else cand[r["allow"][0]]
+        print(json.dumps({"tok": t}), flush=True)
+        n += 1
+    print(json.dumps({"done": True, "tokens": n, "forced": 0, "prompt_toks": 3}), flush=True)
+"""
+
+
+class _JTok:
+    """Tokenizer tiruan: id → potongan teks JSON."""
+    V = {1: "{", 2: '"', 3: "a", 4: ":", 5: "1", 6: "}", 7: "Hello", 8: " ", 9: '"name"', 10: "x", 0: "<eos>",
+         14: "0", 15: "]", 16: ",", 17: "["}   # token satu karakter ASCII seperti tokenizer sungguhan
+    R = {v: k for k, v in V.items()}
+    eos_ids = [0]
+    template = "chatml"
+
+    def decode(self, ids, **_):
+        return "".join(self.V.get(i, "") for i in ids)
+
+    def encode_raw(self, s):
+        return [self.R[s]]
+
+    def format_chat_with_prefix(self, messages, enable_thinking=False):
+        return [11, 12, 13], 0
+
+
 @unittest.skipIf(os.name == "nt", "butuh pipe POSIX")
+class TestJsonMode(unittest.TestCase):
+    """response_format json_object: automaton JSON (jsonmode) + protokol lockstep dengan engine."""
+
+    def test_automaton(self):
+        import json as _json
+        from bihaba_serve.jsonmode import JsonPrefix
+        for good in ['{}', '{"a":1}', '{ "a" : [1, -2.5e+3, true, null, "x\\n\\u00e9"], "b":{"c":"d"} }', '{\n  "x": "y"\n}']:
+            j = JsonPrefix()
+            self.assertTrue(j.feed(good) and j.done, good)
+        for bad in ['[]', '{"a":01}', '{"a":}', '{a:1}', '{"a":"x\nb"}', '{"a":1,}', '{"a":1}}', '1']:
+            j = JsonPrefix()
+            self.assertFalse(j.feed(bad) and j.done, bad)
+        for pre in ['', '{', '{"a', '{"a":', '{"a": [1, 2', '{"a": "hal', '{"a": tr', '{"a": 1.', '{"a":{"b":[', '{"a":1,']:
+            j = JsonPrefix()
+            self.assertTrue(j.feed(pre))
+            _json.loads(pre + j.closing())                     # penutup terpendek selalu menghasilkan JSON valid
+        j = JsonPrefix()
+        self.assertFalse(j.feed("{" + " " * 40))               # loop spasi dicegah
+
+    def _d(self):
+        import subprocess
+        d = object.__new__(_RealEngineDaemon)
+        d.proc = subprocess.Popen([sys.executable, "-c", FAKE_LOCKSTEP_ENGINE], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, bufsize=1)
+        d.lock, d.tok, d.can_lockstep, d.enable_thinking = threading.Lock(), _JTok(), True, False
+        d.default_temp, d.default_rep_pen, d.baked_toks, d.max_seq = 0.0, 1.0, 0, 4096
+        self.addCleanup(lambda: (d.proc.kill(), d.proc.wait(), d.proc.stdin.close(), d.proc.stdout.close()))
+        return d
+
+    def _run(self, d, **kw):
+        import json as _json
+        orig = d._payload
+        order = kw.pop("_order", None)
+
+        def pl(*a, **k):
+            p, e = orig(*a, **k)
+            if p is not None and order:
+                p["_order"] = order
+            return p, e
+        d._payload = pl
+        evs = list(d.stream_tokens([{"role": "user", "content": "x"}], json_mode=True, temperature=0, **kw))
+        text = "".join(e.get("delta", "") for e in evs)
+        return text, evs[-1]["stats"], _json
+
+    def test_lockstep_picks_valid_candidates(self):
+        text, st, _json = self._run(self._d(), max_tokens=64)
+        self.assertEqual(text, '{"name":"name"}')
+        self.assertTrue(st["json_valid"])
+        self.assertEqual(st["finish_reason"], "stop")
+
+    def test_forces_structure_when_no_candidate_valid(self):
+        text, st, _json = self._run(self._d(), max_tokens=64, _order=[7])   # hanya "Hello" ditawarkan
+        obj = _json.loads(text)                               # di luar string "Hello" tak sah → struktur dipaksa;
+        self.assertTrue(st["json_valid"])                     # di dalam string sah → model menulisnya sampai anggaran
+        self.assertEqual(list(obj.values()), [0])             # hampir habis, lalu penutup terpendek dipaksa
+        self.assertTrue(list(obj)[0].startswith("Hello"))
+
+    def test_closes_within_budget(self):
+        text, st, _json = self._run(self._d(), max_tokens=3)
+        _json.loads(text)
+        self.assertTrue(st["json_valid"])
+
+    def test_server_response_format_validation(self):
+        sv = (Path(__file__).resolve().parents[1] / "python/bihaba_serve/server.py").read_text()
+        self.assertIn('gen_kw["json_mode"] = True', sv)
+        self.assertIn("json_schema belum didukung", sv)
+        mm = (Path(__file__).resolve().parents[1] / "engines/transformer/main.mm").read_text()
+        self.assertIn("static int generate_lockstep(", mm)
+        self.assertIn('\\"lockstep\\":true', mm)
+
+
 class TestVoiceRegression(unittest.TestCase):
     """cek_suara.py: WER & resample benar; uji_semua punya baris suara (dilewati bila model STT/TTS tidak ada)."""
 
@@ -1643,6 +1751,7 @@ class TestSessionDisk(unittest.TestCase):
         self.assertIsNone(self._d()._sess_file)
 
 
+@unittest.skipIf(os.name == "nt", "butuh pipe POSIX")
 class TestBestOfK(unittest.TestCase):
     """P6: n kandidat berurutan; kandidat ke-2.. meminta engine memakai ulang KV prompt ('fork'), seed s, s+1, …"""
 

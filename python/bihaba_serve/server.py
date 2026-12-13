@@ -636,6 +636,15 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 return
             if req_cards:
                 gen_kw["cards"] = req_cards
+            # response_format: {"type":"json_object"} → constrained decoding (hasil dijamin JSON objek valid).
+            rf = req.get("response_format")
+            rf_type = (rf or {}).get("type") if isinstance(rf, dict) else None
+            if rf is not None and rf_type not in ("text", "json_object"):
+                self._send_json(400, {"error": {"message": "response_format: hanya 'text' dan 'json_object' (json_schema belum didukung)",
+                                                "type": "invalid_request_error"}})
+                return
+            if rf_type == "json_object":
+                gen_kw["json_mode"] = True
             # P6 best-of-k: 'n' kandidat (1–8). best_of_check TIDAK dijalankan di server (kode model tidak pernah
             # dieksekusi di proses server): klien memilih/menguji kandidat sendiri, atau lewat proses ber-sandbox terpisah.
             if req.get("best_of_check") is not None:

@@ -1,6 +1,19 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Constrained decoding: `response_format: {"type": "json_object"}` (transformer engine, step 1)
+- **Result guaranteed to be a valid JSON object**, OpenAI style. `json_schema` gets 400 (not yet). `text` = as before.
+- **Design (lockstep), with no 248K mask on the GPU:**
+  - At each step the engine sends its top-64 candidates (it already computes them for sampling) and waits for one line from Python.
+  - The **JSON automaton** (`jsonmode.py`: object/array/string with escapes/number/literal, depth stack) picks the candidates whose text keeps a *valid prefix* and replies `{"allow":[index…]}`. The engine then samples only among them with the **same sampling code** (temperature/top-k/top-p/min-p/seed); greedy takes the highest valid candidate.
+  - If no valid candidate is in the top-64, Python forces the next structural character (`{"force":id}`, e.g. `{` or `"`).
+  - Once the top-level object is closed it sends `{"stop":true}`.
+  - When the remaining budget ≤ the length of the shortest closer, the closer is forced, so the result is still valid JSON as long as `max_tokens` is enough to close it (an empty value becomes `0`, an open string is closed).
+  - More than 16 whitespace characters in a row outside a string is invalid, which prevents empty-line loops.
+- No speculation, pipe or session (every token needs a grammar decision). Images and repetition penalty are not supported in this mode. `n > 1` + JSON = sequential.
+- **The `qwen35` engine does not have it yet** and gets a clear error. It follows once the design is proven by measurement.
+- `scripts/cek_json.py` measures validity and speed. Thresholds set beforehand: 100% valid; tok/s ≥ 80% of greedy without speculation. As information it also reports how many answers *without* the constraint are valid. Tests: `TestJsonMode` (automaton; lockstep picks valid candidates; forcing when none is valid; closing within budget; validation).
+
 ### Automatic voice regression test (`cek_suara.py`, new row in `uji_semua`)
 - The voice tools already existed (`cek_asisten_suara.py`, `cek_asr_api.py`, `cek_beban.py`), but they were all manual: they needed a running server and `afconvert`, and none gave a PASS/FAIL. Regressions in STT, TTS or the assistant pipeline could therefore slip through `uji_semua`.
 - **`scripts/cek_suara.py`** starts its own server (separate port, `--models-dir` to find Qwen3-ASR and Supertonic) and warms up STT/TTS, then runs three checks with no microphone and stdlib only:
