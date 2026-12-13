@@ -125,6 +125,11 @@ Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in th
 - **Baked prefix state (`.tstate`).** Shared system prompts are snapshotted in GPU RAM, and can be baked to disk (`bihaba-serve bake`, `POST /v1/state/bake`). On the 35B-A3B MoE, multi-user TTFT drops from about 1.3 s to about 62 ms.
 - **Exact sampling.** GPU top-64 with CPU fallback, plus `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `seed` and `stop`, all compatible with speculation.
 - **Speech-to-text (Qwen3-ASR).** The audio encoder and decoder run in Metal. Files go through the OpenAI-compatible `/v1/audio/transcriptions` (any format macOS can read; long audio is cut at quiet points), and live audio through the WebSocket `/v1/audio/live`, with a final per pause and optional growing partial text. The Web Console has a 🎙 dictation button.
+- **Guaranteed-valid JSON and function calling.**
+  - `response_format: {"type": "json_object"}` is decoded under a JSON automaton in lockstep with the engine, so the answer is always a valid JSON object, on every model family, at 94–99% of normal decode speed. Without it, 0 of 5 answers from the large models were strictly valid.
+  - `tools` / `tool_choice` follow the OpenAI API, including streaming `tool_calls`. Prompts are rendered by the model's own chat template, token-identical to Hugging Face `apply_chat_template`. With `required` or a named function, the call itself is constrained, so it always parses.
+- **Voice assistant in under 0.3 s.** Speech-to-text, the chat model and native Metal text-to-speech (Supertonic 3, 48× real time) in one WebSocket. The first audio arrives 290 ms after the question ends on a 9B model, with barge-in.
+- **Bihaba Modular skill cards.** LoRA cards on one shared base, switched per request with no reload. Fused Metal kernels keep the card overhead at 16% of decode, and best-of-k candidates decode as parallel branches (3.3× faster than one after another).
 - **OpenAI-compatible server and Web Console.** `/v1/chat/completions` (SSE streaming), `/v1/audio/transcriptions`, `/v1/audio/live` and `/v1/audio/assistant` (WebSocket), `/v1/audio/speech` (with streaming), `/v1/models`, `/v1/state/bake`, `/health`, multi-model hot-swap, and a built-in Web UI with live telemetry.
 - **Secure by default.** Binds `127.0.0.1`, Bearer `--api-key`, 16 MB request limit, CORS only with `--cors`, and HTTP baking confined to `--state-dir`.
 
@@ -143,7 +148,7 @@ Not supported yet: GGUF containers, native text-to-speech models (the macOS syst
 
 ## Quick start
 
-**Requirements:** an Apple Silicon Mac (M1–M4), macOS 14+, Xcode Command Line Tools (`xcode-select --install`), and Python 3.9+. `./install.sh` installs the single Python dependency, `tokenizers`.
+**Requirements:** an Apple Silicon Mac (M1–M4), macOS 14+, Xcode Command Line Tools (`xcode-select --install`), and Python 3.9+. `./install.sh` installs the single Python dependency, `tokenizers`. Bihaba Modular packages also use `jinja2` (`pip3 install jinja2`) to render their own chat template; without it they fall back to ChatML and tools are unavailable.
 
 ```zsh
 git clone https://github.com/boybarley/bihaba-serve.git
@@ -260,12 +265,14 @@ bihaba-serve speak "Selamat pagi." --language id -o pagi.wav      # without a se
 
 ### Voice assistant
 `ws://127.0.0.1:8090/v1/audio/assistant` (needs `--asr-model` and `--tts-model`; `?key=` as for `/v1/audio/live`) turns a microphone stream into a spoken conversation. Speech is segmented and transcribed as in `/v1/audio/live`, each final goes to the chat model with the conversation so far, and the reply is cut into sentences while the model is still writing. Each sentence is synthesized and sent as soon as it is complete, so the first words are heard after the first sentence rather than after the whole answer. If the user starts speaking (300 ms or more) while a reply is playing, the reply stops: generation and synthesis are cancelled and the client is told to stop playback. Send `"barge_in": false` without echo cancellation. Messages:
-- `start` (optional): `language`, `voice`, `system`, `model`, `max_tokens`, `speed`, `silence_ms`, `history`.
+- `start` (optional): `language`, `voice`, `system`, `model`, `max_tokens`, `speed`, `silence_ms`, `history`, `warm`.
 - Binary microphone frames (PCM16, 16 kHz).
 - `{"type":"text"}` for typed turns.
 - `stop`.
 
-The server answers with `final`/`partial` (transcript), `reply.start`, `reply.delta` (tokens), `audio` followed by a binary PCM16 frame for each piece of speech, and `reply.done` with timings or `reply.cancelled`. The Web Console has a 🗣 assistant button, and `scripts/cek_asisten_suara.py <file.wav | --teks "…">` measures the delays.
+The server answers with `final`/`partial` (transcript), `reply.start`, `reply.delta` (tokens), `audio` followed by a binary PCM16 frame for each piece of speech, and `reply.done` with timings or `reply.cancelled`.
+
+When a session starts, its system prompt is prefilled into the engine snapshot while the user is still speaking (`"warm": false` turns this off). Measured with `scripts/cek_suara.py --banding 3` on the 9B, the first turn's first token drops from 522 to 160 ms and the first audio from 653 to 290 ms, with the same reply. The Web Console has a 🗣 assistant button, and `scripts/cek_asisten_suara.py <file.wav | --teks "…">` measures the delays.
 
 **Metrics.** `GET /v1/metrics` (needs the API key when one is set) returns JSON:
 - totals, requests in flight, requests per minute, and tokens in and out;
@@ -291,6 +298,30 @@ Every `/v1/*` request is recorded once it finishes, apart from the UI's own poll
 **Slots and memory.** The chat model is always loaded; the speech-to-text model is loaded on first use and released after `--idle-unload-min` minutes idle (default 15; never while a live session is open). Before loading, the server checks the model sizes against `--mem-budget-gb` (default 75% of RAM). `GET /v1/services` shows each slot; `POST /v1/services` with `{"slot":"stt","action":"load"}` or `"unload"` controls it.
 
 Measured on M1 Max with Qwen3-ASR-1.7B (BF16): files run at 16–23× real time with WER 0–0.6% on the test clips (`scripts/cek_asr_api.py`); live, a final arrives 0.6–0.7 s after a pause, and the joined finals have the same WER as the file path (`scripts/cek_asr_live.py`).
+
+### Structured output and function calling
+
+**JSON.** `response_format: {"type": "json_object"}` always returns a valid JSON object. Every model family supports it, and it is checked by `scripts/cek_json.py`:
+```zsh
+curl -s localhost:8090/v1/chat/completions -d '{"messages":[{"role":"user","content":"Capital of Indonesia as JSON"}],
+  "response_format":{"type":"json_object"}}'
+```
+
+**Tools.** Bihaba Modular packages render `tools` with their own chat template. Other models answer a `tools` request with HTTP 400.
+```zsh
+curl -s localhost:8090/v1/chat/completions -d '{"messages":[{"role":"user","content":"Weather in Jakarta?"}],
+  "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object",
+  "properties":{"city":{"type":"string"}},"required":["city"]}}}],
+  "tool_choice":{"type":"function","function":{"name":"get_weather"}}}'
+```
+- **`tool_choice`:**
+  - `auto`: the model decides;
+  - `none`: the tools are not shown to the model;
+  - `required` or a named function: the call is constrained (the name comes from `tools`, the arguments are a JSON object, the closing matches the template), so it always parses.
+- **The answer** carries OpenAI `message.tool_calls` with `finish_reason: "tool_calls"`. With `"stream": true`, text arrives as `content` deltas and each call as one `tool_calls` delta when it is complete.
+- **Assistant messages** with `tool_calls` and `role: "tool"` messages are rendered exactly as Hugging Face `apply_chat_template` renders them; `scripts/cek_tools.py` compares the tokens.
+- **Invalid model output is never guessed.** It comes back as raw text with `bihaba_tool_call_error`.
+- **Not yet supported with tools:** `n > 1` and `json_object`.
 
 ### Bihaba Modular cards (LoRA)
 
@@ -360,6 +391,17 @@ The engines talk to the Python control plane through a single NDJSON stdin/stdou
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.9.1:**
+  - Guaranteed-valid JSON on every model family: Qwythos 9B 97%, Bihaba MoE 94% and Qwen4-35B-A3B 99% of normal decode speed, 5/5 valid (0/5 without the constraint).
+  - Streaming `tool_calls`.
+  - The voice assistant's first audio drops from 653 to 290 ms, because the system prompt is warmed while the user speaks.
+- **v1.9.0:** a complete local assistant stack.
+  - **Voice:** a voice assistant (speech-to-text → LLM → native Metal Supertonic 3 text-to-speech at 48× real time).
+  - **Bihaba Modular cards:** switched per request, 16% overhead with fused kernels.
+  - **Structured output:** function calling token-identical to Hugging Face `apply_chat_template`, constrained tool calls, and `json_object`.
+  - **Best-of-k:** parallel best-of-k, 3.31× faster.
+  - **Restarts:** disk checkpoints and session files: on the 9B, a ±7.8k-token document after a restart takes 5.6 s instead of 25.3 s, and continuing the conversation takes 0.31 s.
+  - **Queue:** a fair queue with voice-first preemption.
 - **v1.8.5:** Qwen4-35B-A3B support (text, long context with the QSA indexer, speculation, image input), ahead of mlx-lm PR #2141 by 64–75% in decode and 13–16% in prefill at 512 and 8k tokens. Speech-to-text with Qwen3-ASR: `/v1/audio/transcriptions`, live WebSocket `/v1/audio/live` and Web Console dictation. Hybrid MoE prefill (Qwen3.6 MoE 719 → 773 tok/s, Qwen4 image prompt 601 → 542 ms) and cheaper 2-row verification on MoE (Qwen4 1.83× → 1.55× a decode step). The speculation claims are corrected with measurements on everyday text. The runtime is now named Bihaba-Metal, and the unused single-file `.taalas2` format is removed.
 - **v1.8.4:** leads mlx-lm in all 20 cells (5 models × decode/prefill × 512 and 8k tokens, no overlapping ranges) and mlx-vlm on image conversations. Pipelined greedy decode in the transformer engine (0.3B +22%, 1.7B +6.6%). Two-stage argmax and top-64 sampling instead of a one-core vocabulary scan (9B decode 57.4 → 58.5). Flash prefill for every chunk, plus a wider head-dim-64 tile (0.3B prefill +31% at 512 and +9% at 8k). Cheaper speculative verification (2-row step 1.93× → 1.55× a decode step). 2048-token prefill chunks for the 9B. Output is identical to v1.8.3 in the test suite.
 - **v1.8.3:** the vision encoder is now faster than mlx-vlm: 448² 180 vs 191 ms, 1024×768 751 vs 811 ms. Its GEMM uses 64×64 tiles with a K step of 16 and 6 KB of threadgroup memory, and is bit-identical to the old kernel. Benchmarks are steadier: decode is the best of 3 runs.
