@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased (1.8.6.dev1)
+## v1.9.0
+bihaba-serve becomes a full local assistant stack: voice in and out (speech-to-text → LLM → native Metal text-to-speech), Bihaba Modular skill cards that can be switched per request, function calling with the model's own chat template, guaranteed-valid JSON and tool calls, and conversations that survive a server restart. All 6 text classes, the vision row and the new voice row pass `scripts/uji_semua.py` with answers identical to the baseline.
+
+| Measured on Apple M1 Max (64 GB) | Result |
+|---|---|
+| Voice assistant, question → first audio (`cek_suara.py`) | 657 ms; WER Indonesian 8%, English 0% |
+| Supertonic 3 TTS, native Metal | 6.41 s of speech in 133 ms (48× real time), identical to ONNX |
+| Bihaba Modular card, runtime vs merged | 16% overhead (41% before fusion), hot swap per request, greedy = golden |
+| Best-of-4 candidates, parallel branches | 1556 → 469 ms (3.31×), bit-identical to sequential |
+| Same 7.8k-token document after a restart (disk checkpoint) | 25.3 s → 5.6 s |
+| Continuing a conversation after a restart (session file) | 5.9 s → 0.31 s (reused 7816 of 7841 tokens) |
+| Pipelined greedy decode, qwen35 engine | +3.9% (9B), +8.1% (Bihaba MoE) |
+| First request after idle (Metal residency) | 460–480 ms → 83 ms |
+| `response_format: json_object` | 5/5 valid at 94% of normal decode speed |
+| Function calling prompt vs HF `apply_chat_template` | 5/5 conversations token-identical |
+
 ### Constrained tool calls: `tool_choice` required / named → always a valid `tool_calls`
 - The rest of the forced `<tool_call>` runs through the JSON lockstep path (transformer engine) with the `ToolCallPrefix` automaton:
   1. the function name must be one of `tools` (required);
