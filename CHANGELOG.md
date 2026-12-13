@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased (1.9.1.dev1)
+## v1.9.1
+Guaranteed-valid JSON now works on every model family, function calling streams like any OpenAI client expects, and the voice assistant starts speaking in under 0.3 s. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline.
+
+| Measured on Apple M1 Max (64 GB) | Result |
+|---|---|
+| Voice assistant, first token of the first turn (`cek_suara.py --banding 3`) | 522 → **160 ms** (−362 ms), same reply in every round |
+| Voice assistant, first audio | 653 → **290 ms** |
+| `json_object` on Qwythos 9B | 5/5 valid at **97%** of normal decode speed (0/5 valid without the constraint) |
+| `json_object` on Bihaba MoE | 5/5 valid at **94%** (0/5 without) |
+| `json_object` on Qwen4-35B-A3B | 5/5 valid at **99%** (0/5 without) |
+| Streaming with tools vs non-streaming, real engine deltas | identical in every case (`cek_tools.py --jalan`) |
+
 ### Constrained decoding on the qwen35 engine (Qwen3.5/3.6 dense and MoE, Qwen4)
 - `generate_lockstep` is now in the qwen35 engine too, as an exact copy of the transformer engine's version: the same protocol (`cand`/`lv` → `allow`/`force`/`stop`), the same sampling, no speculation, no pipe, no checkpoint. The ready line announces `lockstep`, so `response_format: {"type": "json_object"}` (and constrained tool calls, once a model uses a Jinja template) now work on 9B/27B/MoE as well.
 - Requests with images use the normal path; JSON mode still refuses them.
