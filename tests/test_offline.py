@@ -1827,6 +1827,87 @@ class TestTools(unittest.TestCase):
             self.assertEqual(code, 400, body)
 
 
+class _TTok:
+    """Tokenizer tiruan untuk tool call: id → potongan; encode = cocok terpanjang."""
+    V = {0: "<eos>", 1: "<tool_call>", 2: "</tool_call>", 3: "\n", 4: '{"name": "', 5: "get", 6: "_weather",
+         7: '", "arguments": ', 8: "{", 9: "}", 10: '"city"', 11: ": ", 12: '"Bandung"', 13: "3", 14: "Hello",
+         15: "}\n", 16: "calc", 17: '"', 18: ":", 19: "0", 20: " "}
+    eos_ids = [0]
+    template = "jinja"
+
+    def decode(self, ids, **_):
+        return "".join(self.V.get(i, "") for i in ids if i != 0)
+
+    def encode_raw(self, s):
+        out = []
+        while s:
+            i, p = max(((i, p) for i, p in self.V.items() if i and s.startswith(p)), key=lambda x: len(x[1]))
+            out.append(i)
+            s = s[len(p):]
+        return out
+
+
+class TestToolLockstep(unittest.TestCase):
+    """tool_choice required/bernama: sisa <tool_call> di-constrain → selalu tool_call valid, penutup persis template."""
+
+    def test_automaton(self):
+        from bihaba_serve.tools import ToolCallPrefix, parse_tool_calls
+        T = [_WEATHER, {"type": "function", "function": {"name": "calc"}}]
+        a = ToolCallPrefix(["get_weather", "calc"])
+        self.assertTrue(a.feed('get_weather", "arguments": {"city": "A"}}\n</tool_call>') and a.done)
+        for bad in ('rm', 'get_weather", "arguments": [1]', 'calc", "arguments": {}}\n<x', 'calc", "arguments": {}} '):
+            self.assertFalse(ToolCallPrefix(["get_weather", "calc"]).feed(bad), bad)
+        for pre in ("", "g", "get_weather", 'calc", "arg', 'calc", "arguments": ', 'calc", "arguments": {"x": [1, "y',
+                    'calc", "arguments": {}', 'calc", "arguments": {}}\n</tool'):
+            a = ToolCallPrefix(["get_weather", "calc"])
+            self.assertTrue(a.feed(pre), pre)
+            txt = '<tool_call>\n{"name": "' + pre + a.closing()
+            c, calls, e = parse_tool_calls(txt, T)
+            self.assertEqual((e, len(calls)), ([], 1), txt)            # penutup terpendek selalu tool_call valid
+        b = ToolCallPrefix()                                             # nama sudah dipaksa
+        self.assertTrue(b.feed('{"city": "X"}}\n</tool_call>') and b.done)
+        self.assertEqual(ToolCallPrefix().closing(), "{}}\n</tool_call>")
+
+    def _d(self, order):
+        import subprocess
+        d = object.__new__(_RealEngineDaemon)
+        d.proc = subprocess.Popen([sys.executable, "-c", FAKE_LOCKSTEP_ENGINE], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, bufsize=1)
+        d.lock, d.tok, d.can_lockstep, d.enable_thinking = threading.Lock(), _TTok(), True, False
+        d.default_temp, d.default_rep_pen, d.baked_toks, d.max_seq = 0.0, 1.0, 0, 4096
+        orig = d._payload
+
+        def pl(*a, **k):
+            p, e = orig(*a, **k)
+            if p is not None:
+                p["_order"] = order
+            return p, e
+        d._payload = pl
+        self.addCleanup(lambda: (d.proc.kill(), d.proc.wait(), d.proc.stdin.close(), d.proc.stdout.close()))
+        return d
+
+    def _gen(self, d, force, names, max_tokens=60):
+        from bihaba_serve.tools import ToolCallPrefix, parse_tool_calls
+        evs = list(d._stream_json([], matcher=ToolCallPrefix(names), prompt=([11, 12], 0), max_tokens=max_tokens))
+        txt = force + "".join(e.get("delta", "") for e in evs)
+        return txt, evs[-1]["stats"], parse_tool_calls(txt, [_WEATHER, {"type": "function", "function": {"name": "calc"}}])
+
+    def test_required_picks_valid_tokens(self):
+        d = self._d([14, 5, 6, 7, 10, 11, 12, 8, 13, 9, 15, 2, 3, 0])
+        txt, st, (c, calls, e) = self._gen(d, '<tool_call>\n{"name": "', ["get_weather", "calc"])
+        self.assertEqual(txt, '<tool_call>\n{"name": "get_weather", "arguments": {"city": "city"}}\n</tool_call>')
+        self.assertEqual((st["tool_call_valid"], st["finish_reason"], e), (True, "stop", []))
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "city"})       # greedy: kandidat sah tertinggi
+
+    def test_garbage_model_still_valid(self):
+        for order, names in (([14, 13, 0], ["get_weather", "calc"]), ([13, 14, 0], None), ([0], None)):
+            d = self._d(order)
+            force = '<tool_call>\n{"name": "' if names else '<tool_call>\n{"name": "get_weather", "arguments": '
+            txt, st, (c, calls, e) = self._gen(d, force, names, max_tokens=40)
+            self.assertEqual((e, len(calls), st["tool_call_valid"]), ([], 1, True), txt)
+            self.assertTrue(txt.endswith("}\n</tool_call>"), txt)
+
+
 class TestVoiceRegression(unittest.TestCase):
     """cek_suara.py: WER & resample benar; uji_semua punya baris suara (dilewati bila model STT/TTS tidak ada)."""
 

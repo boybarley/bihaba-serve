@@ -117,6 +117,7 @@ def main():
             for title, tools_, choice, msgs_ in [
                 ("auto, 1 tool", [W], "auto", CONVS[1][2]),
                 ("bernama get_weather", [W], {"type": "function", "function": {"name": "get_weather"}}, CONVS[1][2]),
+                ("required, 3 tools", [W, S, C], "required", CONVS[2][2]),
                 ("none (tools tidak dirender)", [W], "none", CONVS[1][2]),
                 ("jawaban akhir setelah tool response", [W], "auto", CONVS[3][2][:3]),
             ]:
@@ -134,7 +135,11 @@ def main():
                         st = ev["stats"]
                 text = "".join(parts)
                 content, calls, errs = parse_tool_calls(text, t_) if t_ else (text, [], [])
-                print(f"\n  ── {title} ({st.get('tokens')} token, {st.get('tps') or 0:.0f} tok/s)")
+                valid = st.get("tool_call_valid")
+                print(f"\n  ── {title} ({st.get('tokens')} token, {st.get('tps') or 0:.0f} tok/s"
+                      + (f", constrained: {'valid' if valid else 'TIDAK valid'}" if valid is not None else "") + ")")
+                if force and valid is not None:
+                    ok &= bool(valid) and len(calls) == 1 and not errs
                 print(f"     teks mentah : {text[:200]!r}")
                 print(f"     tool_calls  : {json.dumps([c['function'] for c in calls], ensure_ascii=False)}"
                       + (f"   ⚠ error: {errs}" if errs else ""))

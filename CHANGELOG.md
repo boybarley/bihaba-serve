@@ -1,6 +1,16 @@
 # Changelog
 
 ## Unreleased (1.8.6.dev1)
+### Constrained tool calls: `tool_choice` required / named → always a valid `tool_calls`
+- The rest of the forced `<tool_call>` runs through the JSON lockstep path (transformer engine) with the `ToolCallPrefix` automaton:
+  1. the function name must be one of `tools` (required);
+  2. the arguments must be a JSON object (`JsonPrefix`);
+  3. the closing is exactly what the template produces (`}\n</tool_call>`).
+- When the budget is nearly exhausted, the shortest closing is forced, so the result always parses as a tool call even with a small, untrained model.
+- `bihaba_stats.tool_call_valid`.
+- `auto` stays free (the model decides whether to call). Engines without lockstep (qwen35) keep the forced prefix without constraint.
+- `cek_tools.py --jalan`: added a `required` case (3 tools); required/named must be valid.
+
 ### Bihaba Modular: chat template Jinja model + function calling (B)
 - **Template fix (Policy B):** modular packages are now rendered with their own model's Jinja chat template (`base/chat_template.jinja`), exactly like HF `apply_chat_template`. Previously every `qwen3` model got the built-in `qwen35` renderer, which appends an empty `<think>\n\n</think>\n\n` block, while the Bihaba template knows nothing about thinking. As a result the server prompt was 4 tokens longer than the golden and than HF.
   - Other models (9B/27B/…) are unchanged.

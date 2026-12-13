@@ -735,7 +735,7 @@ class EngineDaemon:
             res.append({"text": "".join(text[b]), "stats": st})
         return res
 
-    def _stream_json(self, messages: list[dict], **kwargs):
+    def _stream_json(self, messages: list[dict], matcher=None, prompt=None, **kwargs):
         """response_format json_object: engine mengirim top-64 kandidat per langkah, automaton JSON (jsonmode) memilih
         yang sah ({"allow"}), memaksa karakter struktural bila tak ada ({"force"}), dan berhenti saat objek tingkat atas
         tertutup. Sisa anggaran token ≤ panjang penutup → penutup dipaksa, jadi hasilnya JSON valid selama max_tokens
@@ -747,7 +747,10 @@ class EngineDaemon:
         if collect_image_refs(messages):
             yield {"error": "response_format JSON belum didukung untuk pesan bergambar"}
             return
-        prompt_ids, prefix_len = self.tok.format_chat_with_prefix(messages, enable_thinking=self.enable_thinking)
+        if prompt is None:
+            prompt_ids, prefix_len = self.tok.format_chat_with_prefix(messages, enable_thinking=self.enable_thinking)
+        else:                                          # tools: prompt (+ awalan <tool_call> paksa) dari stream_tokens
+            prompt_ids, prefix_len = prompt
         payload, err = self._payload(prompt_ids, prefix_len, kwargs.get("max_tokens", 512), kwargs.get("temperature"),
                                      kwargs.get("top_p"), kwargs.get("top_k"), kwargs.get("min_p"), 1.0,
                                      kwargs.get("seed"), cards=kwargs.get("cards"))
@@ -756,7 +759,8 @@ class EngineDaemon:
             return
         payload["lockstep"] = True
         mt = int(payload["max_tokens"])
-        js, dec, n_tok = JsonPrefix(), StreamDecoder(self.tok), 0
+        js, dec, n_tok = (matcher or JsonPrefix()), StreamDecoder(self.tok), 0
+        whole = getattr(js, "whole", False)            # tools: paksa token pertama dari SELURUH penutup (tag spesial)
         piece_cache: dict[int, str] = getattr(self, "_piece_cache", None) or {}
         self._piece_cache = piece_cache
         eos = set(self.tok.eos_ids)
@@ -790,7 +794,7 @@ class EngineDaemon:
                     else:
                         close = js.closing()
                         if mt - n_tok <= len(close) + 1:          # anggaran hampir habis → tutup dokumen
-                            reply = {"force": tok_id(close[0])}
+                            reply = {"force": tok_id(close if whole else close[0])}
                         else:
                             allow = []
                             for i, t in enumerate(obj["cand"]):
@@ -816,7 +820,7 @@ class EngineDaemon:
                     if tail:
                         yield {"delta": tail}
                     obj["finish_reason"] = "stop" if js.done else "length"
-                    obj["json_valid"] = js.done
+                    obj["tool_call_valid" if matcher is not None else "json_valid"] = js.done
                     obj["prompt_tokens"] = int(obj.get("prompt_toks", len(prompt_ids)))
                     yield {"done": True, "stats": obj}
                     return
@@ -860,6 +864,14 @@ class EngineDaemon:
             if force:                                      # tool_choice wajib/bernama: awal <tool_call> dipaksakan
                 prompt_ids = prompt_ids + self.tok.encode_raw(force)
                 yield {"delta": force}
+                if getattr(self, "can_lockstep", False) and not images and tools:
+                    # sisa tool call di-constrain (nama ∈ tools, argumen objek JSON, penutup persis template)
+                    from .tools import ToolCallPrefix
+                    names = None if force.endswith('"arguments": ') else [t["function"]["name"] for t in tools]
+                    kwargs.pop("fork", None); kwargs.pop("stop", None)
+                    yield from self._stream_json(messages, matcher=ToolCallPrefix(names),
+                                                 prompt=(prompt_ids, prefix_len), **kwargs)
+                    return
         ck = None
         if not hit and not images and chatml and getattr(getattr(self, "info", None), "engine", None) == "qwen35":
             if getattr(self, "_asst_hdr", None) is None:
