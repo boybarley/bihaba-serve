@@ -1910,6 +1910,32 @@ class _TTok:
         return out
 
 
+FAKE_TOOL_ENGINE = r"""
+import sys, json
+k = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("lockstep"):
+        cand = (req["_order"] * 64)[:64]
+        n = 0
+        while n < req["max_tokens"]:
+            print(json.dumps({"cand": cand, "lv": [0.0] * 64}), flush=True)
+            r = json.loads(sys.stdin.readline())
+            if r.get("stop"):
+                break
+            t = r["force"] if "force" in r else cand[r["allow"][0]]
+            print(json.dumps({"tok": t}), flush=True)
+            n += 1
+        print(json.dumps({"done": True, "tokens": n, "forced": 0, "prompt_toks": len(req["prompt_ids"])}), flush=True)
+        continue
+    script = req["_scripts"][min(k, len(req["_scripts"]) - 1)]; k += 1
+    out = script[:req["max_tokens"]]
+    for t in out:
+        print(json.dumps({"tok": t}), flush=True)
+    print(json.dumps({"done": True, "tokens": max(0, len(out) - 1), "prompt_toks": len(req["prompt_ids"])}), flush=True)
+"""
+
+
 class TestToolLockstep(unittest.TestCase):
     """tool_choice required/bernama: sisa <tool_call> di-constrain → selalu tool_call valid, penutup persis template."""
 
@@ -1961,6 +1987,37 @@ class TestToolLockstep(unittest.TestCase):
         self.assertEqual(txt, '<tool_call>\n{"name": "get_weather", "arguments": {"city": "city"}}\n</tool_call>')
         self.assertEqual((st["tool_call_valid"], st["finish_reason"], e), (True, "stop", []))
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "city"})       # greedy: kandidat sah tertinggi
+
+    def test_auto_constrains_spontaneous_call(self):
+        import subprocess
+        from bihaba_serve.tools import ToolStream, parse_tool_calls
+        d = object.__new__(_RealEngineDaemon)
+        d.proc = subprocess.Popen([sys.executable, "-c", FAKE_TOOL_ENGINE], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, bufsize=1)
+        d.lock, d.tok, d.can_lockstep, d.enable_thinking = threading.Lock(), _TTok(), True, False
+        d.default_temp, d.default_rep_pen, d.baked_toks, d.max_seq, d.can_cancel = 0.0, 1.0, 0, 4096, False
+        self.addCleanup(lambda: (d.proc.kill(), d.proc.wait(), d.proc.stdin.close(), d.proc.stdout.close()))
+        orig = d._payload
+
+        def pl(*a, **k):
+            p, e = orig(*a, **k)
+            if p is not None:
+                # segmen biasa 1: "Hello " lalu <tool_call> lalu sampah; segmen biasa 2 (setelah call): "Hello" + EOS
+                p["_scripts"] = [[14, 20, 1, 13, 13, 13], [14, 0]]
+                p["_order"] = [14, 5, 6, 7, 10, 11, 12, 9, 15, 2, 0]      # lockstep: sebagian besar kandidat tidak sah
+            return p, e
+        d._payload = pl
+        T = [_WEATHER, {"type": "function", "function": {"name": "calc"}}]
+        evs = list(d._stream_tools_auto([11, 12], 0, T, {"max_tokens": 80, "temperature": 0.0}))
+        text = "".join(e.get("delta", "") for e in evs)
+        self.assertEqual(text, 'Hello <tool_call>\n{"name": "get_weather", "arguments": {"city": "city"}}\n</tool_call>Hello')
+        c, calls, e = parse_tool_calls(text, T)
+        self.assertEqual((c, len(calls), e), ("Hello Hello", 1, []))
+        st = evs[-1]["stats"]
+        self.assertEqual((st["tool_segments"], st["prompt_tokens"], st["finish_reason"]), (1, 2, "stop"))
+        ts = ToolStream(T)                                                  # jalur stream server: hasil sama
+        sev = [x for e in evs if "delta" in e for x in ts.feed(e["delta"])] + ts.finish()
+        self.assertEqual(sum("tool_call" in x for x in sev), 1)
 
     def test_garbage_model_still_valid(self):
         for order, names in (([14, 13, 0], ["get_weather", "calc"]), ([13, 14, 0], None), ([0], None)):

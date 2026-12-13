@@ -9,6 +9,9 @@
   6. lepas → alias ditolak; muat lagi → jalan lagi
   7. varian lebur: '@merged' aktif, jawaban dibandingkan dengan runtime (beda kecil di posisi nyaris seri wajar);
      lepas lebur → base kembali identik
+  8. (bank ≥ 2 kartu, rilis 03b) semua kartu resident, ganti per request: A → B → A → base memberi teks A dan base
+     yang sama persis; prefill dan tok/s per mode; komposisi semua kartu α 1 → 200, ditandai EKSPERIMENTAL, deterministik;
+     melepas satu kartu tidak mengubah jawaban kartu lain
 
 Jalankan tanpa server lain di port yang sama:  python3 scripts/cek_kartu_api.py [--modular <folder>]
 """
@@ -121,6 +124,30 @@ def main():
         st, _ = call("POST", "/v1/cards/unmerge", {})
         _, b4 = chat(X)
         check("lepas lebur → base identik", st == 200 and txt(b4) == txt(b1))
+        names = sorted(cards)
+        if len(names) >= 2:
+            print(f"  ── {len(names)} kartu resident: {', '.join(names)}")
+            seq = [None] + names + [names[0], None]          # base → A → B (…) → A → base
+            got = {}
+            for nm in seq:
+                st, js = chat(X, {nm: 1} if nm else None)
+                bs = js.get("bihaba_stats", {}) if st == 200 else {}
+                label = nm or "base"
+                got.setdefault(label, []).append(txt(js) if st == 200 else None)
+                print(f"    • {label:12} HTTP {st}, prefill {bs.get('prefill_ms', 0):.1f} ms, decode {bs.get('tps', 0):.0f} tok/s")
+            check("ganti kartu per request tanpa reload: teks tiap mode identik saat diulang",
+                  all(len(set(v)) == 1 and v[0] is not None for v in got.values()))
+            check("tiap kartu mengubah jawaban base", all(got[n][0] != got["base"][0] for n in names))
+            comp = {n: 1 for n in names}
+            st, c1 = chat(X, comp)
+            _, c2 = chat(X, comp)
+            good = st == 200 and c1["bihaba_stats"].get("cards_experimental") is True and txt(c1) == txt(c2)
+            check("komposisi semua kartu α 1 (EKSPERIMENTAL): 200, ditandai, deterministik", good,
+                  f"{c1.get('bihaba_stats', {}).get('tps', 0):.0f} tok/s" if st == 200 else f"HTTP {st}")
+            st, _ = call("DELETE", f"/v1/cards/{names[1]}")
+            _, a2 = chat(X, {names[0]: 1})
+            check(f"lepas {names[1]} → jawaban {names[0]} tetap", st == 200 and txt(a2) == got[names[0]][0])
+            call("POST", "/v1/cards/load", {"name": names[1]})
     finally:
         srv.terminate()
         try:

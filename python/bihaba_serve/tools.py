@@ -77,6 +77,7 @@ def parse_tool_calls(text: str, tools) -> tuple[str | None, list[dict], list[str
     return (content or None), calls, []
 
 
+CALL_LEAD = '\n{"name": "'
 ARGS_SEP = '", "arguments": '
 CALL_END = "}\n</tool_call>"
 
@@ -85,16 +86,17 @@ class ToolCallPrefix:
     """Automaton for the rest of a forced <tool_call> (same interface as jsonmode.JsonPrefix, for the lockstep path):
     [function name from `names` + '", "arguments": '] → JSON object arguments (JsonPrefix) → '}\\n</tool_call>'.
     Exactly the way the template renders an assistant tool call, so the result always parses as a valid tool_call."""
-    __slots__ = ("names", "buf", "js", "tail", "whole")
+    __slots__ = ("names", "buf", "js", "tail", "whole", "lead")
 
-    def __init__(self, names=None):
+    def __init__(self, names=None, lead: str = ""):
         from .jsonmode import JsonPrefix
         self.names = [n + ARGS_SEP for n in names] if names else None   # None = name already forced
         self.buf, self.js, self.tail, self.whole = "", JsonPrefix(), None, True
+        self.lead = lead                               # tool_choice auto: '\n{"name": "' right after <tool_call>
 
     def clone(self) -> "ToolCallPrefix":
         c = ToolCallPrefix.__new__(ToolCallPrefix)
-        c.names, c.buf, c.js, c.tail, c.whole = self.names, self.buf, self.js.clone(), self.tail, True
+        c.names, c.buf, c.js, c.tail, c.whole, c.lead = self.names, self.buf, self.js.clone(), self.tail, True, self.lead
         return c
 
     @property
@@ -102,6 +104,11 @@ class ToolCallPrefix:
         return self.tail == CALL_END
 
     def feed_char(self, ch: str) -> bool:
+        if self.lead:                                  # phase 0: fixed opening, exactly as the template
+            if ch != self.lead[0]:
+                return False
+            self.lead = self.lead[1:]
+            return True
         if self.names is not None:                     # phase 1: function name
             b = self.buf + ch
             if not any(n.startswith(b) for n in self.names):
@@ -124,6 +131,10 @@ class ToolCallPrefix:
         return all(self.feed_char(ch) for ch in text)
 
     def closing(self) -> str:
+        if self.lead:
+            c = self.clone()
+            c.lead = ""
+            return self.lead + c.closing()
         if self.names is not None:
             n = next(n for n in sorted(self.names, key=len) if n.startswith(self.buf))
             return n[len(self.buf):] + "{}" + CALL_END
@@ -132,7 +143,7 @@ class ToolCallPrefix:
         return CALL_END[len(self.tail):]
 
     def force_char(self) -> str:
-        if self.names is not None or self.tail is not None:
+        if self.lead or self.names is not None or self.tail is not None:
             return self.closing()                      # deterministic: shortest completion (lockstep takes its 1st token)
         if self.js.done:
             return CALL_END

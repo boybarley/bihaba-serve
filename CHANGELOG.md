@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased (1.9.2.dev1)
+### `tool_choice: auto`: a tool call the model starts is always valid
+- Text still uses normal decoding, with speculation. When the model writes `<tool_call>` (an internal stop sequence), the call continues on the lockstep path:
+  1. the opening is exactly `\n{"name": "`;
+  2. the name comes from `tools`;
+  3. the arguments are a JSON object;
+  4. the closing is exactly what the template produces.
+- After the tag closes, normal decoding resumes, so parallel calls and the text that follows still appear.
+- Each segment is a new engine request with the prompt plus everything already generated, so the engine reuses the KV of the shared prefix. Stats carry `tool_segments`; at most 8 calls.
+- Only active with `tools` on an engine with lockstep. `StopFilter` now records which stop sequence matched (`stop_hit` in the done event); nothing else on the shared path changes.
+- `cek_kartu_api.py`: with two or more cards in the bank (release 03b):
+  - per-request switching base → A → B → A → base, where every mode's text must be identical when repeated, with prefill and tok/s per mode;
+  - composition of all cards (EXPERIMENTAL, deterministic);
+  - unloading one card does not change another card's answer.
+- `cek_tools.py --jalan`: `auto` case with 3 tools; every call the model starts must be valid.
+
 ## v1.9.1
 Guaranteed-valid JSON now works on every model family, function calling streams like any OpenAI client expects, and the voice assistant starts speaking in under 0.3 s. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline.
 

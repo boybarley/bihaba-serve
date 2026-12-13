@@ -128,6 +128,7 @@ class StopFilter:
     def __init__(self, stops: list[str]):
         self.stops = [s for s in stops if s]
         self.pending = ""
+        self.hit: str | None = None          # stop sequence yang terpicu (tools auto: '<tool_call>' vs stop pengguna)
 
     def feed(self, delta: str) -> tuple[str, bool]:
         """→ (teks aman untuk dikirim, berhenti?)"""
@@ -136,7 +137,9 @@ class StopFilter:
         self.pending += delta
         hits = [i for i in (self.pending.find(s) for s in self.stops) if i != -1]
         if hits:
-            out, self.pending = self.pending[:min(hits)], ""
+            i = min(hits)
+            self.hit = next(s for s in self.stops if self.pending.find(s) == i)
+            out, self.pending = self.pending[:i], ""
             return out, True
         hold = 0
         for s in self.stops:
@@ -507,7 +510,8 @@ class EngineDaemon:
                         obj["finish_reason"] = "stop" if stopped_early or (raw_ids and raw_ids[-1] in self.tok.eos_ids) \
                             else ("length" if len(raw_ids) >= max_total or obj.get("tokens", 0) + 1 >= max_tokens
                                   else "stop")
-                        yield {"done": True, "stats": obj, "raw_ids": raw_ids, "stopped_early": stopped_early}
+                        yield {"done": True, "stats": obj, "raw_ids": raw_ids, "stopped_early": stopped_early,
+                               "stop_hit": stopper.hit}
                         break
             finally:
                 # Klien putus / generator ditutup sebelum engine selesai: buang sisa output sampai baris "done".
@@ -825,6 +829,61 @@ class EngineDaemon:
                     yield {"done": True, "stats": obj}
                     return
 
+    MAX_TOOL_SEGMENTS = 8
+
+    def _stream_tools_auto(self, prompt_ids: list[int], prefix_len: int, tools: list, kwargs: dict):
+        """tool_choice auto: teks memakai decode biasa (spekulasi); begitu model menulis <tool_call>, generasi berhenti di
+        tag itu dan isinya dilanjutkan lewat lockstep (ToolCallPrefix: nama ∈ tools, argumen objek JSON, penutup persis
+        template) → tiap tool call yang dimulai model selalu valid. Setelah tag tertutup, decode biasa lanjut (panggilan
+        paralel / teks sesudahnya). Tiap segmen = request engine baru dengan prompt + semua yang sudah keluar (engine
+        memakai ulang KV awalan yang sama). Statistik akhir: token dijumlah, prompt_tokens = prompt asli."""
+        from .tools import CALL_LEAD, ToolCallPrefix
+        names = [t["function"]["name"] for t in tools]
+        user_stop = [x for x in (kwargs.get("stop") or []) if x]
+        budget = int(kwargs.get("max_tokens", 512) or 512)
+        kw = {k: v for k, v in kwargs.items() if k not in ("stop", "max_tokens", "fork")}
+        ids, used, calls, last = list(prompt_ids), 0, 0, {}
+        while used < budget:
+            text, done = [], {}
+            for ev in self.stream_prompt_ids(ids, prefix_len=prefix_len, max_tokens=budget - used,
+                                             stop=user_stop + ["<tool_call>"], **kw):
+                if "delta" in ev:
+                    text.append(ev["delta"])
+                    yield ev
+                elif "error" in ev:
+                    yield ev
+                    return
+                elif ev.get("done"):
+                    done = ev
+            st = done.get("stats") or {}
+            used += int(st.get("tokens", 0) or 0) + 1
+            last = st
+            if done.get("stop_hit") != "<tool_call>" or calls >= self.MAX_TOOL_SEGMENTS or used >= budget:
+                break
+            yield {"delta": "<tool_call>"}
+            ids = ids + self.tok.encode_raw("".join(text) + "<tool_call>")
+            body, cst = [], {}
+            for ev in self._stream_json([], matcher=ToolCallPrefix(names, lead=CALL_LEAD), prompt=(ids, prefix_len),
+                                        max_tokens=budget - used, **{k: v for k, v in kw.items() if k != "images"}):
+                if "delta" in ev:
+                    body.append(ev["delta"])
+                    yield ev
+                elif "error" in ev:
+                    yield ev
+                    return
+                elif ev.get("done"):
+                    cst = ev.get("stats") or {}
+            used += int(cst.get("tokens", 0) or 0)
+            calls += 1
+            last = cst
+            ids = ids + self.tok.encode_raw("".join(body))
+            if not cst.get("tool_call_valid"):
+                break
+        out = dict(last)
+        out["tokens"], out["prompt_tokens"], out["tool_segments"] = max(0, used - 1), len(prompt_ids), calls
+        out["finish_reason"] = "length" if used >= budget else "stop"
+        yield {"done": True, "stats": out}
+
     def stream_tokens(self, messages: list[dict], **kwargs):
         if kwargs.pop("json_mode", False):              # response_format json_object → jalur constrained
             kwargs.pop("fork", None); kwargs.pop("stop", None)
@@ -872,6 +931,9 @@ class EngineDaemon:
                     yield from self._stream_json(messages, matcher=ToolCallPrefix(names),
                                                  prompt=(prompt_ids, prefix_len), **kwargs)
                     return
+            elif tools and getattr(self, "can_lockstep", False) and not images:
+                yield from self._stream_tools_auto(prompt_ids, prefix_len, tools, kwargs)
+                return
         ck = None
         if not hit and not images and chatml and getattr(getattr(self, "info", None), "engine", None) == "qwen35":
             if getattr(self, "_asst_hdr", None) is None:
