@@ -222,8 +222,11 @@ def main() -> int:
                     ft[warm].append(st_.get("first_token_ms") or 0)
                     replies.add(rep_.strip())
                     llm = st_.get("llm") or {}
+                    new = (llm.get("prompt_tokens") or 0) - (llm.get("reused") or 0)
+                    per = (llm.get("prefill_ms") or 0) / new if new > 0 else 0
                     print(f"    {'hangat' if warm else 'dingin'}: token pertama {st_.get('first_token_ms')} ms, audio pertama "
-                          f"{fa or 0:.0f} ms, prefill {llm.get('prefill_ms')} ms, reused {llm.get('reused')}", flush=True)
+                          f"{fa or 0:.0f} ms, prefill {llm.get('prefill_ms')} ms, reused {llm.get('reused')}, "
+                          f"token baru {new} → {per:.2f} ms/token", flush=True)
             md = {w: sorted(v)[len(v) // 2] for w, v in ft.items()}
             check("pemanasan: token pertama turun ≥ 100 ms (median)", md[False] - md[True] >= 100,
                   f"dingin {md[False]} ms → hangat {md[True]} ms (−{md[False] - md[True]} ms)")

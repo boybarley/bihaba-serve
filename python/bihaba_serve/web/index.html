@@ -439,7 +439,7 @@ const I18N = {
     "best.empty": "Tulis pesan dulu", "best.cand": "JAWABAN {i}", "best.agg": "{v} tok/s gabungan",
     "chip.loop": "loop dihentikan", "chip.loopT": "Jawaban berputar (48 token terakhir hanya ≤4 token berbeda) — dihentikan otomatis",
     "p.resetModel": "Default sampling model {m} dipakai",
-    "p.seed": "seed tetap (hasil bisa diulang)", "p.reset": "Reset default", "p.greedy": "Greedy (paling cepat)",
+    "p.seed": "seed tetap (hasil bisa diulang)", "p.json": "JSON (selalu valid)", "p.jsonT": "Jawaban dipaksa berupa objek JSON yang valid (response_format json_object)", "p.reset": "Reset default", "p.greedy": "Greedy (paling cepat)",
     "p.greedyT": "Temperature 0: output deterministik, spekulasi maksimal",
     "msg.you": "KAU", "msg.edit": "sunting", "msg.copy": "salin", "msg.regen": "ulang", "msg.copied": "Disalin", "msg.codeCopied": "Kode disalin",
     "msg.code": "kode", "msg.think": "penalaran", "msg.thinking": "berpikir…", "msg.img": "gambar", "msg.attach": "lampiran",
@@ -521,7 +521,7 @@ const I18N = {
     "best.empty": "Write a message first", "best.cand": "ANSWER {i}", "best.agg": "{v} tok/s combined",
     "chip.loop": "loop stopped", "chip.loopT": "The answer was looping (last 48 tokens had ≤4 distinct tokens) — stopped automatically",
     "p.resetModel": "Using model {m} sampling defaults",
-    "p.seed": "fixed seed (repeatable output)", "p.reset": "Reset defaults", "p.greedy": "Greedy (fastest)",
+    "p.seed": "fixed seed (repeatable output)", "p.json": "JSON (always valid)", "p.jsonT": "Answers are forced to be a valid JSON object (response_format json_object)", "p.reset": "Reset defaults", "p.greedy": "Greedy (fastest)",
     "p.greedyT": "Temperature 0: deterministic output, maximum speculation",
     "msg.you": "YOU", "msg.edit": "edit", "msg.copy": "copy", "msg.regen": "retry", "msg.copied": "Copied", "msg.codeCopied": "Code copied",
     "msg.code": "code", "msg.think": "reasoning", "msg.thinking": "thinking…", "msg.img": "image", "msg.attach": "attachment",
@@ -748,12 +748,15 @@ function statChips(st, ttft) {
   if (st.model) c.push(`<span class="chip">${esc(st.model)}</span>`);
   return `<div class="meta">${c.join("")}</div>`;
 }
+function prettyJson(s) {   // jawaban mode JSON → blok kode rapi; bukan JSON utuh (mis. terpotong max_tokens) → apa adanya
+  try { return "```json\n" + JSON.stringify(JSON.parse(s), null, 2) + "\n```"; } catch { return s; }
+}
 function botHtml(m, streaming) {
   if (m.error) return `<div class="err">✗ ${esc(m.error)}</div>`;
   const { think, answer, thinking } = splitThink(m.content || "");
   let h = "";
   if (think || thinking) h += `<details class="think"${thinking ? " open" : ""}><summary>${thinking ? t("msg.thinking") : t("msg.think")}</summary><div class="tb">${esc(think)}</div></details>`;
-  h += renderMd(answer);
+  h += renderMd(!streaming && m.json ? prettyJson(answer) : answer);
   if (streaming) h += '<span class="caret"></span>';
   return h;
 }
@@ -806,6 +809,11 @@ function renderParams() {
   box.appendChild(tg);
   $("pSeed").checked = !!params.fixed_seed;
   $("pSeed").onchange = (e) => { params.fixed_seed = e.target.checked; store.set("params", params); };
+  const tj = document.createElement("label"); tj.className = "toggle"; tj.title = t("p.jsonT");
+  tj.innerHTML = `<input type="checkbox" id="pJson"> ${t("p.json")}`;
+  box.appendChild(tj);
+  $("pJson").checked = !!params.json_mode;
+  $("pJson").onchange = (e) => { params.json_mode = e.target.checked; store.set("params", params); };
   const rst = document.createElement("div"); rst.className = "btnrow";
   rst.innerHTML = `<button class="btn" id="pReset">${t("p.reset")}</button><button class="btn" id="pGreedy">${t("p.greedy")}</button>`;
   box.appendChild(rst);
@@ -874,12 +882,14 @@ function chatBody(messages) {
     repetition_penalty: params.repetition_penalty, max_tokens: params.max_tokens,
   };
   if (params.fixed_seed) body.seed = 42;
+  if (params.json_mode) body.response_format = { type: "json_object" };   // server: lockstep, selalu objek JSON valid
   const rc = reqCards(); if (rc) body.cards = rc;
   return body;
 }
 async function generate() {
   const c = current(); if (!c) return;
   const bot = { role: "assistant", content: "" };
+  if (params.json_mode) bot.json = true;
   c.messages.push(bot);
   renderLog();
   const log = $("log"), el = log.lastElementChild, bubble = el.querySelector(".bubble");

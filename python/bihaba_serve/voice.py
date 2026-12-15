@@ -241,7 +241,7 @@ class Assistant:
                         err = ev["error"]
                     elif "stats" in ev:
                         stats["llm"] = {k: ev["stats"].get(k) for k in ("tokens", "decode_tps", "prefill_tps",
-                                                                        "prefill_ms", "reused")
+                                                                        "prefill_ms", "reused", "prompt_tokens")
                                         if k in ev["stats"]}
             finally:
                 gen.close()

@@ -10,6 +10,8 @@
 - After the tag closes, normal decoding resumes, so parallel calls and the text that follows still appear.
 - Each segment is a new engine request with the prompt plus everything already generated, so the engine reuses the KV of the shared prefix. Stats carry `tool_segments`; at most 8 calls.
 - Only active with `tools` on an engine with lockstep. `StopFilter` now records which stop sequence matched (`stop_hit` in the done event); nothing else on the shared path changes.
+- **Web Console: "JSON (always valid)" switch** in the parameter panel. It sends `response_format: {"type": "json_object"}` with chat and best-of-k, and the answer is shown as a formatted `json` code block (raw text when it is not complete JSON, for example cut by `max_tokens`). Off by default and saved with the other parameters.
+- Voice stats now include `prompt_tokens`. `cek_suara.py --banding` reports the new tokens after the snapshot and ms/token, to show whether the remaining first-token time is compute or overhead.
 - `cek_kartu_api.py`: with two or more cards in the bank (release 03b):
   - per-request switching base → A → B → A → base, where every mode's text must be identical when repeated, with prefill and tok/s per mode;
   - composition of all cards (EXPERIMENTAL, deterministic);
