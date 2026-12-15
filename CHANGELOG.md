@@ -12,6 +12,21 @@
 - Only active with `tools` on an engine with lockstep. `StopFilter` now records which stop sequence matched (`stop_hit` in the done event); nothing else on the shared path changes.
 - **Web Console: "JSON (always valid)" switch** in the parameter panel. It sends `response_format: {"type": "json_object"}` with chat and best-of-k, and the answer is shown as a formatted `json` code block (raw text when it is not complete JSON, for example cut by `max_tokens`). Off by default and saved with the other parameters.
 - Voice stats now include `prompt_tokens`. `cek_suara.py --banding` reports the new tokens after the snapshot and ms/token, to show whether the remaining first-token time is compute or overhead.
+- **Measured and closed: short prefill after a prefix** (`scripts/cek_prefill_pendek.py`, Qwythos 9B).
+  - The voice first turn has 22 new tokens after the system snapshot: 153 ms, against about 71 ms at the large-batch rate of 3.24 ms/token.
+  - Restoring the snapshot costs only about 1.5 ms, and one prefill has a fixed cost of 19 ms.
+  - The cost goes up in steps because the prefill GEMM works in 32-row tiles (`(M + 31) / 32`):
+
+    | New tokens | Time |
+    |---|---|
+    | 9–32 | 152–164 ms |
+    | 33–64 | 225–229 ms |
+    | 65–96 | 352–364 ms |
+    | 128 | 425 ms |
+
+  - Empty rows in a tile are still computed. At 22 tokens about 10 rows (≈ 32 ms) are wasted; the rest (≈ 50 ms) is outside the GEMM.
+  - **Possible follow-up:** small tiles for the leftover rows, bit-identical. Expected saving 25–35 ms on the voice first turn, and half a tile on average for short chat follow-ups, about 3× more on 27B.
+  - **Not done for now:** the first audio is already 0.29 s, below the natural gap in human conversation. Start from the 27B data if it is picked up later.
 - `cek_kartu_api.py`: with two or more cards in the bank (release 03b):
   - per-request switching base → A → B → A → base, where every mode's text must be identical when repeated, with prefill and tok/s per mode;
   - composition of all cards (EXPERIMENTAL, deterministic);
