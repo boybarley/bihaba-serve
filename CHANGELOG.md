@@ -12,6 +12,12 @@
 - Only active with `tools` on an engine with lockstep. `StopFilter` now records which stop sequence matched (`stop_hit` in the done event); nothing else on the shared path changes.
 - **Web Console: "JSON (always valid)" switch** in the parameter panel. It sends `response_format: {"type": "json_object"}` with chat and best-of-k, and the answer is shown as a formatted `json` code block (raw text when it is not complete JSON, for example cut by `max_tokens`). Off by default and saved with the other parameters.
 - Voice stats now include `prompt_tokens`. `cek_suara.py --banding` reports the new tokens after the snapshot and ms/token, to show whether the remaining first-token time is compute or overhead.
+- **README reorganized for readers and search/AI crawlers, with no number or table removed:**
+  - a short "At a glance" summary of measured results and a contents line near the top;
+  - key features and quick start moved before the benchmark tables;
+  - an OpenAI Python SDK example, an API endpoint table taken from the server routes, and a FAQ;
+  - an updated tagline, and a link to bihaba.id in the introduction.
+- **`CITATION.cff`** (authors, licence, version, keywords) for a "Cite this repository" entry and machine-readable project metadata. Its `version` and `date-released` are updated with each release.
 - **Measured and closed: short prefill after a prefix** (`scripts/cek_prefill_pendek.py`, Qwythos 9B).
   - The voice first turn has 22 new tokens after the system snapshot: 153 ms, against about 71 ms at the large-batch rate of 3.24 ms/token.
   - Restoring the snapshot costs only about 1.5 ms, and one prefill has a fixed cost of 19 ms.

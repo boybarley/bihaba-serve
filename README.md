@@ -4,7 +4,7 @@
 
 **Zero-dependency native Apple Metal LLM inference engine and OpenAI-compatible server for Apple Silicon.**
 
-*Direct `.safetensors` `mmap()` · 256-expert MoE · n-gram speculative decoding · baked GPU prefix states*
+*Direct `.safetensors` `mmap()` · 256-expert MoE · voice assistant under 0.3 s · guaranteed-valid JSON and streaming tool calls*
 
 <p>
   <a href="https://github.com/boybarley/bihaba-serve/releases"><img src="https://img.shields.io/github/v/tag/boybarley/bihaba-serve?label=version&color=111111&style=flat-square" alt="Version"></a>
@@ -18,101 +18,17 @@
 
 ---
 
-**bihaba-serve** is an inference runtime written in Objective-C++ and Apple Metal (the custom **Bihaba-Metal** compute runtime), created by **Boy Barley** from **Bihaba — Team Pasai Aceh**.
+**bihaba-serve** is an inference runtime written in Objective-C++ and Apple Metal (the custom **Bihaba-Metal** compute runtime), created by **Boy Barley** from **[Bihaba — Team Pasai Aceh](https://bihaba.id/)**. Bihaba models are published on [Hugging Face](https://huggingface.co/Bihaba).
 
 It runs quantized **Qwen4 MoE, Qwen3.5 dense and 256-expert MoE (with image input), Qwen3, Qwen2.5 and Llama** models, plus **Qwen3-ASR speech-to-text** (file and live), straight from standard `.safetensors` folders through zero-copy `mmap()`. There is no format conversion, no extra disk copy, and no PyTorch, MLX runtime, FastAPI or Conda: the server is Python's standard library plus `tokenizers`.
 
-## Benchmarks (Apple M1 Max, 64 GB)
+**At a glance** (Apple M1 Max, 64 GB; every number is measured, and the method is linked):
+- **Faster than mlx-lm in all 10 head-to-head cells:** decode +36.7% on a 35B-A3B MoE and +85% on a 0.3B model ([benchmarks](#benchmarks-apple-m1-max-64-gb)).
+- **Voice assistant:** the first audio arrives 290 ms after the spoken question ends, on a 9B model.
+- **Structured output:** `json_object` answers are 5/5 valid at 94–99% of normal decode speed, and tool calls follow the OpenAI API, including streaming.
+- **Regression gate:** every build must reproduce the saved answers exactly across 6 model classes, vision and voice before it ships.
 
-### Head-to-head with mlx-lm 0.32.2
-Measured with [`scripts/banding_mlx.py`](scripts/banding_mlx.py): both engines in the same session, alternating order, 3 rounds, 20 s cooldown. Each run uses a 512-token prompt and 128 decode tokens (`mlx_lm.benchmark -p 512 -g 128`). Values are medians in tok/s, with the min–max range.
-
-| Model | Metric | bihaba v1.8.4 | mlx-lm 0.32.2 | Difference |
-|---|---|---|---|---|
-| **35B-A3B MoE** (native top-8) | Decode | **97.5** (97.4–97.6) | 71.3 (71.3–71.4) | **+36.7%** |
-| | Prefill | **561** (561–561) | 550 (550–551) | **+2.0%** |
-| **MNN-Pocket-0.3B** (4-bit) | Decode | **513** (507–515) | 277 (277–277) | **+85.3%** |
-| | Prefill | **7034** (7020–7039) | 5890 (5870–5906) | **+19.4%** |
-| **Bihaba-AI-1.7B** (6-bit) | Decode | **163.5** (161.5–163.9) | 133.8 (133.1–134.0) | **+22.2%** |
-| | Prefill | **1489** (1489–1490) | 1313 (1308–1314) | **+13.4%** |
-| **Qwen3.8-27B** (4-bit) | Decode | **19.2** (19.1–19.3) | 18.6 (18.4–18.6) | **+3.2%** |
-| | Prefill | **91** (91–91) | 82.7 (82.5–82.8) | **+10.0%** |
-| **Qwythos-9B** (4-bit, DeltaNet) | Decode | **58.3** (58.2–58.4) | 56.0 (56.0–56.1) | **+4.0%** |
-| | Prefill | **316** (316–316) | 291.8 (291.6–292.0) | **+8.3%** |
-
-bihaba leads all 10 cells, and in every one the ranges do not overlap. Both engines run on the GPU only (checked with `powermetrics`: GPU about 31–36 W, Neural Engine 0 mW during mlx-lm runs), so every difference is kernel work. The 0.3B prefill figure was measured before the head-dim-64 tile landed; the release build measures about 7170 tok/s in the test suite.
-
-### Long context: 8k-token prompt vs mlx-lm 0.32.2
-Measured with `scripts/banding_mlx.py --prompt 8192`. Each run prefills an 8192-token prompt from scratch, then decodes 128 tokens after it (`mlx_lm.benchmark -p 8192 -g 128`). The protocol is the same as above. Values are medians in tok/s, with the min–max range.
-
-| Model | Metric | bihaba v1.8.4 | mlx-lm 0.32.2 | Difference |
-|---|---|---|---|---|
-| **35B-A3B MoE** (native top-8) | Decode @8k | **86.5** (86.5–86.6) | 64.9 (64.6–65.0) | **+33.3%** |
-| | Prefill 8k | **614** (614–614) | 602 (602–602) | **+1.9%** |
-| **MNN-Pocket-0.3B** (4-bit) | Decode @8k | **231.4** (229.7–232.7) | 198.0 (197.8–198.5) | **+16.9%** |
-| | Prefill 8k | **4950** (4938–4965) | 4718 (4710–4722) | **+4.9%** |
-| **Bihaba-AI-1.7B** (6-bit) | Decode @8k | **106.9** (106.8–107.0) | 99.5 (99.3–99.7) | **+7.4%** |
-| | Prefill 8k | **1147** (1146–1147) | 1111 (1111–1111) | **+3.3%** |
-| **Qwen3.8-27B** (4-bit) | Decode @8k | **17.9** (17.9–17.9) | 17.6 (17.6–17.6) | **+1.8%** |
-| | Prefill 8k | **88** (88–88) | 84.1 (84.0–84.1) | **+4.7%** |
-| **Qwythos-9B** (4-bit, DeltaNet) | Decode @8k | **54.6** (54.5–54.6) | 53.5 (53.4–53.7) | **+2.1%** |
-| | Prefill 8k | **308** (308–308) | 297.1 (296.8–297.1) | **+3.7%** |
-
-bihaba leads all 10 cells here too, with no overlapping ranges. At the start of v1.8.2 development this comparison was mostly a loss: prefill was behind on all four models then measured (1.7B by 67%, MoE by 23%) and decode was behind or tied.
-
-### Qwen4-35B-A3B vs mlx-lm (PR #2141)
-Qwen4 is a new architecture: 4-stream hyper-connections around every layer, per-layer n-gram embeddings (PLE), sigmoid-gated DeltaNet, and a QSA sparse-attention indexer that picks 512 key blocks per query once the context passes 2048 tokens. mlx-lm supports it through the experimental PR #2141, which is the reference here. Measured with `scripts/banding_mlx.py --mlx-python <env with the PR>` on the 1.8.5 development build, with the same protocol as above (3 rounds, alternating order, 20 s cooldown). Values are medians in tok/s, with the min–max range.
-
-| Context | Metric | bihaba 1.8.5-dev | mlx-lm PR #2141 | Difference |
-|---|---|---|---|---|
-| 512 tokens | Decode | **73.7** (73.5–73.7) | 42.1 (42.1–42.2) | **+74.9%** |
-| | Prefill | **529** (527–534) | 458 (455–460) | **+15.5%** |
-| 8192 tokens | Decode @8k | **62.1** (61.9–62.1) | 38.0 (37.9–38.0) | **+63.6%** |
-| | Prefill 8k | **587** (586–588) | 520 (520–520) | **+12.9%** |
-
-Correctness is checked against mlx-lm in float32, not bf16: mlx-lm's own bf16 output drifts from float32 after about 8 tokens. Speculative decoding reaches 159–162 tok/s on the synthetic `bench` prompt; on everyday text it is about 1.0× (see the footnote below).
-
-With an image (448×448 test image, 196 image tokens, 229-token prompt, warm runs; mlx-lm bf16 measured with `scripts/acuan_vision_q4.py --bench`, 3 trials):
-
-| Metric | bihaba 1.8.5-dev | mlx-lm PR #2141 | Difference |
-|---|---|---|---|
-| Time to first token (encoder + prefill) | **≈724 ms** | ≈861 ms | **−16%** |
-| Prompt prefill | **542 ms** | 684 ms | **−21%** |
-| Vision encoder | 180–184 ms | **175–177 ms** | +3–5% (behind) |
-| Decode | **67–71 tok/s** | 35.7 tok/s | **+88–99%** |
-
-The vision encoder is the one figure where mlx-lm is still ahead, by a few milliseconds. The image path is checked end to end: encoder cosine similarity 0.99997 against mlx-lm float32, greedy output identical for 48/48 tokens, and with the image followed by about 3000 tokens of text (3259 tokens, so the QSA indexer has to select the image blocks through multimodal RoPE positions) 46/48 tokens equal mlx-lm float32's argmax. The two that differ are mlx-lm's own second choice, within 0.25 logit.
-
-### Vision: head-to-head with mlx-vlm
-Qwythos-9B with an image, measured with [`scripts/banding_vision.py`](scripts/banding_vision.py): the same image and question in both engines, on the v1.8.4 release build (one round; earlier rounds during development agree within 1 tok/s and a few ms).
-
-| Image (patches) | Metric | bihaba v1.8.4 | mlx-vlm | Difference |
-|---|---|---|---|---|
-| 1024×768 (3072) | Time to first token | **3260 ms** | 3685 ms | **−11.5%** |
-| | Vision encoder | **746 ms** | 794 ms | **−6.0%** |
-| | Decode | **56 tok/s** | 55 tok/s | **+1.8%** |
-| 448×448 (784) | Time to first token | **926 ms** | 1320 ms | **−29.8%** |
-| | Vision encoder | **179 ms** | 191 ms | **−6.3%** |
-| | Decode | **58 tok/s** | 56 tok/s | **+3.6%** |
-
-bihaba now leads on all three: time to first token (encoder plus prompt prefill, which is what a user waits for), the vision encoder alone, and decode in an image conversation, which goes through the full server path. The encoder's image embedding matches mlx-vlm with cosine similarity 0.99994, and the test suite checks it on every build.
-
-### Full test suite (`scripts/uji_semua.py`)
-Every build is gated by this suite: greedy output, prefill correctness and chat answers must match the saved baseline, and no speed number may drop by more than 5%.
-
-| Class | Model | Decode | Prefill (512 tok) | Speculative k=7¹ |
-|---|---|---|---|---|
-| Transformer, small | MNN-Pocket-0.3B (4-bit) | 516 | 7173 | 1283 |
-| Transformer, medium | Bihaba-AI-1.7B (6-bit) | 163 | 1491 | 471 |
-| Qwen3.5 dense | Qwythos-9B (4-bit) | 58 | 316 | 139 |
-| Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`) | 111 | 773 | 246 |
-| Qwen3.5 dense, large | Qwen3.8-27B (4-bit) | 19 | 91 | 44 |
-| Qwen4 MoE | Qwen4-35B-A3B (4-bit) | 74 | 526 | 162 |
-| Vision | Qwythos-9B + test image | 58 | ViT 177 ms | – |
-
-¹ `bench` uses a synthetic repeating prompt, the best case for n-gram drafting. On everyday single replies, measured with [`scripts/spek_nyata.py`](scripts/spek_nyata.py) (prose, chat, code, rewriting a given text, JSON extraction, a two-turn code revision; 256 tokens each), the gain is small: median 1.00× on Qwen4 and 1.02× on 9B, at most 1.09×. It helps most when the reply copies from the context (rewriting reaches 1.45 tokens per step on 9B). Every accepted token is the greedy choice of the verification step, but the verification kernels are not bit-identical to the decode kernels, so at near-ties the text can branch from plain greedy: 5 of 12 replies did, always to a token in the top 3, with logit gaps of 0.000–0.41 (two were exact ties).
-
-Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in the [CHANGELOG](CHANGELOG.md#historical-benchmarks-v11v15-era-apple-m1-max-64-gb).
+**Contents:** [Key features](#key-features) · [Quick start](#quick-start) · [API endpoints](#api-endpoints) · [Usage](#usage) · [Supported models](#supported-models) · [Benchmarks](#benchmarks-apple-m1-max-64-gb) · [Architecture](#architecture) · [FAQ](#faq) · [Release history](#release-history)
 
 ## Key features
 
@@ -132,19 +48,6 @@ Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in th
 - **Bihaba Modular skill cards.** LoRA cards on one shared base, switched per request with no reload. Fused Metal kernels keep the card overhead at 16% of decode, and best-of-k candidates decode as parallel branches (3.3× faster than one after another).
 - **OpenAI-compatible server and Web Console.** `/v1/chat/completions` (SSE streaming), `/v1/audio/transcriptions`, `/v1/audio/live` and `/v1/audio/assistant` (WebSocket), `/v1/audio/speech` (with streaming), `/v1/models`, `/v1/state/bake`, `/health`, multi-model hot-swap, and a built-in Web UI with live telemetry.
 - **Secure by default.** Binds `127.0.0.1`, Bearer `--api-key`, 16 MB request limit, CORS only with `--cors`, and HTTP baking confined to `--state-dir`.
-
-## Supported models
-
-| Engine | Architectures | Example models | Quantization |
-|---|---|---|---|
-| `engines/qwen35/` | `qwen3_5`, `qwen3_5_moe` (DeltaNet + full attention `hd=256`, partial RoPE / YaRN); `qwen4_moe` (4-stream hyper-connections, n-gram PLE, QSA sparse-attention indexer) | Qwen3.5 0.8B, 9B, 27B, 35B-A3B MoE; Qwen3.6 / 3.8 MLX fine-tunes; Qwen4-35B-A3B | MLX affine `.safetensors`: 2/3/4/8-bit, `gs=32/64`, BF16/FP16 |
-| `engines/transformer/` | `qwen2`, `qwen3`, `llama`, `mistral` | Qwen2.5 0.5B/1.5B, Qwen3 1.7B, Llama-3.2 1B, MNN-Pocket 0.3B | MLX affine `.safetensors`: 2/3/4/6/8-bit, `gs=32/64`, BF16/FP16 |
-
-Vision: Qwen3.5 and Qwen4 models that ship a `vision_config` and vision tower weights (tested on Qwythos-9B, Qwen3.8-27B, the 35B-A3B MoE and Qwen4-35B-A3B). Single images are supported; video input and remote `http(s)` image URLs are not.
-
-Speech-to-text: Qwen3-ASR (`qwen3_asr`) in the transformer engine, tested with the official BF16 `Qwen/Qwen3-ASR-1.7B` checkpoint (the mlx-community 8-bit one repeats itself on long Indonesian audio). It needs a `tokenizer.json`; the server prints the one-line command to create it if it is missing.
-
-Not supported yet: GGUF containers, native text-to-speech models (the macOS system voices work through `--tts-model system`), image generation.
 
 ## Quick start
 
@@ -166,6 +69,50 @@ Start the server with the Web Console, then open `http://127.0.0.1:8090/`:
 bihaba-serve align ~/models/Bihaba-bagus-pakai          # optional, once: zero-copy mmap (copy + atomic rename)
 bihaba-serve serve --models-dir ~/models --model ~/models/Bihaba-bagus-pakai --top-k 4 --port 8090
 ```
+
+### Use it from the OpenAI SDK
+Any OpenAI client works by pointing `base_url` at the server. The API key can be any string, unless the server was started with `--api-key`.
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8090/v1", api_key="local")
+model = client.models.list().data[0].id
+
+stream = client.chat.completions.create(
+    model=model, stream=True,
+    messages=[{"role": "user", "content": "Explain unified memory on Apple Silicon in two sentences."}],
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="", flush=True)
+
+# Always a valid JSON object (constrained decoding)
+r = client.chat.completions.create(
+    model=model, response_format={"type": "json_object"},
+    messages=[{"role": "user", "content": "Three Indonesian cities with their provinces, as JSON."}],
+)
+print(r.choices[0].message.content)
+```
+
+## API endpoints
+
+All endpoints are served by one process (default `http://127.0.0.1:8090`). With `--api-key`, send `Authorization: Bearer <key>`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/v1/chat/completions` | Chat (OpenAI-compatible). Supports SSE streaming, images, `n` (best-of-k), `response_format: json_object`, `tools` / `tool_choice`, and `cards` |
+| `GET` | `/v1/models` | Available models and aliases, with `vision` flags |
+| `POST` | `/v1/audio/transcriptions` | Speech-to-text from a file (OpenAI-compatible) |
+| `POST` | `/v1/audio/speech` | Text-to-speech (WAV or PCM, optionally streamed) |
+| `GET` | `/v1/audio/voices` | Text-to-speech voices |
+| `WS` | `/v1/audio/live` | Live speech-to-text with partials |
+| `WS` | `/v1/audio/assistant` | Voice assistant: speech in, speech out, with barge-in |
+| `GET` / `POST` | `/v1/cards`, `/v1/cards/load`, `/unload`, `/merge`, `/unmerge` | Bihaba Modular skill cards (changing them over the network needs the API key) |
+| `DELETE` | `/v1/cards/{name}` | Unload a card |
+| `POST` | `/v1/state/bake`, `/v1/state/clear` | Bake a system prompt into a GPU snapshot, or clear it |
+| `GET` / `POST` | `/v1/services` | Chat, speech-to-text and text-to-speech slots: status, load and unload |
+| `GET` | `/v1/metrics` | Latency p50/p95, TTFT, tok/s, recent requests |
+| `GET` | `/health` | Status, active model and variant |
+| `GET` | `/` | Web Console |
 
 ## Usage
 
@@ -357,6 +304,111 @@ curl localhost:8090/v1/chat/completions -d '{"cards":{"coding":0.7},"messages":[
 
 **Speed** (M1 Max, 0.36B base, decode): base 364 tok/s; one runtime card 302 tok/s (17.5% overhead with the fused kernels); merged variant 366 tok/s. Checks: `scripts/cek_kartu.py` (golden) and `scripts/cek_kartu_api.py` (API).
 
+## Supported models
+
+| Engine | Architectures | Example models | Quantization |
+|---|---|---|---|
+| `engines/qwen35/` | `qwen3_5`, `qwen3_5_moe` (DeltaNet + full attention `hd=256`, partial RoPE / YaRN); `qwen4_moe` (4-stream hyper-connections, n-gram PLE, QSA sparse-attention indexer) | Qwen3.5 0.8B, 9B, 27B, 35B-A3B MoE; Qwen3.6 / 3.8 MLX fine-tunes; Qwen4-35B-A3B | MLX affine `.safetensors`: 2/3/4/8-bit, `gs=32/64`, BF16/FP16 |
+| `engines/transformer/` | `qwen2`, `qwen3`, `llama`, `mistral` | Qwen2.5 0.5B/1.5B, Qwen3 1.7B, Llama-3.2 1B, MNN-Pocket 0.3B | MLX affine `.safetensors`: 2/3/4/6/8-bit, `gs=32/64`, BF16/FP16 |
+
+Vision: Qwen3.5 and Qwen4 models that ship a `vision_config` and vision tower weights (tested on Qwythos-9B, Qwen3.8-27B, the 35B-A3B MoE and Qwen4-35B-A3B). Single images are supported; video input and remote `http(s)` image URLs are not.
+
+Speech-to-text: Qwen3-ASR (`qwen3_asr`) in the transformer engine, tested with the official BF16 `Qwen/Qwen3-ASR-1.7B` checkpoint (the mlx-community 8-bit one repeats itself on long Indonesian audio). It needs a `tokenizer.json`; the server prints the one-line command to create it if it is missing.
+
+Not supported yet: GGUF containers, native text-to-speech models (the macOS system voices work through `--tts-model system`), image generation.
+
+## Benchmarks (Apple M1 Max, 64 GB)
+
+### Head-to-head with mlx-lm 0.32.2
+Measured with [`scripts/banding_mlx.py`](scripts/banding_mlx.py): both engines in the same session, alternating order, 3 rounds, 20 s cooldown. Each run uses a 512-token prompt and 128 decode tokens (`mlx_lm.benchmark -p 512 -g 128`). Values are medians in tok/s, with the min–max range.
+
+| Model | Metric | bihaba v1.8.4 | mlx-lm 0.32.2 | Difference |
+|---|---|---|---|---|
+| **35B-A3B MoE** (native top-8) | Decode | **97.5** (97.4–97.6) | 71.3 (71.3–71.4) | **+36.7%** |
+| | Prefill | **561** (561–561) | 550 (550–551) | **+2.0%** |
+| **MNN-Pocket-0.3B** (4-bit) | Decode | **513** (507–515) | 277 (277–277) | **+85.3%** |
+| | Prefill | **7034** (7020–7039) | 5890 (5870–5906) | **+19.4%** |
+| **Bihaba-AI-1.7B** (6-bit) | Decode | **163.5** (161.5–163.9) | 133.8 (133.1–134.0) | **+22.2%** |
+| | Prefill | **1489** (1489–1490) | 1313 (1308–1314) | **+13.4%** |
+| **Qwen3.8-27B** (4-bit) | Decode | **19.2** (19.1–19.3) | 18.6 (18.4–18.6) | **+3.2%** |
+| | Prefill | **91** (91–91) | 82.7 (82.5–82.8) | **+10.0%** |
+| **Qwythos-9B** (4-bit, DeltaNet) | Decode | **58.3** (58.2–58.4) | 56.0 (56.0–56.1) | **+4.0%** |
+| | Prefill | **316** (316–316) | 291.8 (291.6–292.0) | **+8.3%** |
+
+bihaba leads all 10 cells, and in every one the ranges do not overlap. Both engines run on the GPU only (checked with `powermetrics`: GPU about 31–36 W, Neural Engine 0 mW during mlx-lm runs), so every difference is kernel work. The 0.3B prefill figure was measured before the head-dim-64 tile landed; the release build measures about 7170 tok/s in the test suite.
+
+### Long context: 8k-token prompt vs mlx-lm 0.32.2
+Measured with `scripts/banding_mlx.py --prompt 8192`. Each run prefills an 8192-token prompt from scratch, then decodes 128 tokens after it (`mlx_lm.benchmark -p 8192 -g 128`). The protocol is the same as above. Values are medians in tok/s, with the min–max range.
+
+| Model | Metric | bihaba v1.8.4 | mlx-lm 0.32.2 | Difference |
+|---|---|---|---|---|
+| **35B-A3B MoE** (native top-8) | Decode @8k | **86.5** (86.5–86.6) | 64.9 (64.6–65.0) | **+33.3%** |
+| | Prefill 8k | **614** (614–614) | 602 (602–602) | **+1.9%** |
+| **MNN-Pocket-0.3B** (4-bit) | Decode @8k | **231.4** (229.7–232.7) | 198.0 (197.8–198.5) | **+16.9%** |
+| | Prefill 8k | **4950** (4938–4965) | 4718 (4710–4722) | **+4.9%** |
+| **Bihaba-AI-1.7B** (6-bit) | Decode @8k | **106.9** (106.8–107.0) | 99.5 (99.3–99.7) | **+7.4%** |
+| | Prefill 8k | **1147** (1146–1147) | 1111 (1111–1111) | **+3.3%** |
+| **Qwen3.8-27B** (4-bit) | Decode @8k | **17.9** (17.9–17.9) | 17.6 (17.6–17.6) | **+1.8%** |
+| | Prefill 8k | **88** (88–88) | 84.1 (84.0–84.1) | **+4.7%** |
+| **Qwythos-9B** (4-bit, DeltaNet) | Decode @8k | **54.6** (54.5–54.6) | 53.5 (53.4–53.7) | **+2.1%** |
+| | Prefill 8k | **308** (308–308) | 297.1 (296.8–297.1) | **+3.7%** |
+
+bihaba leads all 10 cells here too, with no overlapping ranges. At the start of v1.8.2 development this comparison was mostly a loss: prefill was behind on all four models then measured (1.7B by 67%, MoE by 23%) and decode was behind or tied.
+
+### Qwen4-35B-A3B vs mlx-lm (PR #2141)
+Qwen4 is a new architecture: 4-stream hyper-connections around every layer, per-layer n-gram embeddings (PLE), sigmoid-gated DeltaNet, and a QSA sparse-attention indexer that picks 512 key blocks per query once the context passes 2048 tokens. mlx-lm supports it through the experimental PR #2141, which is the reference here. Measured with `scripts/banding_mlx.py --mlx-python <env with the PR>` on the 1.8.5 development build, with the same protocol as above (3 rounds, alternating order, 20 s cooldown). Values are medians in tok/s, with the min–max range.
+
+| Context | Metric | bihaba 1.8.5-dev | mlx-lm PR #2141 | Difference |
+|---|---|---|---|---|
+| 512 tokens | Decode | **73.7** (73.5–73.7) | 42.1 (42.1–42.2) | **+74.9%** |
+| | Prefill | **529** (527–534) | 458 (455–460) | **+15.5%** |
+| 8192 tokens | Decode @8k | **62.1** (61.9–62.1) | 38.0 (37.9–38.0) | **+63.6%** |
+| | Prefill 8k | **587** (586–588) | 520 (520–520) | **+12.9%** |
+
+Correctness is checked against mlx-lm in float32, not bf16: mlx-lm's own bf16 output drifts from float32 after about 8 tokens. Speculative decoding reaches 159–162 tok/s on the synthetic `bench` prompt; on everyday text it is about 1.0× (see the footnote below).
+
+With an image (448×448 test image, 196 image tokens, 229-token prompt, warm runs; mlx-lm bf16 measured with `scripts/acuan_vision_q4.py --bench`, 3 trials):
+
+| Metric | bihaba 1.8.5-dev | mlx-lm PR #2141 | Difference |
+|---|---|---|---|
+| Time to first token (encoder + prefill) | **≈724 ms** | ≈861 ms | **−16%** |
+| Prompt prefill | **542 ms** | 684 ms | **−21%** |
+| Vision encoder | 180–184 ms | **175–177 ms** | +3–5% (behind) |
+| Decode | **67–71 tok/s** | 35.7 tok/s | **+88–99%** |
+
+The vision encoder is the one figure where mlx-lm is still ahead, by a few milliseconds. The image path is checked end to end: encoder cosine similarity 0.99997 against mlx-lm float32, greedy output identical for 48/48 tokens, and with the image followed by about 3000 tokens of text (3259 tokens, so the QSA indexer has to select the image blocks through multimodal RoPE positions) 46/48 tokens equal mlx-lm float32's argmax. The two that differ are mlx-lm's own second choice, within 0.25 logit.
+
+### Vision: head-to-head with mlx-vlm
+Qwythos-9B with an image, measured with [`scripts/banding_vision.py`](scripts/banding_vision.py): the same image and question in both engines, on the v1.8.4 release build (one round; earlier rounds during development agree within 1 tok/s and a few ms).
+
+| Image (patches) | Metric | bihaba v1.8.4 | mlx-vlm | Difference |
+|---|---|---|---|---|
+| 1024×768 (3072) | Time to first token | **3260 ms** | 3685 ms | **−11.5%** |
+| | Vision encoder | **746 ms** | 794 ms | **−6.0%** |
+| | Decode | **56 tok/s** | 55 tok/s | **+1.8%** |
+| 448×448 (784) | Time to first token | **926 ms** | 1320 ms | **−29.8%** |
+| | Vision encoder | **179 ms** | 191 ms | **−6.3%** |
+| | Decode | **58 tok/s** | 56 tok/s | **+3.6%** |
+
+bihaba now leads on all three: time to first token (encoder plus prompt prefill, which is what a user waits for), the vision encoder alone, and decode in an image conversation, which goes through the full server path. The encoder's image embedding matches mlx-vlm with cosine similarity 0.99994, and the test suite checks it on every build.
+
+### Full test suite (`scripts/uji_semua.py`)
+Every build is gated by this suite: greedy output, prefill correctness and chat answers must match the saved baseline, and no speed number may drop by more than 5%.
+
+| Class | Model | Decode | Prefill (512 tok) | Speculative k=7¹ |
+|---|---|---|---|---|
+| Transformer, small | MNN-Pocket-0.3B (4-bit) | 516 | 7173 | 1283 |
+| Transformer, medium | Bihaba-AI-1.7B (6-bit) | 163 | 1491 | 471 |
+| Qwen3.5 dense | Qwythos-9B (4-bit) | 58 | 316 | 139 |
+| Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`) | 111 | 773 | 246 |
+| Qwen3.5 dense, large | Qwen3.8-27B (4-bit) | 19 | 91 | 44 |
+| Qwen4 MoE | Qwen4-35B-A3B (4-bit) | 74 | 526 | 162 |
+| Vision | Qwythos-9B + test image | 58 | ViT 177 ms | – |
+
+¹ `bench` uses a synthetic repeating prompt, the best case for n-gram drafting. On everyday single replies, measured with [`scripts/spek_nyata.py`](scripts/spek_nyata.py) (prose, chat, code, rewriting a given text, JSON extraction, a two-turn code revision; 256 tokens each), the gain is small: median 1.00× on Qwen4 and 1.02× on 9B, at most 1.09×. It helps most when the reply copies from the context (rewriting reaches 1.45 tokens per step on 9B). Every accepted token is the greedy choice of the verification step, but the verification kernels are not bit-identical to the decode kernels, so at near-ties the text can branch from plain greedy: 5 of 12 replies did, always to a token in the top 3, with logit gaps of 0.000–0.41 (two were exact ties).
+
+Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in the [CHANGELOG](CHANGELOG.md#historical-benchmarks-v11v15-era-apple-m1-max-64-gb).
+
 ## Testing every build
 
 ```zsh
@@ -387,6 +439,35 @@ bihaba-serve/
 ```
 
 The engines talk to the Python control plane through a single NDJSON stdin/stdout contract, so kernels can be optimized or rewritten without touching the API server or CLI.
+
+## FAQ
+
+**What is bihaba-serve?**
+A local LLM inference engine and OpenAI-compatible server for Macs with Apple Silicon. The engines are written in Objective-C++ and Metal, and the HTTP/WebSocket server in Python. It serves chat, vision, speech-to-text, text-to-speech and a voice assistant from one process.
+
+**Does it need PyTorch, MLX, llama.cpp or a cloud GPU?**
+No. Models run on the Mac's own GPU through native Metal kernels. The server needs only Python's standard library plus `tokenizers`; `jinja2` is optional and is used by Bihaba Modular packages.
+
+**Which Macs and model formats are supported?**
+Apple Silicon (M1–M4) with macOS 14 or newer, and MLX-format `.safetensors` folders (2/3/4/6/8-bit affine, BF16/FP16). The model must fit in unified memory. GGUF is not supported.
+
+**How fast is it compared to mlx-lm?**
+In the head-to-head on an M1 Max, bihaba-serve leads all 10 cells. Decode is +36.7% on a 35B-A3B MoE and +85% on a 0.3B model, and prefill is +2% to +19%. The protocol and the script are described under [Benchmarks](#benchmarks-apple-m1-max-64-gb). Only measured comparisons are published; other runtimes have not been measured yet.
+
+**Can I use my existing OpenAI client or tools?**
+Yes. Set `base_url` to `http://127.0.0.1:8090/v1` (see [Use it from the OpenAI SDK](#use-it-from-the-openai-sdk)). Chat, streaming, `n`, JSON mode, function calling, transcription and speech follow the OpenAI request and response shapes.
+
+**Is JSON output really guaranteed to be valid?**
+For `response_format: {"type": "json_object"}`, yes. A JSON automaton chooses the allowed tokens in lockstep with the engine, and near the token limit the shortest valid closing is forced. `json_schema` is not supported yet and returns HTTP 400.
+
+**Does it support function calling?**
+Yes, for models whose chat template renders tools (currently the Bihaba Modular packages). It supports `tool_choice` `auto`, `none`, `required` and named functions, as well as streaming `tool_calls`. A call is constrained so it always parses, and invalid model output is returned as raw text with an error flag instead of being guessed.
+
+**Is my data sent anywhere?**
+The server binds to `127.0.0.1` by default, never downloads remote image URLs, and writes conversation tokens to disk only with the opt-in `--ckpt-dir` (folders `0700`, files `0600`).
+
+**What license is it under?**
+Apache License 2.0.
 
 ## Release history
 
