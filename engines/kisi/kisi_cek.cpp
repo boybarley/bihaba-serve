@@ -37,8 +37,11 @@ static std::string hex(const uint8_t* p, size_t n) { std::string o; char b[3]; f
 static bool zero(const uint8_t* p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i]) return false; return true; }
 
 int main(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "usage: kisi_cek check|verify|dump FILE\n"); return 2; }
+    if (argc < 3) { std::fprintf(stderr, "usage: kisi_cek check|verify|dump FILE [--spek 4.2|4.3]\n"); return 2; }
     kisi::File f;
+    bool spek42 = false;                                       // default: a 4.3 reader (minors 0 … 3)
+    for (int i = 3; i + 1 < argc; ++i) if (std::string(argv[i]) == "--spek") spek42 = std::string(argv[i + 1]) == "4.2";
+    if (spek42) f.set_reader_minor(2);
     if (!f.open(argv[2])) { std::fprintf(stderr, "%s\n", f.error().c_str()); return 1; }
     if (std::string(argv[1]) == "check") {
         std::printf("ok: KISI0004 minor %u, %zu tensors\n", f.minor(), f.tensors_list().size());
@@ -114,6 +117,24 @@ int main(int argc, char** argv) {
                 if ((X.ple_layers[b / 8] >> (b % 8)) & 1) { o += (first ? "" : ",") + std::to_string(b); first = false; }
             o += "]";
         }
+        if (P.version >= 2) {                                   // 4.3 §3, key names as in the kit MANIFEST (Level 2)
+            auto fl = [](uint32_t bits, float v) { return bits == 0x7FC00000u ? std::string("null") : num(double(v)); };
+            static const char* rt[] = {"default", "linear", "yarn"};
+            o += "," + q("rope_type") + ":" + q(P.rope_type < 3 ? rt[P.rope_type] : "?") + "," + q("rope_factor") + ":" + num(double(P.rope_factor));
+            if (P.rope_type == 2)
+                o += "," + q("yarn_beta_fast") + ":" + num(double(P.yarn_beta_fast)) + "," + q("yarn_beta_slow") + ":" + num(double(P.yarn_beta_slow)) +
+                     "," + q("yarn_attn_factor") + ":" + num(double(P.yarn_attn_factor)) + "," + q("rope_orig_ctx") + ":" + std::to_string(P.rope_orig_ctx) +
+                     "," + q("yarn_truncate") + ":" + std::to_string(P.rope_flags & 1);
+            o += "," + q("mrope_section") + ":[" + std::to_string(P.mrope_section[0]) + "," + std::to_string(P.mrope_section[1]) + "," +
+                 std::to_string(P.mrope_section[2]) + "]," + q("mrope_interleaved") + ":" + std::to_string(P.mrope_interleaved);
+            o += "," + q("eos_ids") + ":[";
+            for (uint32_t i = 0; i < P.n_eos; ++i) o += (i ? "," : "") + std::to_string(P.eos_ids[i]);
+            static const char* sk[] = {"temperature", "top_p", "min_p", "repetition_penalty", "presence_penalty"};
+            o += "]";
+            for (int i = 0; i < 5; ++i) o += "," + q(sk[i]) + ":" + fl(P.sampling_bits[i], P.sampling[i]);
+            o += "," + q("top_k") + ":" + std::to_string(P.top_k) + "," + q("mtp_layers") + ":" + std::to_string(P.mtp_layers) + "," +
+                 q("mtp_dedicated_emb") + ":" + std::to_string(P.mtp_dedicated_emb);
+        }
         o += "}";
     }
     o += "," + q("provenance") + ":" + f.provenance_json() + "," + q("tensors") + ":[";
@@ -138,6 +159,7 @@ int main(int argc, char** argv) {
         o += "}";
     }
     o += "]";
+    if (f.reader_minor() >= 3) { uint8_t vr[32]; f.value_root(vr); o += "," + q("value_root") + ":" + q(hex(vr, 32).c_str()); }
     if (f.minor() >= 2) {
         o += "," + q("hash_alg") + ":" + std::to_string(f.hash_alg()) + "," + q("root") + ":" +
              (f.hash_alg() ? q(hex(f.root_hash(), 32).c_str()) : std::string("null")) + "," + q("signed") + ":" + (f.sig_alg() == 1 ? "true" : "false");

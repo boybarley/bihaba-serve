@@ -1049,10 +1049,35 @@ struct Qwen35Engine {
             c[@"rope_parameters"] = @{@"rope_theta": @(P.rope_theta), @"rope_type": @"default",
                                       @"partial_rotary_factor": @(double(P.rot_dim) / double(P.head_dim)), @"mrope_section": @[@11, @11, @10]};
             if (P.eos_id != 0xFFFFFFFFu) c[@"eos_token_id"] = @(P.eos_id);
+            if (P.version >= 2) {
+                // Profil v2 (KISI 4.3 §3) membawa RoPE dan daftar EOS sendiri: dipakai langsung, config.json tertanam tidak perlu.
+                if (P.rope_type == 1 || (P.rope_type == 2 && !(P.rope_flags & 1))) {
+                    fprintf(stderr, "✗ KISI valid, tetapi RoPE %s belum didukung engine Bihaba (didukung: default, YaRN dengan truncate)\n",
+                            P.rope_type == 1 ? "linear" : "YaRN tanpa truncate");
+                    return false;
+                }
+                NSMutableDictionary* m = [@{@"rope_theta": @(P.rope_theta), @"partial_rotary_factor": @(double(P.rot_dim) / double(P.head_dim)),
+                                            @"rope_type": (P.rope_type == 2 ? @"yarn" : @"default")} mutableCopy];
+                if (P.rope_type == 2) {
+                    m[@"factor"] = @(double(P.rope_factor)); m[@"original_max_position_embeddings"] = @(P.rope_orig_ctx);
+                    m[@"beta_fast"] = @(double(P.yarn_beta_fast)); m[@"beta_slow"] = @(double(P.yarn_beta_slow));
+                    m[@"attention_factor"] = @(double(P.yarn_attn_factor));
+                }
+                const bool has_mr = P.mrope_section[0] + P.mrope_section[1] + P.mrope_section[2] > 0;
+                m[@"mrope_section"] = has_mr ? @[@(P.mrope_section[0]), @(P.mrope_section[1]), @(P.mrope_section[2])] : @[@11, @11, @10];
+                if (has_mr) m[@"mrope_interleaved"] = @(P.mrope_interleaved != 0);
+                c[@"rope_parameters"] = m;
+                if (P.n_eos > 0) {
+                    NSMutableArray* eo = [NSMutableArray new];
+                    for (uint32_t i = 0; i < P.n_eos; ++i) [eo addObject:@(P.eos_ids[i])];
+                    c[@"eos_token_id"] = eo;
+                }
+                if (P.rope_type == 2) fprintf(stderr, "▸ KISI: RoPE yarn (factor %g) dari profil versi 2\n", double(P.rope_factor));
+            }
             // Profil v1 tidak memuat penskalaan RoPE (YaRN, attention_factor, mrope_interleaved). Bila berkas membawa
             // config.json asal (seksi files, dijaga SHA-256 + akar), parameter RoPE diambil dari sana; theta dan faktor
             // rotary tetap dari profil (normatif). Tanpa ini model YaRN (mis. Qwythos-9B, factor 4) menghitung RoPE lain.
-            if (const kisi::EmbeddedFile* ef = kf->file("config.json")) {
+            if (const kisi::EmbeddedFile* ef = P.version >= 2 ? nullptr : kf->file("config.json")) {
                 NSData* d = [NSData dataWithBytesNoCopy:(void*)kf->file_data(*ef) length:NSUInteger(ef->bytes) freeWhenDone:NO];
                 id ec = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
                 NSDictionary* et = [ec isKindOfClass:[NSDictionary class]] ? (ec[@"text_config"] ?: ec) : nil;

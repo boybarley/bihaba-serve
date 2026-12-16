@@ -1,6 +1,22 @@
 # Changelog
 
 ## Unreleased (1.9.3.dev1)
+### KISI 4.3 (frozen draft): independent second reader
+- **`kisi_reader.h` reads minor 3** (KISI 4.3 frozen draft), written from the draft text and not from the reference code.
+  - Profile version 2 with rule R05: RoPE type and YaRN fields, mrope, EOS list, sampling defaults with the single unset NaN `0x7FC00000`, and MTP layer indices.
+  - R02 for version 2. H04, H07 and H10 for minor 3.
+  - Strict JSON J01–J03 for the card and the self-test of minor-3 files.
+  - `value_root` (§5), added to the Level 2 output.
+  - `set_reader_minor(2)`, or `kisi_cek … --spek 4.2`, reads exactly as the 4.2 reader.
+- **Kit version 4:** 76/76, Level 2 10/10, rule IDs 66/66. Kit 3 under 4.3 (with overrides): 135/135, 15/15, rule IDs 120/120. As a 4.2 reader: 135/135, 15/15.
+- **Ambiguities found in the draft text** (reported to bihaba-creator, see the report):
+  - the Level 2 key names of profile version 2;
+  - `value_root` for a file without a profile;
+  - no rule ID and no vector for "version 2 needs `compat_minor` 0";
+  - bit-zero versus numeric zero for float fields;
+  - J01 precedence over P01/V01.
+- **Bihaba engine with profile version 2:** RoPE (default, YaRN) and the EOS list come from the profile; `config.json` is no longer needed. Linear RoPE and YaRN without `truncate` are reported as unsupported rather than run with a wrong RoPE.
+
 ### KISI: heavy validation runs alongside GPU setup (cold start)
 - **Qwythos-9B in KISI started 320 ms cold against 245 ms for safetensors.** Warm validation of the 5 GB file took about 90 ms. Most of it went to the embedded 20 MB `tokenizer.json` (SHA-256, JSON check) and the root hash over the meta zone.
 - **`kisi::File::open(path, defer_heavy = true)`** checks every rule except three, which `finish()` checks later:

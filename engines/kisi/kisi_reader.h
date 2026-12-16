@@ -28,7 +28,7 @@
 namespace kisi {
 
 constexpr uint64_t ALIGN = 16384, TENSOR_ALIGN = 64;
-constexpr uint32_t MINOR_MAX = 2;   // spec 4.2: minors 0, 1 and 2
+constexpr uint32_t MINOR_MAX = 3;   // spec 4.3 (frozen draft): minors 0 … 3; set_reader_minor(2) reads exactly as a 4.2 reader
 constexpr uint32_t NONE32 = 0xFFFFFFFFu;
 
 enum DType : uint32_t { F32 = 0, F16 = 1, BF16 = 2, Q8_0 = 3, Q4_0_QS = 4, Q4_0_SC = 5, I32 = 6, U8 = 7, QPACK = 8 };
@@ -104,6 +104,12 @@ struct Profile {
              angle_f32, has_tokenizer, max_context, bos_id, eos_id, attn_plain, pad0;
     double eps, eps_l2, rope_theta;
     Profile3 x3{};
+    // version 2 (spec 4.3 §3): one 112-byte block at 120 (families 1, 2) or 256 (family 3)
+    uint32_t rope_type = 0, rope_orig_ctx = 0, mrope_section[3] = {0, 0, 0}, mrope_interleaved = 0, n_eos = 0, eos_ids[8] = {0},
+             top_k = 0, mtp_layers = 0, mtp_dedicated_emb = 0, rope_flags = 0;
+    float rope_factor = 1.0f, yarn_beta_fast = 0, yarn_beta_slow = 0, yarn_attn_factor = 0;
+    float sampling[5] = {0, 0, 0, 0, 0};   // temperature, top_p, min_p, repetition_penalty, presence_penalty
+    uint32_t sampling_bits[5] = {0, 0, 0, 0, 0};
 };
 
 class File {
@@ -117,6 +123,8 @@ public:
     // config.json, the root hash (D02) and the signature (G02) are NOT checked by open(); the caller MUST call finish() and get true before it uses the model for anything (an
     // engine runs finish() on a thread while it builds GPU buffers and joins before it reports ready). Every other
     // rule, including all bounding rules, is checked by open() as usual.
+    uint32_t reader_minor() const { return reader_minor_; }
+    void set_reader_minor(uint32_t m) { reader_minor_ = m < MINOR_MAX ? m : MINOR_MAX; }   // 2 = a 4.2 reader, 3 = 4.3
     bool open(const std::string& path, bool defer_heavy = false) {
         close();
         path_ = path;
@@ -164,6 +172,44 @@ public:
         }
         if (hashed) *hashed = n;
         return true;
+    }
+    // value_root (spec 4.3 §5): identifies the model by its values. SHA-256 of "KISI-VALUE-ROOT-1\0", the profile
+    // section, [config.json name + SHA-256 when the profile is older than version 2], then every tensor not named
+    // "state.*" in ascending name order: u16 name length, name, u8 dtype-name length, dtype name, u8 qbits, u16 qgroup,
+    // i32 layer, u8 ndim, ndim × u64 dims, the tensor's SHA-256 (from tensor_ext when the file has digests).
+    void value_root(uint8_t out[32]) const {
+        Sha256 h;
+        h.update("KISI-VALUE-ROOT-1\0", 18);
+        if (has_sec_[6]) h.update(base_ + sec_[6][0], sec_[6][1]);
+        // Kit 4 (v3_signed, v2_signed): without a profile section config.json is NOT included; the 4.3 draft text
+        // ("if profile version < 2") does not say what happens without a profile. Reported as ambiguity A2.
+        if (prof_.present && prof_.version < 2) {
+            if (const EmbeddedFile* cf = file("config.json")) {
+                uint8_t d[32]; sha256(base_ + cf->offset, cf->bytes, d);
+                h.update("config.json\0", 12); h.update(d, 32);
+            }
+        }
+        std::vector<const Tensor*> ts;
+        for (const Tensor& t : tensors_) if (t.name.compare(0, 6, "state.") != 0) ts.push_back(&t);
+        std::sort(ts.begin(), ts.end(), [](const Tensor* a, const Tensor* b) { return a->name < b->name; });
+        for (const Tensor* t : ts) {
+            const uint16_t nl = uint16_t(t->name.size());
+            h.update(&nl, 2); h.update(t->name.data(), nl);
+            const char* dn = dtype_name(t->dtype);
+            const uint8_t dl = uint8_t(std::strlen(dn));
+            h.update(&dl, 1); h.update(dn, dl);
+            const uint8_t qb = uint8_t(t->dtype == QPACK ? t->qbits : 0);
+            const uint16_t qg = uint16_t(t->dtype == QPACK ? t->qgroup : 0);
+            const int32_t ly = t->layer;
+            const uint8_t nd = uint8_t(t->ndim);
+            h.update(&qb, 1); h.update(&qg, 2); h.update(&ly, 4); h.update(&nd, 1);
+            for (uint32_t k = 0; k < t->ndim; ++k) { const uint64_t dm = t->shape[k]; h.update(&dm, 8); }
+            uint8_t ts256[32];
+            if (hash_alg_ == 1 && t->has_sha) std::memcpy(ts256, t->sha256, 32);
+            else sha256(t->data, t->bytes, ts256);
+            h.update(ts256, 32);
+        }
+        h.final(out);
     }
     struct Shard { std::string name; uint64_t file_size = 0; uint8_t header_sha256[32]; const uint8_t* base = nullptr; };
     uint32_t hash_alg() const { return hash_alg_; }
@@ -278,9 +324,9 @@ private:
         payload_off_ = rd<uint64_t>(d + 96); payload_bytes_ = rd<uint64_t>(d + 104);
         if (!need(version == 4, "H03", "version must be 4")) return false;
         format_minor_ = minor_; compat_minor_ = rd<uint32_t>(d + 488); compat_read_ = false;
-        if (minor_ > MINOR_MAX) {                                        // spec 4.5: newer file readable as compat_minor
-            if (!need(compat_minor_ >= 2 && compat_minor_ <= MINOR_MAX, "H04", "format_minor " + std::to_string(minor_) +
-                      " is newer than this reader (2) and compat_minor does not allow it")) return false;
+        if (minor_ > reader_minor_) {                                    // spec 4.5: newer file readable as compat_minor
+            if (!need(compat_minor_ >= 2 && compat_minor_ <= reader_minor_, "H04", "format_minor " + std::to_string(minor_) +
+                      " is newer than this reader (" + std::to_string(reader_minor_) + ") and compat_minor does not allow it")) return false;
             minor_ = compat_minor_; compat_read_ = true;
         }
         if (!need(file_size == size_, "H05", "file_size does not match the real size")) return false;
@@ -300,8 +346,11 @@ private:
             std::memcpy(root_, d + 384, 32); std::memcpy(sig_, d + 424, 64);
             if (!compat_read_) {                                         // compat read: flags, pad, bytes 492… belong to the newer minor
                 bool z = hflags == 0 && spad == 0;
-                for (uint64_t i = 488; z && i < ALIGN; ++i) z = d[i] == 0;
-                if (!need(z, "H07", "header reserved bytes not zero (compat_minor must be 0 in a minor 0-2 file)")) return false;
+                // minor 0-2: compat_minor (488) is 0; minor 3 read natively (4.3 §2): compat_minor 0 or 2, then zeros
+                const uint64_t from = minor_ >= 3 ? 492 : 488;
+                if (minor_ >= 3) z = z && (compat_minor_ == 0 || compat_minor_ == 2);
+                for (uint64_t i = from; z && i < ALIGN; ++i) z = d[i] == 0;
+                if (!need(z, "H07", "header reserved bytes not zero (compat_minor must be 0 in a minor 0-2 file, 0 or 2 in minor 3)")) return false;
             }
             if (!need(hash_alg_ <= 1, "D01", "hash_alg unknown")) return false;
             if (!need(hash_alg_ == 1 || all_zero(root_, 32), "D01", "root must be zero when hash_alg is 0")) return false;
@@ -636,9 +685,109 @@ private:
         }
         return true;
     }
+    // ---- strict JSON for files read as minor 3 (spec 4.3 §4, J01 … J03) ----
+    // J01 part 1 (raw scan, works on malformed text too): BOM, UTF-8, NaN / Infinity, numbers overflowing to ±inf,
+    // unpaired surrogate escapes. Returns false and sets the error.
+    bool strict_raw(const uint8_t* p, uint64_t n) {
+        if (!need(!(n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF), "J01", "JSON starts with a byte order mark")) return false;
+        if (!need(utf8_ok(p, n), "J01", "JSON is not valid UTF-8")) return false;
+        auto hexv = [&](uint64_t i, uint32_t& v) {
+            if (i + 4 > n) return false;
+            v = 0;
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t c = p[i + k]; v <<= 4;
+                if (c >= '0' && c <= '9') v |= c - '0'; else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10; else return false;
+            }
+            return true;
+        };
+        bool in_str = false;
+        for (uint64_t i = 0; i < n; ++i) {
+            const uint8_t c = p[i];
+            if (in_str) {
+                if (c == '"') { in_str = false; continue; }
+                if (c != '\\' || i + 1 >= n) continue;
+                const uint8_t e = p[++i];
+                if (e != 'u') continue;
+                uint32_t v;
+                if (!hexv(i + 1, v)) continue;                        // syntax error: left to P01 / V01
+                i += 4;
+                if (v >= 0xDC00 && v <= 0xDFFF) return fail("J01", "unpaired surrogate escape in JSON string");
+                if (v >= 0xD800 && v <= 0xDBFF) {
+                    uint32_t w;
+                    const bool pair = i + 6 < n && p[i + 1] == '\\' && p[i + 2] == 'u' && hexv(i + 3, w) && w >= 0xDC00 && w <= 0xDFFF;
+                    if (!pair) return fail("J01", "unpaired surrogate escape in JSON string");
+                    i += 6;
+                }
+                continue;
+            }
+            if (c == '"') { in_str = true; continue; }
+            if (c == 'N' && n - i >= 3 && std::memcmp(p + i, "NaN", 3) == 0) return fail("J01", "NaN in JSON");
+            if (c == 'I' && n - i >= 8 && std::memcmp(p + i, "Infinity", 8) == 0) return fail("J01", "Infinity in JSON");
+            if (c == '-' || (c >= '0' && c <= '9')) {
+                uint64_t j = i;
+                while (j < n && (p[j] == '-' || p[j] == '+' || p[j] == '.' || p[j] == 'e' || p[j] == 'E' || (p[j] >= '0' && p[j] <= '9'))) ++j;
+                if (c == '-' && j == i + 1) continue;                  // "-Infinity" is caught at 'I'
+                const std::string num(reinterpret_cast<const char*>(p + i), j - i);
+                const double v = std::strtod(num.c_str(), nullptr);
+                if (!need(std::isfinite(v), "J01", "JSON number overflows to infinity")) return false;
+                i = j - 1;
+            }
+        }
+        return true;
+    }
+    // J01 part 2 (duplicate keys, compared after unescaping) and J02 (null) on the parsed tree.
+    bool strict_tree(const JVal& v) {
+        if (v.t == JVal::NUL) return fail("J02", "null in JSON");
+        if (v.t == JVal::OBJ) {
+            for (size_t i = 0; i < v.o.size(); ++i)
+                for (size_t k = 0; k < i; ++k)
+                    if (v.o[k].first == v.o[i].first) return fail("J01", "repeated key \"" + v.o[i].first + "\" in a JSON object");
+            for (const auto& kv : v.o) if (!strict_tree(kv.second)) return false;
+        } else if (v.t == JVal::ARR) {
+            for (const JVal& x : v.a) if (!strict_tree(x)) return false;
+        }
+        return true;
+    }
+    bool strict_dups_first(const JVal& v) {                             // J01 (all duplicates) before J02 (any null)
+        if (v.t == JVal::OBJ) {
+            for (size_t i = 0; i < v.o.size(); ++i)
+                for (size_t k = 0; k < i; ++k)
+                    if (v.o[k].first == v.o[i].first) return fail("J01", "repeated key \"" + v.o[i].first + "\" in a JSON object");
+            for (const auto& kv : v.o) if (!strict_dups_first(kv.second)) return false;
+        } else if (v.t == JVal::ARR) {
+            for (const JVal& x : v.a) if (!strict_dups_first(x)) return false;
+        }
+        return true;
+    }
+    bool strict_ints(const JVal& st) {                                   // J03: self-test integer fields
+        auto is_int = [](const JVal* x) { return x && x->t == JVal::INT; };
+        auto int_list = [&](const JVal* x) {
+            if (!x || x->t != JVal::ARR) return true;                    // wrong container: V01 later
+            for (const JVal& e : x->a) if (e.t != JVal::INT) return false;
+            return true;
+        };
+        if (st.t != JVal::OBJ) return true;
+        const JVal* ver = st.get("version");
+        if (ver && !is_int(ver)) return fail("J03", "self-test version is not a JSON integer");
+        if (const JVal* tk = st.get("tokenize"); tk && tk->t == JVal::ARR)
+            for (const JVal& c : tk->a) if (c.t == JVal::OBJ && !int_list(c.get("ids"))) return fail("J03", "self-test ids are not JSON integers");
+        if (const JVal* ge = st.get("generate"); ge && ge->t == JVal::ARR)
+            for (const JVal& c : ge->a) {
+                if (c.t != JVal::OBJ) continue;
+                if (!int_list(c.get("input_ids")) || !int_list(c.get("greedy_ids"))) return fail("J03", "self-test ids are not JSON integers");
+                if (const JVal* top = c.get("top"); top && top->t == JVal::ARR)
+                    for (const JVal& step : top->a) if (step.t == JVal::ARR)
+                        for (const JVal& pr : step.a)
+                            if (pr.t == JVal::ARR && !pr.a.empty() && pr.a[0].t != JVal::INT) return fail("J03", "self-test top ids are not JSON integers");
+            }
+        return true;
+    }
+
     bool provenance() {
         const uint64_t o = sec_[4][0], n = sec_[4][1];
         const uint8_t* p = base_ + o;
+        if (minor_ >= 3 && !strict_raw(p, n)) return false;                // 4.3 §4: J01 before P01's other checks
         if (!need(n >= 2 && p[0] == '{' && !std::memchr(p, 0, n), "P01", "provenance card must be a JSON object")) return false;
         if (!need(utf8_ok(p, n), "P01", "provenance card is not valid UTF-8 JSON")) return false;
         J j{p, p + n};
@@ -648,6 +797,7 @@ private:
         JVal card;
         JParser jp(p, n);
         if (!need(jp.parse(card) && card.t == JVal::OBJ, "P01", "provenance card must be a JSON object")) return false;
+        if (minor_ >= 3 && !(strict_dups_first(card) && strict_tree(card))) return false;   // J01 duplicates, J02 null
         signing_ = false;
         if (minor_ >= 2) {                                                   // P02 (spec 9)
             const JVal* lic = card.get("license");
@@ -708,10 +858,17 @@ private:
         prof_.present = true; prof_.family = rd<uint32_t>(p); prof_.version = rd<uint32_t>(p + 4); prof_.bytes = n;
         const bool f3 = minor_ >= 2 && prof_.family == 3;
         if (!(minor_ >= 1 && (prof_.family == 1 || prof_.family == 2 || f3))) return true;   // unknown family: opaque, valid
-        if (!need(n == (f3 ? 512u : 256u) && prof_.version == 1, "R02", "profile family has the wrong size or version")) return false;
+        const bool v2 = prof_.version == 2;                                  // 4.3 §3: version 2 only in minor 3
+        if (!need(n == (f3 ? 512u : 256u) && (prof_.version == 1 || (v2 && minor_ >= 3)), "R02",
+                  "profile family has the wrong size or version")) return false;
+        const uint64_t blk = f3 ? 256 : 120;                                // version 2 common block
+        // 4.3 §1: a version 2 profile needs compat_minor 0 (a 4.2 reader would get RoPE / EOS wrong)
+        if (!need(!v2 || compat_minor_ != 2, "R02", "profile version 2 requires compat_minor 0")) return false;
         if (f3) {
-            if (!need(all_zero(p + 120, 8) && all_zero(p + 128 + 124, 512 - 128 - 124), "R02", "profile reserved bytes not zero")) return false;
-        } else if (!need(all_zero(p + 120, 136), "R02", "profile reserved bytes not zero")) return false;
+            bool z = all_zero(p + 120, 8) && all_zero(p + 252, 4);
+            z = z && (v2 ? all_zero(p + blk + 112, 512 - blk - 112) : all_zero(p + 256, 256));
+            if (!need(z, "R02", "profile reserved bytes not zero")) return false;
+        } else if (!need(v2 ? all_zero(p + blk + 112, 256 - blk - 112) : all_zero(p + 120, 136), "R02", "profile reserved bytes not zero")) return false;
         uint32_t u[24]; for (int i = 0; i < 24; ++i) u[i] = rd<uint32_t>(p + 4 * i);
         Profile& P = prof_;
         P.known = true;
@@ -725,7 +882,7 @@ private:
         if (!need(P.tie <= 1 && P.norm_plus_one <= 1 && P.angle_f32 <= 1 && P.has_tokenizer <= 1 && P.attn_plain <= 1, "R03",
                   "profile flags must be 0 or 1")) return false;
         if (!need(tok_.present == bool(P.has_tokenizer), "R03", "has_tokenizer does not match section")) return false;
-        if (!f3) return true;
+        if (!f3) return !v2 || profile_v2(p + blk);
         const uint8_t* e = p + 128;
         Profile3& X = P.x3;
         uint32_t* f[] = {&X.num_experts, &X.top_k, &X.moe_ffn, &X.shared_ffn, &X.norm_topk, &X.hc_count, &X.hc_lowrank, &X.ple_dim,
@@ -739,7 +896,79 @@ private:
         for (uint32_t b = n_layers_; b < 256; ++b) high = high || ((X.ple_layers[b / 8] >> (b % 8)) & 1);
         return need(X.num_experts == num_experts_ && X.top_k == top_k_ && X.top_k >= 1 && X.top_k <= X.num_experts && X.moe_ffn >= 1 &&
                     X.norm_topk <= 1 && X.output_gate <= 1 && X.pad1 == 0 && !high &&
-                    (X.ix_heads == 0 || (X.ix_compress >= 1 && X.ix_head_dim >= 1)), "R04", "family 3 MoE/extension fields invalid");
+                    (X.ix_heads == 0 || (X.ix_compress >= 1 && X.ix_head_dim >= 1)), "R04", "family 3 MoE/extension fields invalid") &&
+               (!v2 || profile_v2(p + blk));
+    }
+
+    // ---- profile version 2 (spec 4.3 §3), rule R05 ----
+    static uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+    bool profile_v2(const uint8_t* b) {
+        Profile& P = prof_;
+        P.rope_type = rd<uint32_t>(b); P.rope_factor = rd<float>(b + 4); P.yarn_beta_fast = rd<float>(b + 8);
+        P.yarn_beta_slow = rd<float>(b + 12); P.yarn_attn_factor = rd<float>(b + 16); P.rope_orig_ctx = rd<uint32_t>(b + 20);
+        for (int i = 0; i < 3; ++i) P.mrope_section[i] = rd<uint32_t>(b + 24 + 4 * i);
+        P.mrope_interleaved = rd<uint32_t>(b + 36); P.n_eos = rd<uint32_t>(b + 40);
+        for (int i = 0; i < 8; ++i) P.eos_ids[i] = rd<uint32_t>(b + 44 + 4 * i);
+        for (int i = 0; i < 5; ++i) { P.sampling[i] = rd<float>(b + 76 + 4 * i); P.sampling_bits[i] = rd<uint32_t>(b + 76 + 4 * i); }
+        P.top_k = rd<uint32_t>(b + 96); P.mtp_layers = rd<uint32_t>(b + 100); P.mtp_dedicated_emb = rd<uint32_t>(b + 104);
+        P.rope_flags = rd<uint32_t>(b + 108);
+        // R05.1 RoPE
+        const bool yarn_zero = fbits(P.yarn_beta_fast) == 0 && fbits(P.yarn_beta_slow) == 0 && fbits(P.yarn_attn_factor) == 0 &&
+                               P.rope_orig_ctx == 0;
+        auto pos = [](float f) { return std::isfinite(f) && f > 0.0f; };
+        bool ok;
+        if (P.rope_type == 0) ok = fbits(P.rope_factor) == fbits(1.0f) && yarn_zero && P.rope_flags == 0;
+        else if (P.rope_type == 1) ok = pos(P.rope_factor) && yarn_zero && P.rope_flags == 0;
+        else if (P.rope_type == 2) ok = pos(P.rope_factor) && pos(P.yarn_beta_fast) && pos(P.yarn_beta_slow) && pos(P.yarn_attn_factor) &&
+                                        P.rope_orig_ctx > 0 && (P.rope_flags & ~1u) == 0;
+        else ok = false;
+        if (!need(ok, "R05", "profile v2: RoPE fields invalid (R05.1)")) return false;
+        // R05.2 mrope
+        const uint32_t ms = P.mrope_section[0] + P.mrope_section[1] + P.mrope_section[2];
+        const bool none = P.mrope_section[0] == 0 && P.mrope_section[1] == 0 && P.mrope_section[2] == 0;
+        ok = none ? P.mrope_interleaved == 0 : (2 * uint64_t(ms) == P.rot_dim && P.mrope_interleaved <= 1);
+        if (ok && P.family == 3) for (int i = 0; i < 3; ++i) ok = ok && P.mrope_section[i] == P.x3.mrope[i];
+        if (!need(ok, "R05", "profile v2: mrope fields invalid (R05.2)")) return false;
+        // R05.3 EOS
+        ok = P.n_eos <= 8;
+        for (uint32_t i = 0; ok && i < 8; ++i) {
+            if (i < P.n_eos) { ok = P.eos_ids[i] < vocab_; for (uint32_t j = 0; ok && j < i; ++j) ok = P.eos_ids[j] != P.eos_ids[i]; }
+            else ok = P.eos_ids[i] == 0;
+        }
+        ok = ok && (P.n_eos >= 1 ? P.eos_ids[0] == P.eos_id : P.eos_id == NONE32);
+        if (!need(ok, "R05", "profile v2: EOS list invalid (R05.3)")) return false;
+        // R05.4 sampling: unset = exactly 0x7FC00000; set values finite and in range
+        ok = P.top_k <= vocab_;
+        for (int i = 0; ok && i < 5; ++i) {
+            if (P.sampling_bits[i] == 0x7FC00000u) continue;
+            const float v = P.sampling[i];
+            ok = std::isfinite(v);
+            if (ok && i == 0) ok = v >= 0.0f;
+            if (ok && i == 1) ok = v > 0.0f && v <= 1.0f;
+            if (ok && i == 2) ok = v >= 0.0f && v <= 1.0f;
+            if (ok && i == 3) ok = v > 0.0f;
+        }
+        if (!need(ok, "R05", "profile v2: sampling defaults invalid (R05.4)")) return false;
+        // R05.5 MTP layer indices
+        ok = P.mtp_layers <= 256 && P.mtp_dedicated_emb <= 1 && (P.mtp_layers > 0 || P.mtp_dedicated_emb == 0);
+        std::vector<bool> seen(P.mtp_layers <= 256 ? P.mtp_layers : 0, false);
+        for (const Tensor& t : tensors_) {
+            if (!ok) break;
+            const std::string& nm = t.name;
+            if (nm.compare(0, 4, "mtp.") != 0) continue;
+            if (P.mtp_layers == 0) { ok = false; break; }                  // no mtp.* tensor at all
+            if (nm.compare(0, 11, "mtp.layers.") != 0) continue;
+            size_t i = 11, j = i;
+            while (j < nm.size() && nm[j] >= '0' && nm[j] <= '9') ++j;
+            const size_t nd = j - i;
+            ok = nd >= 1 && nd <= 9 && !(nd > 1 && nm[i] == '0') && j < nm.size() && nm[j] == '.';
+            if (!ok) break;
+            const uint64_t idx = std::stoull(nm.substr(i, nd));
+            ok = idx < P.mtp_layers;
+            if (ok) seen[idx] = true;
+        }
+        for (size_t k = 0; ok && k < seen.size(); ++k) ok = seen[k];
+        return need(ok, "R05", "profile v2: MTP fields or layer indices invalid (R05.5)");
     }
 
     // ---- embedded files (spec 17) ----
@@ -816,7 +1045,9 @@ private:
         const uint8_t* p = base_ + sec_[10][0];
         const uint64_t n = sec_[10][1];
         JVal st; JParser jp(p, n);
+        if (minor_ >= 3 && !strict_raw(p, n)) return false;
         if (!need(utf8_ok(p, n) && jp.parse(st), "V01", "selftest is not UTF-8 JSON")) return false;
+        if (minor_ >= 3 && !(strict_dups_first(st) && strict_tree(st) && strict_ints(st))) return false;
         const JVal* ver = st.t == JVal::OBJ ? st.get("version") : nullptr;
         const bool v1 = ver && ((ver->t == JVal::INT && !ver->i_big && ver->i == 1) || (ver->t == JVal::FLT && ver->f == 1.0) ||
                                 (ver->t == JVal::BOOL && ver->b));          // Python: 1 == 1.0 == True
@@ -926,7 +1157,7 @@ private:
     Tokenizer tok_;
     Profile prof_;
     std::string prov_, err_, path_;
-    uint32_t hash_alg_ = 0, sig_alg_ = 0, format_minor_ = 0, compat_minor_ = 0;
+    uint32_t hash_alg_ = 0, sig_alg_ = 0, format_minor_ = 0, compat_minor_ = 0, reader_minor_ = MINOR_MAX;
     bool compat_read_ = false;
     uint8_t root_[32] = {0}, sig_[64] = {0}, set_id_[16] = {0}, pubkey_[32] = {0};
     bool signing_ = false, has_selftest_ = false, defer_ = false, deferred_h11_ = false;
