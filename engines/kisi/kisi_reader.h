@@ -113,9 +113,14 @@ public:
     File(const File&) = delete;
     File& operator=(const File&) = delete;
 
-    bool open(const std::string& path) {
+    // defer_heavy: C02/C03 of embedded files other than config.json, the root hash (D02) and the signature (G02) are
+    // NOT checked by open(); the caller MUST call finish() and get true before it uses the model for anything (an
+    // engine runs finish() on a thread while it builds GPU buffers and joins before it reports ready). Every other
+    // rule, including all bounding rules, is checked by open() as usual.
+    bool open(const std::string& path, bool defer_heavy = false) {
         close();
         path_ = path;
+        defer_ = defer_heavy;
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) return fail("X00", "cannot open " + path);
         struct stat st{};
@@ -129,8 +134,16 @@ public:
         return header() && shards() && tensor_ext() && tensors() && layers() && tokenizer() && special() && provenance() &&
                modality() && profile() && files() && selftest() && root() && signature();
     }
+    bool finish() {
+        if (!defer_) return true;
+        defer_ = false;
+        for (const EmbeddedFile& f : deferred_files_) if (!check_file_body(f)) return false;
+        deferred_files_.clear();
+        return root() && signature();
+    }
     void close() {
         if (base_) munmap(const_cast<uint8_t*>(base_), size_);
+        deferred_files_.clear(); defer_ = false;
         for (auto& sh : shards_) if (sh.base) munmap(const_cast<uint8_t*>(sh.base), sh.file_size);
         base_ = nullptr; size_ = 0;
         tensors_.clear(); by_name_.clear(); layers_.clear(); specials_.clear(); shards_.clear(); ext_.clear(); files_.clear(); qidx_.clear();
@@ -756,27 +769,35 @@ private:
             const uint64_t off = rd<uint64_t>(r + 96), nb = rd<uint64_t>(r + 104);
             if (!need(off >= 8 + 144ull * count && off % 8 == 0 && fits(off, nb, n), "C01", "file " + name + " outside the section")) return false;
             ranges.push_back({off, off + nb});
-            const uint8_t* body = base_ + o + off;
             EmbeddedFile ef{name, o + off, nb, {0}};
             std::memcpy(ef.sha256, r + 112, 32);
-            uint8_t h[32]; sha256(body, nb, h);
-            if (!need(std::memcmp(h, ef.sha256, 32) == 0, "C02", "file " + name + ": SHA-256 mismatch")) return false;
-            const size_t sl = name.rfind('/');
-            const std::string bn = sl == std::string::npos ? name : name.substr(sl + 1);
-            if (bn == "config.json" || bn == "generation_config.json" || bn == "tokenizer.json" || bn == "tokenizer_config.json") {
-                // validasi tanpa membangun pohon (tokenizer.json bisa > 10 MB): sama dengan json.loads + isinstance(dict)
-                J j{body, body + nb};
-                j.ws();
-                const bool obj = j.p < j.e && *j.p == '{' && j.val() && (j.ws(), j.p == j.e);
-                if (!need(utf8_ok(body, nb) && obj, "C03", "file " + name + " must be a UTF-8 JSON object")) return false;
-            } else if (name.size() >= 6 && name.compare(name.size() - 6, 6, ".jinja") == 0) {
-                if (!need(utf8_ok(body, nb), "C03", "file " + name + " must be UTF-8")) return false;
-            }
+            if (defer_ && name != "config.json") deferred_files_.push_back(ef);   // config.json: needed at load, checked now
+            else if (!check_file_body(ef)) return false;
             files_.push_back(ef);
         }
         std::sort(ranges.begin(), ranges.end());
         for (size_t i = 1; i < ranges.size(); ++i)
             if (!need(ranges[i - 1].second <= ranges[i].first, "C01", "embedded files overlap")) return false;
+        return true;
+    }
+
+    bool check_file_body(const EmbeddedFile& ef) {                     // C02 (SHA-256) and C03 (JSON / UTF-8)
+        const std::string& name = ef.name;
+        const uint8_t* body = base_ + ef.offset;
+        const uint64_t nb = ef.bytes;
+        uint8_t h[32]; sha256(body, nb, h);
+        if (!need(std::memcmp(h, ef.sha256, 32) == 0, "C02", "file " + name + ": SHA-256 mismatch")) return false;
+        const size_t sl = name.rfind('/');
+        const std::string bn = sl == std::string::npos ? name : name.substr(sl + 1);
+        if (bn == "config.json" || bn == "generation_config.json" || bn == "tokenizer.json" || bn == "tokenizer_config.json") {
+            // validasi tanpa membangun pohon (tokenizer.json bisa > 10 MB): sama dengan json.loads + isinstance(dict)
+            J j{body, body + nb};
+            j.ws();
+            const bool obj = j.p < j.e && *j.p == '{' && j.val() && (j.ws(), j.p == j.e);
+            if (!need(utf8_ok(body, nb) && obj, "C03", "file " + name + " must be a UTF-8 JSON object")) return false;
+        } else if (name.size() >= 6 && name.compare(name.size() - 6, 6, ".jinja") == 0) {
+            if (!need(utf8_ok(body, nb), "C03", "file " + name + " must be UTF-8")) return false;
+        }
         return true;
     }
 
@@ -870,7 +891,7 @@ private:
         h.final(out);
     }
     bool root() {
-        if (minor_ < 2) return true;
+        if (minor_ < 2 || defer_) return true;
         if (hash_alg_ == 1) {
             for (const Tensor& t : tensors_) if (!need(!all_zero(t.sha256, 32), "D01", "hash_alg 1 needs a SHA-256 for every tensor")) return false;
             uint8_t r[32]; compute_root(r);
@@ -880,7 +901,7 @@ private:
         return true;
     }
     bool signature() {
-        if (minor_ < 2) return true;
+        if (minor_ < 2 || defer_) return true;
         if (!need((sig_alg_ == 1) == signing_, "G01", "sig_alg and provenance.signing must agree")) return false;
         if (sig_alg_ != 1) return true;
         uint8_t msg[48];
@@ -905,7 +926,8 @@ private:
     uint32_t hash_alg_ = 0, sig_alg_ = 0, format_minor_ = 0, compat_minor_ = 0;
     bool compat_read_ = false;
     uint8_t root_[32] = {0}, sig_[64] = {0}, set_id_[16] = {0}, pubkey_[32] = {0};
-    bool signing_ = false, has_selftest_ = false;
+    bool signing_ = false, has_selftest_ = false, defer_ = false;
+    std::vector<EmbeddedFile> deferred_files_;
     std::vector<Shard> shards_;
     std::vector<Ext> ext_;
     std::vector<std::pair<uint32_t, uint32_t>> qidx_;

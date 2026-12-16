@@ -1,6 +1,19 @@
 # Changelog
 
 ## Unreleased (1.9.3.dev1)
+### KISI: heavy validation runs alongside GPU setup (cold start)
+- **Qwythos-9B in KISI started 320 ms cold against 245 ms for safetensors.** Warm validation of the 5 GB file took about 90 ms. Most of it went to the embedded 20 MB `tokenizer.json` (SHA-256, JSON check) and the root hash over the meta zone.
+- **`kisi::File::open(path, defer_heavy = true)`** checks every rule except three, which `finish()` checks later:
+  - C02/C03 of embedded files other than `config.json`;
+  - the root hash (D02);
+  - the signature (G02).
+
+  The Bihaba engine runs `finish()` on a thread while it builds GPU buffers. It joins before "Ready" and rejects the file if any rule fails, so nothing is computed before every rule has passed.
+  - All bounding rules are still checked before any byte is used.
+  - `config.json`, which the engine reads for RoPE, is checked before use.
+- Kit v3 passes in both modes, and `kisi_cek` (non-deferred) is unchanged. On the synthetic 0.8B-sized file (portable SHA) the blocking part drops from 166 to 41 ms; 121 ms now overlaps.
+- The load banner now says "KISI 4.2" for minor-2 files.
+
 ### KISI: RoPE scaling from the embedded `config.json` (fixes YaRN models)
 - **Found on Qwythos-9B:** profile version 1 has no field for RoPE scaling. The engine therefore built plain RoPE for a model whose `config.json` says YaRN (factor 4, `original_max_position_embeddings` 262144, `mrope_interleaved`).
   - Logits shifted slightly at every position, although all 927 tensors were byte-identical to the MLX checkpoint.

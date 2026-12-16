@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <thread>
 #include <csignal>
 #include <chrono>
 #include <cerrno>
@@ -384,6 +385,8 @@ struct Qwen35Engine {
     // Bihaba engine — KISI file: kisi::File owns the read-only mapping (mapped_files entry has fd = -2, never unmapped
     // here); dense BF16 matrices are QTensor bits = 17 (kisi_* kernels), Q8_0 is repacked exactly to 8-bit affine g32.
     std::unique_ptr<kisi::File> kf;
+    std::thread kisi_verify;            // kf->finish() (validasi berat) selama load; di-join sebelum "Ready"
+    std::atomic<bool> kisi_verify_ok{true};
     bool kisi_mode = false, kisi_plus_one = false;
     id<MTLComputePipelineState> pso_kisi_dmv = nil, pso_kisi_dmm = nil, pso_kisi_embed = nil, pso_kisi_silu = nil;
     id<MTLBuffer> b_kisi_g = nil, b_kisi_u = nil;
@@ -921,6 +924,7 @@ struct Qwen35Engine {
     }
 
     ~Qwen35Engine() {
+        if (kisi_verify.joinable()) kisi_verify.join();   // load gagal sebelum join: thread validasi harus selesai dulu
         for (auto& mf : mapped_files) {
             if (mf.fd != -2 && mf.mapped && mf.mapped != MAP_FAILED) munmap(mf.mapped, mf.fsize);   // -2: owned by kisi::File
             if (mf.fd >= 0) close(mf.fd);
@@ -989,7 +993,11 @@ struct Qwen35Engine {
         std::string base_dir = dir_path;
         if (dir_path.size() > 6 && dir_path.compare(dir_path.size() - 6, 6, ".kisi4") == 0) {
             kf.reset(new kisi::File());
-            if (!kf->open(dir_path)) { fprintf(stderr, "✗ KISI ditolak (%s): %s\n", dir_path.c_str(), kf->error().c_str()); return false; }
+            // Validasi berat (berkas tertanam selain config.json, hash akar, tanda tangan) berjalan di thread terpisah selama
+            // buffer GPU dibangun; load() menunggu hasilnya sebelum "Ready" dan menolak berkas bila gagal. Semua aturan
+            // pembatas tetap dicek di sini sebelum byte mana pun dipakai.
+            if (!kf->open(dir_path, /*defer_heavy=*/true)) { fprintf(stderr, "✗ KISI ditolak (%s): %s\n", dir_path.c_str(), kf->error().c_str()); return false; }
+            kisi_verify = std::thread([this] { kisi_verify_ok = kf->finish(); });
             const kisi::Profile& P = kf->prof();
             if (!P.known || P.family != 1) {
                 fprintf(stderr, "✗ KISI valid, tetapi belum didukung engine Bihaba: profil family %u (didukung: 1, Qwen3.5 hibrida)\n", P.family);
@@ -2079,9 +2087,13 @@ struct Qwen35Engine {
         }
         reset_states();
 
+        if (kisi_verify.joinable()) {
+            kisi_verify.join();
+            if (!kisi_verify_ok) { fprintf(stderr, "✗ KISI ditolak (%s): %s\n", path.c_str(), kf->error().c_str()); return false; }
+        }
         double load_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
         fprintf(stderr, "▸ bihaba-serve [Bihaba-Metal v1.0] (%s, %s, BakedState+Top64) Ready on %s (cold: %.1f ms | %.2f GB / %zu shards)\n",
-                kisi_mode ? "KISI 4.1 zero-copy" : "Direct .safetensors 0-Dup",
+                kisi_mode ? (kf->minor() >= 2 ? "KISI 4.2 zero-copy" : "KISI 4.1 zero-copy") : "Direct .safetensors 0-Dup",
                 scales_bf16 ? "Native-BF16" : "FP16",
                 [[dev name] UTF8String], load_ms, total_mapped_bytes / 1e9, mapped_files.size());
         fprintf(stderr, "  arch=%s | %dL dim=%d hd=%d | %s | vocab=%d\n",
