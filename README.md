@@ -472,6 +472,11 @@ Apache License 2.0.
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.9.2:**
+  - Bihaba Modular release 03b verified with two skill cards switched per request: about 1 ms per switch, and the prompt tokens identical to both goldens.
+  - A tool call the model starts on its own (`tool_choice: auto`) is constrained, so it always parses.
+  - A JSON switch in the Web Console.
+  - A reorganized README and `CITATION.cff`.
 - **v1.9.1:**
   - Guaranteed-valid JSON on every model family: Qwythos 9B 97%, Bihaba MoE 94% and Qwen4-35B-A3B 99% of normal decode speed, 5/5 valid (0/5 without the constraint).
   - Streaming `tool_calls`.

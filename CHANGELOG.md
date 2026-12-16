@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased (1.9.2.dev1)
+## v1.9.2
+Bihaba Modular release 03b is verified with two skill cards switched per request, a tool call the model starts on its own is now always valid, and the Web Console gets a JSON switch. The README is reorganized, and `CITATION.cff` gives the project citation metadata. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline.
+
+| Measured on Apple M1 Max (64 GB) | Result |
+|---|---|
+| Bihaba Modular 03b, prompt tokens vs both goldens (`cek_template.py`) | identical, 6/6 prompts |
+| Two cards resident, switch per request (`cek_kartu_api.py`) | about 1 ms extra prefill (19.7 → 20.7 ms), no reload |
+| Decode per mode, 0.3B | base ≈ 390, coding ≈ 325, indonesian ≈ 310, both cards (experimental) ≈ 305 tok/s |
+| Card overhead, runtime vs merged | 16.3–16.5% |
+| Voice assistant, first audio (test suite) | 289 ms |
+
 ### `tool_choice: auto`: a tool call the model starts is always valid
 - Text still uses normal decoding, with speculation. When the model writes `<tool_call>` (an internal stop sequence), the call continues on the lockstep path:
   1. the opening is exactly `\n{"name": "`;

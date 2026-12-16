@@ -15,8 +15,8 @@ authors:
 repository-code: "https://github.com/boybarley/bihaba-serve"
 url: "https://bihaba.id/"
 license: Apache-2.0
-version: "1.9.1"
-date-released: "2026-12-13"
+version: "1.9.2"
+date-released: "2026-12-16"
 keywords:
   - llm
   - inference
