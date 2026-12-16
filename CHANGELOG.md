@@ -13,6 +13,9 @@
   - times a single prefill of the whole prompt;
   - compares that prefill's last-position logits with the per-token path (consistency across prefill splits, evaluation question C9).
 - **`scripts/kisi_cek_relatif.py`:** the half-precision logit check proposed to bihaba-creator (argmax except near-ties, top-5 ≥ 98%, max difference ≤ 5% of the logit range), standard library only. On FP16-simulated logits of `mini_bentuk_asli` it measures 0.11% of the range, argmax and top-5 150/150.
+- **Measured on M1 Max, Qwen3.5-0.8B KISI 4.1 (96-token golden prompt):** BF16 argmax 96/96, top-5 95/96, max difference 0.10% of the logit range; Q8 argmax 96/96, top-5 95/96, 0.12%. Both pass the half-precision profile. The package's float32 `cek_logit.py` reports 2.98e-2 against a 1.2e-4 tolerance, as expected for half-precision logits. Prefill of the whole prompt and the per-token path agree at the last position (max 0.020 / 0.023, same argmax). The fork check stays identical to qwen35 (9/9, decode −0.2%).
+- **`scripts/banding_kisi_mlx.py`:** speed against mlx_lm on the same prompt ids: warm prefill up to the first token and N greedy decode tokens with EOS ignored, best of 3 on both sides, plus how many greedy tokens match MLX. The 8-bit MLX side is `nn.quantize` group 32, the layout the Q8_0 file is repacked into. `--ids-gen` in the Bihaba engine honours `BIHABA_IGNORE_EOS=1` for this.
+- The load banner says "KISI 4.1 zero-copy" for `.kisi4` files.
 - **qwen35 is untouched**: all of the above lives in `engines/bihaba`.
 
 ### Bihaba engine (`engines/bihaba`, `build/bihaba-kisi`): fork of qwen35 for the KISI format

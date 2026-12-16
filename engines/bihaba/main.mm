@@ -2014,7 +2014,7 @@ struct Qwen35Engine {
 
         double load_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
         fprintf(stderr, "▸ bihaba-serve [Bihaba-Metal v1.0] (%s, %s, BakedState+Top64) Ready on %s (cold: %.1f ms | %.2f GB / %zu shards)\n",
-                "Direct .safetensors 0-Dup",
+                kisi_mode ? "KISI 4.1 zero-copy" : "Direct .safetensors 0-Dup",
                 scales_bf16 ? "Native-BF16" : "FP16",
                 [[dev name] UTF8String], load_ms, total_mapped_bytes / 1e9, mapped_files.size());
         fprintf(stderr, "  arch=%s | %dL dim=%d hd=%d | %s | vocab=%d\n",
@@ -4667,9 +4667,11 @@ int main(int argc, char** argv) {
             const double pms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - ta).count();
             dump5();
             std::vector<int32_t> out{t};
+            // Bihaba: BIHABA_IGNORE_EOS=1 → selalu tepat N token (benchmark adil vs mlx_lm generate_step, yang juga tidak berhenti di EOS)
+            const bool ign_eos = getenv("BIHABA_IGNORE_EOS") != nullptr;
             auto tb = std::chrono::high_resolution_clock::now();
             for (int k = 1; k < ngen; ++k) {
-                if (!eng.q4_skip && std::find(eng.eos_ids.begin(), eng.eos_ids.end(), t) != eng.eos_ids.end()) break;
+                if (!ign_eos && !eng.q4_skip && std::find(eng.eos_ids.begin(), eng.eos_ids.end(), t) != eng.eos_ids.end()) break;
                 eng.run_step_m(&t, 1, pos, &t, true, RepRowsParams{}); pos++;
                 dump5();
                 out.push_back(t);
