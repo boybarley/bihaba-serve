@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased (1.9.3.dev1)
+### KISI 4.1: reader and reference forward (format from bihaba-creator)
+- **`engines/kisi/kisi_reader.h`:** a header-only C++17 reader for KISI0004 (spec 4.1, format minor 0 and 1).
+  - It checks every rule of spec section 13 (H01–H11, T01–T09, L01–L04, K01–K04, S01–S02, P01, M01–M04, R01–R03) before using the bytes that rule protects, and reports the first broken rule as `RULE: message`.
+  - The file is mapped read-only and tensors are pointers into the mapping. The payload is 16 KiB-aligned, so it can go to Metal with no copy.
+  - Values are read bit-exactly (F32, F16 with subnormals, inf and NaN, BF16, Q8_0, Q4_0, I32, U8).
+- **`engines/kisi/kisi_cek.cpp`:** `check` and `dump` commands for the conformance kit.
+  - Results against kit v2: minor 0 63/63 and minor 1 10/10 at Level 1, and 9/9 value digests at Level 2.
+  - Minor 2 (spec 4.2) is out of scope for now and is rejected with H04 as the spec requires.
+- **`scripts/kisi_maju_acuan.py`:** a float64 reference forward for profile family 1 (Qwen3.5 hybrid: gated DeltaNet with conv, L2, decay, delta rule and gated RMSNorm, plus gated GQA attention with q/k norm and partial RoPE using f32 angles), read from a `.kisi4` file.
+  - All 6 models of KISI sample package 1 (full precision and Q8_0) pass the package's `cek_logit.py`: max difference about 1e-7 against the float64 golden logits, argmax 150/150. This confirms what every tensor means before any Metal kernel is written.
+- **Test:** `TestKisiReader` builds a minimal KISI file with its own writer, independent of the reference package, and checks that a valid file is accepted with a bit-exact value digest, and that each kind of damage is rejected with the right rule.
+
 ## v1.9.2
 Bihaba Modular release 03b is verified with two skill cards switched per request, a tool call the model starts on its own is now always valid, and the Web Console gets a JSON switch. The README is reorganized, and `CITATION.cff` gives the project citation metadata. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline.
 

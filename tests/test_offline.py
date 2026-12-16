@@ -2028,6 +2028,99 @@ class TestToolLockstep(unittest.TestCase):
             self.assertTrue(txt.endswith("}\n</tool_call>"), txt)
 
 
+def _kisi_min(tensors=(("emb", 0, (4, 32), None),), minor=1, prov=b'{"license":"Apache-2.0"}'):
+    """Minimal valid KISI0004 file (spec 4.1 canonical layout), built independently of the reference writer."""
+    import struct as st
+    A = 16384
+    fnv = lambda b: __import__("functools").reduce(lambda h, x: ((h ^ x) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF, b, 0xCBF29CE484222325)
+    dsz = {0: 4, 1: 2, 2: 2}
+    secs = []
+    tdir, payload = b"", b""
+    for name, dt, shape, data in tensors:
+        n = 1
+        for d in shape:
+            n *= d
+        data = data if data is not None else bytes((i * 7) % 251 for i in range(n * dsz[dt]))
+        off = len(payload)
+        payload += data + bytes((-len(data)) % 64)
+        tdir += st.pack("<96sII4QQQiI", name.encode(), dt, len(shape), *(list(shape) + [0] * (4 - len(shape))), off, len(data), -1, 0)
+    layer = st.pack("<8IQQ", 2, 32, 1, 0, 0, 0, 0, 0, 0, 0)
+    modal = bytes(128)
+    parts = [tdir, layer, b"", b"", prov, modal]
+    meta, offs = b"", []
+    for b in parts:
+        offs.append((A + len(meta), len(b)))
+        meta += b + bytes((-len(b)) % 8)
+    pay_off = A + ((len(meta) + A - 1) // A) * A
+    size = pay_off + len(payload)
+    tdir2 = b""   # absolute tensor offsets
+    for i in range(len(tensors)):
+        e = bytearray(tdir[160 * i:160 * (i + 1)])
+        o = st.unpack_from("<Q", e, 136)[0]
+        st.pack_into("<Q", e, 136, pay_off + o)
+        tdir2 += bytes(e)
+    meta = tdir2 + meta[len(tdir2):]
+    hdr = bytearray(A)
+    st.pack_into("<8s12I2I7Q", hdr, 0, b"KISI0004", 4, minor, 1, 32, 1, 0, 0, 0, 4, len(tensors), 0, 1, 0, 0,
+                 size, A, len(meta), fnv(meta), pay_off, len(payload), 0)
+    for i, (o, n) in enumerate(offs):
+        st.pack_into("<QQ", hdr, 120 + 16 * i, o, n)
+    return bytes(hdr) + meta + bytes(pay_off - A - len(meta)) + payload
+
+
+class TestKisiReader(unittest.TestCase):
+    """KISI 4.1 reader (engines/kisi/kisi_reader.h): validates before use, reads values bit-exactly."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        import subprocess
+        cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+        if not cxx:
+            raise unittest.SkipTest("no C++ compiler")
+        cls.tmp = tempfile.mkdtemp()
+        cls.exe = os.path.join(cls.tmp, "kisi_cek")
+        src = Path(__file__).resolve().parents[1] / "engines/kisi/kisi_cek.cpp"
+        r = subprocess.run([cxx, "-std=c++17", "-O1", "-o", cls.exe, str(src)], capture_output=True, text=True)
+        if r.returncode:
+            raise AssertionError(r.stderr[-2000:])
+
+    def _run(self, blob, cmd="check"):
+        import subprocess
+        f = os.path.join(self.tmp, "x.kisi4")
+        with open(f, "wb") as fh:
+            fh.write(blob)
+        return subprocess.run([self.exe, cmd, f], capture_output=True, text=True)
+
+    def test_valid_and_values(self):
+        import struct as st
+        vals = [1.5, -0.0, 3.0e-5, -2.25] * 32
+        blob = _kisi_min(tensors=(("emb", 0, (4, 32), st.pack("<128f", *vals)), ("x.h", 1, (32,), None)))
+        r = self._run(blob)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(self._run(blob, "dump").stdout)
+        fnv = lambda b: __import__("functools").reduce(lambda h, x: ((h ^ x) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF, b, 0xCBF29CE484222325)
+        emb = [t for t in d["tensors"] if t["name"] == "emb"][0]
+        self.assertEqual(emb["value_fnv1a64"], "%016x" % fnv(st.pack("<128f", *vals)))
+        self.assertEqual((d["minor"], d["layers"], d["profile"], d["tokenizer"]), (1, ["delta"], None, None))
+
+    def test_rejects_with_rule(self):
+        blob = bytearray(_kisi_min())
+        cases = {
+            "H05": bytes(blob[:-64]),                                    # truncated download
+            "H11": bytes(blob[:16384 + 3]) + b"\xff" + bytes(blob[16384 + 4:]),   # meta zone changed
+            "H04": bytes(blob[:12]) + (2).to_bytes(4, "little") + bytes(blob[16:]),   # minor 2 > reader (4.1)
+            "H02": b"KISI0003" + bytes(blob[8:]),
+            "H01": bytes(blob[:100]),
+        }
+        for rule, b in cases.items():
+            r = self._run(b)
+            self.assertEqual(r.returncode, 1, rule)
+            self.assertTrue(r.stderr.startswith(rule + ":"), (rule, r.stderr))
+        r = self._run(_kisi_min(prov=b'{"license": oops}'))
+        self.assertTrue(r.stderr.startswith("P01:"), r.stderr)
+
+
 class TestVoiceRegression(unittest.TestCase):
     """cek_suara.py: WER & resample benar; uji_semua punya baris suara (dilewati bila model STT/TTS tidak ada)."""
 
