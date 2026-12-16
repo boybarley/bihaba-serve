@@ -1,6 +1,18 @@
 # Changelog
 
 ## Unreleased (1.9.3.dev1)
+### KISI 4.2 (format_minor 2) in the reader and the Bihaba engine
+- **`kisi_reader.h` reads minor 2:** integrity fields, `tensor_ext`, QPACK (2–8 bit, groups 32/64/128, bit-exact values `fl32(fl32(s·q) + b)`), shards (`.kisi4s`, header SHA-256 and set id), embedded files (C01–C03), self-test (V01–V02), machine-readable provenance (P02), profile family 3 (R04), root hash (D01–D02) and Ed25519 signature (G01–G02). `MINOR_MAX` is 2.
+  - JSON rules follow Python `json.loads`, which the reference reader uses (for example `"version": 1.0` and `"signing": null`).
+- **`kisi_cek verify FILE`:** rule D03, hashes every tensor's bytes against its SHA-256.
+- **Conformance kit v2 (package 2):** minor 0 63/63, minor 1 10/10, minor 2 54/54, Level 2 14/14. All 113 invalid vectors are rejected with the exact rule ID from the manifest. The `dump` output of all 9 mini models in package 2 equals `ref/kisi_ref.py dump`, value digests of QPACK tensors included, and `verify` passes on all 9.
+- **Bihaba engine runs QPACK:** QPACK is the MLX affine bitstream, so 2/3/4/8-bit weights with groups 32/64 run zero-copy on the existing kernels.
+  - Scales and biases of the majority type (FP16 or BF16) stay zero-copy; F32 scales, or a minority type, are converted once at load.
+  - 5/6-bit and group 128 are reported as unsupported, never as damaged; so are sharded files.
+  - The engine keeps its fixed kernel shapes (head_dim 256, DeltaNet key head 128). The package's mini models (head_dim 32) are therefore reported as unsupported architectures.
+- **`banding_kisi_mlx.py`** also measures `qwen35-08b_qpack4/8.kisi4` when present. The MLX side quantises the same matrices as the KISI converter (all except DeltaNet `a`/`b`): QPACK b-bit group g against `nn.quantize` b-bit group g, which is byte-identical; Q8_0 against 8-bit group 32.
+- **Measured against mlx_lm 0.32.2 (M1 Max, Qwen3.5-0.8B, 96-token prompt, 128 greedy tokens):** BF16 prefill 41.0 vs 49.8 ms and decode 157.7 vs 149.1 tok/s; Q8 prefill 36.0 vs 47.1 ms and decode 253.1 vs 207.1 tok/s. All 128 greedy tokens are identical to MLX in both formats.
+
 ### Bihaba engine runs KISI 4.1 files (Qwen3.5 hybrid, profile family 1)
 - **`bihaba-kisi MODEL.kisi4 …`:** the engine opens a `.kisi4` file directly. `kisi::File` checks every container rule first, maps the file read-only, and the whole payload becomes one Metal buffer with no copy.
   - Hyper-parameters come from the KISI profile, which is normative; tokenizer and EOS come from the file's folder.

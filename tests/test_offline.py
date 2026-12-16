@@ -2069,7 +2069,7 @@ def _kisi_min(tensors=(("emb", 0, (4, 32), None),), minor=1, prov=b'{"license":"
 
 
 class TestKisiReader(unittest.TestCase):
-    """KISI 4.1 reader (engines/kisi/kisi_reader.h): validates before use, reads values bit-exactly."""
+    """KISI 4.2 reader (engines/kisi/kisi_reader.h): validates before use, reads values bit-exactly."""
 
     @classmethod
     def setUpClass(cls):
@@ -2109,7 +2109,7 @@ class TestKisiReader(unittest.TestCase):
         cases = {
             "H05": bytes(blob[:-64]),                                    # truncated download
             "H11": bytes(blob[:16384 + 3]) + b"\xff" + bytes(blob[16384 + 4:]),   # meta zone changed
-            "H04": bytes(blob[:12]) + (2).to_bytes(4, "little") + bytes(blob[16:]),   # minor 2 > reader (4.1)
+            "H04": bytes(blob[:12]) + (3).to_bytes(4, "little") + bytes(blob[16:]),   # minor 3 > reader (4.2)
             "H02": b"KISI0003" + bytes(blob[8:]),
             "H01": bytes(blob[:100]),
         }

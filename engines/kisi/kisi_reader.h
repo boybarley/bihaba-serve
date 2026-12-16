@@ -28,7 +28,7 @@
 namespace kisi {
 
 constexpr uint64_t ALIGN = 16384, TENSOR_ALIGN = 64;
-constexpr uint32_t MINOR_MAX = 1;   // spec 4.1 (minor 2 is accepted only once all its rules are implemented)
+constexpr uint32_t MINOR_MAX = 2;   // spec 4.2: minors 0, 1 and 2
 constexpr uint32_t NONE32 = 0xFFFFFFFFu;
 
 enum DType : uint32_t { F32 = 0, F16 = 1, BF16 = 2, Q8_0 = 3, Q4_0_QS = 4, Q4_0_SC = 5, I32 = 6, U8 = 7, QPACK = 8 };
@@ -115,6 +115,7 @@ public:
 
     bool open(const std::string& path) {
         close();
+        path_ = path;
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) return fail("X00", "cannot open " + path);
         struct stat st{};
@@ -125,14 +126,40 @@ public:
         ::close(fd);
         if (m == MAP_FAILED) return fail("X00", "mmap failed");
         base_ = static_cast<const uint8_t*>(m);
-        return header() && tensors() && layers() && tokenizer() && special() && provenance() && modality() && profile();
+        return header() && shards() && tensor_ext() && tensors() && layers() && tokenizer() && special() && provenance() &&
+               modality() && profile() && files() && selftest() && root() && signature();
     }
     void close() {
         if (base_) munmap(const_cast<uint8_t*>(base_), size_);
+        for (auto& sh : shards_) if (sh.base) munmap(const_cast<uint8_t*>(sh.base), sh.file_size);
         base_ = nullptr; size_ = 0;
-        tensors_.clear(); by_name_.clear(); layers_.clear(); specials_.clear();
-        tok_ = Tokenizer{}; prof_ = Profile{}; prov_.clear(); err_.clear();
+        tensors_.clear(); by_name_.clear(); layers_.clear(); specials_.clear(); shards_.clear(); ext_.clear(); files_.clear(); qidx_.clear();
+        tok_ = Tokenizer{}; prof_ = Profile{}; prov_.clear(); err_.clear(); selftest_ = JVal{}; has_selftest_ = false;
+        hash_alg_ = sig_alg_ = 0; std::memset(root_, 0, 32); std::memset(sig_, 0, 64);
     }
+
+    // Rule D03 (verify mode): every tensor's stored bytes hash to its SHA-256. Reads the whole payload.
+    bool verify_payload(uint64_t* hashed = nullptr) {
+        if (!need(minor_ >= 2 && hash_alg_ == 1, "D03", "file carries no tensor digests")) return false;
+        uint64_t n = 0;
+        for (const Tensor& t : tensors_) {
+            uint8_t h[32]; sha256(t.data, t.bytes, h);
+            if (!need(std::memcmp(h, t.sha256, 32) == 0, "D03", "tensor " + t.name + ": SHA-256 mismatch")) return false;
+            n += t.bytes;
+        }
+        if (hashed) *hashed = n;
+        return true;
+    }
+    struct Shard { std::string name; uint64_t file_size = 0; uint8_t header_sha256[32]; const uint8_t* base = nullptr; };
+    uint32_t hash_alg() const { return hash_alg_; }
+    uint32_t sig_alg() const { return sig_alg_; }
+    const uint8_t* root_hash() const { return root_; }
+    const std::vector<Shard>& shard_list() const { return shards_; }
+    const std::vector<EmbeddedFile>& embedded_files() const { return files_; }
+    const EmbeddedFile* file(const std::string& n) const { for (const auto& f : files_) if (f.name == n) return &f; return nullptr; }
+    const uint8_t* file_data(const EmbeddedFile& f) const { return base_ + f.offset; }   // absolute offset
+    bool has_selftest() const { return has_selftest_; }
+    const JVal& selftest_json() const { return selftest_; }
 
     const std::string& error() const { return err_; }
     const uint8_t* base() const { return base_; }
@@ -186,6 +213,26 @@ public:
             }
             return true;
         }
+        case QPACK: {                                                      // spec 5.6: fl32(fl32(s × q) + b), no FMA
+            if (t.scales < 0 || t.biases < 0) return false;
+            std::vector<float> sc, bi;
+            if (!values(tensors_[t.scales], sc) || !values(tensors_[t.biases], bi)) return false;
+            const uint64_t cols = t.cols(), rows = n / cols, rb = cols * t.qbits / 8, gpr = cols / t.qgroup;
+            const uint32_t b = t.qbits, mask = (1u << b) - 1;
+            for (uint64_t r = 0; r < rows; ++r) {
+                const uint8_t* row = p + r * rb;
+                for (uint64_t j = 0; j < cols; ++j) {
+                    const uint64_t bit = j * b, byte = bit / 8, sh = bit % 8;
+                    uint32_t w = row[byte];
+                    if (sh + b > 8) w |= uint32_t(row[byte + 1]) << 8;
+                    const float q = float((w >> sh) & mask);
+                    const uint64_t g = r * gpr + j / t.qgroup;
+                    volatile float m = sc[g] * q;                          // separate f32 rounding (no fused multiply-add)
+                    out[r * cols + j] = m + bi[g];
+                }
+            }
+            return true;
+        }
         }
         return false;
     }
@@ -222,25 +269,105 @@ private:
         if (!need(n_tensors_ <= 65536, "H06", "n_tensors too large")) return false;
         if (!need(preset_ <= 3 && modal_mask_ <= 15 && (modal_mask_ & 1), "H06", "preset/modal_mask invalid")) return false;
         if (!need(pad0 == 0 && pad1 == 0, "H07", "header padding not zero")) return false;
-        for (uint64_t i = 376; i < ALIGN; ++i) if (d[i]) return fail("H07", "header reserved bytes not zero");
+        if (minor_ < 2) {
+            for (uint64_t i = 376; i < ALIGN; ++i) if (d[i]) return fail("H07", "header reserved bytes not zero");
+        } else {                                                         // integrity fields (spec 4.4)
+            hash_alg_ = rd<uint32_t>(d + 376); sig_alg_ = rd<uint32_t>(d + 416);
+            const uint32_t hflags = rd<uint32_t>(d + 380), spad = rd<uint32_t>(d + 420);
+            std::memcpy(root_, d + 384, 32); std::memcpy(sig_, d + 424, 64);
+            bool z = hflags == 0 && spad == 0;
+            for (uint64_t i = 488; z && i < ALIGN; ++i) z = d[i] == 0;
+            if (!need(z, "H07", "header reserved bytes not zero")) return false;
+            if (!need(hash_alg_ <= 1, "D01", "hash_alg unknown")) return false;
+            if (!need(hash_alg_ == 1 || all_zero(root_, 32), "D01", "root must be zero when hash_alg is 0")) return false;
+            if (!need(sig_alg_ <= 1, "G01", "sig_alg unknown")) return false;
+            if (!need(sig_alg_ == 1 || all_zero(sig_, 64), "G01", "signature must be zero when sig_alg is 0")) return false;
+            if (!need(sig_alg_ == 0 || hash_alg_ == 1, "G01", "a signature needs hash_alg 1")) return false;
+        }
         if (!need(meta_off == ALIGN && meta_bytes_ > 0 && meta_bytes_ <= (256ull << 20) && fits(meta_off, meta_bytes_, size_),
                   "H08", "meta zone outside the file")) return false;
         const uint64_t meta_end = meta_off + meta_bytes_;
         if (!need(payload_off_ % ALIGN == 0 && payload_off_ >= meta_end && fits(payload_off_, payload_bytes_, size_) &&
                   payload_off_ + payload_bytes_ == size_, "H09", "payload zone invalid")) return false;
-        const uint32_t used = minor_ == 0 ? 6 : 7;
+        const uint32_t used = minor_ == 0 ? 6 : minor_ == 1 ? 7 : 11;
         for (int i = 0; i < 16; ++i) {
             const uint64_t o = rd<uint64_t>(d + 120 + 16 * i), n = rd<uint64_t>(d + 128 + 16 * i);
             sec_[i][0] = sec_[i][1] = 0; has_sec_[i] = false;
             if (uint32_t(i) >= used) { if (!need(o == 0 && n == 0, "H10", "unused section slot must be zero")) return false; continue; }
-            if (i == 6 && o == 0 && n == 0) continue;                       // profile is optional
+            if ((i == 6 || i == 8 || i == 9 || i == 10) && o == 0 && n == 0) continue;   // optional: profile, files, shards, selftest
             if (!need(o >= meta_off && o % 8 == 0 && fits(o, n, meta_end), "H10", "section outside the meta zone")) return false;
             sec_[i][0] = o; sec_[i][1] = n; has_sec_[i] = true;
         }
         return need(fnv1a64(d + meta_off, meta_bytes_) == meta_hash_, "H11", "meta zone hash mismatch");
     }
 
-    static uint64_t nbytes(uint32_t dt, const uint64_t* shape, uint32_t ndim) {
+    static bool all_zero(const uint8_t* p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i]) return false; return true; }
+
+    // ---- shards (spec 18) ----
+    bool shards() {
+        if (!has_sec_[9]) return true;
+        const uint64_t o = sec_[9][0], n = sec_[9][1];
+        if (!need(n >= 32, "F01", "shard section too small")) return false;
+        const uint8_t* h = base_ + o;
+        const uint32_t count = rd<uint32_t>(h), pad = rd<uint32_t>(h + 4);
+        std::memcpy(set_id_, h + 8, 16);
+        if (!need(count >= 1 && count <= 4096 && pad == 0 && all_zero(h + 24, 8), "F01", "shard section header invalid")) return false;
+        if (!need(n == 32 + 160ull * count, "F01", "shard section size != 32 + 160 * count")) return false;
+        const size_t slash = path_.rfind('/');
+        const std::string folder = slash == std::string::npos ? std::string(".") : path_.substr(0, slash);
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint8_t* r = h + 32 + 160ull * k;
+            uint32_t z = 0; while (z < 96 && r[z]) ++z;
+            bool ok = z > 0 && z < 96;
+            for (uint32_t i = 0; ok && i < z; ++i) ok = r[i] >= 0x21 && r[i] <= 0x7E && r[i] != '/' && r[i] != '\\';
+            ok = ok && all_zero(r + z, 96 - z);
+            const std::string name(reinterpret_cast<const char*>(r), ok ? z : 0);
+            ok = ok && name.size() > 7 && name.compare(name.size() - 7, 7, ".kisi4s") == 0;
+            for (const auto& sh : shards_) ok = ok && sh.name != name;
+            if (!need(ok, "F01", "shard " + std::to_string(k + 1) + ": name invalid")) return false;
+            const uint64_t fsize = rd<uint64_t>(r + 96), poff = rd<uint64_t>(r + 104), pbytes = rd<uint64_t>(r + 112), resv = rd<uint64_t>(r + 120);
+            if (!need(poff == ALIGN && fsize >= ALIGN && pbytes == fsize - ALIGN && resv == 0, "F01",
+                      "shard " + std::to_string(k + 1) + ": sizes invalid")) return false;
+            Shard sh; sh.name = name; sh.file_size = fsize; std::memcpy(sh.header_sha256, r + 128, 32);
+            const int fd = ::open((folder + "/" + name).c_str(), O_RDONLY);
+            if (!need(fd >= 0, "F02", "shard " + name + " missing or unreadable")) return false;
+            struct stat st{};
+            const bool st_ok = fstat(fd, &st) == 0;
+            if (!st_ok || uint64_t(st.st_size) != fsize) { ::close(fd); return fail("F02", "shard " + name + ": size does not match"); }
+            void* m = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+            ::close(fd);
+            if (!need(m != MAP_FAILED, "F02", "shard " + name + " missing or unreadable")) return false;
+            sh.base = static_cast<const uint8_t*>(m);
+            shards_.push_back(sh);
+            const uint8_t* b = sh.base;
+            uint8_t hs[32]; sha256(b, ALIGN, hs);
+            if (!need(std::memcmp(hs, sh.header_sha256, 32) == 0, "F02", "shard " + name + ": header SHA-256 mismatch")) return false;
+            const bool hdr = std::memcmp(b, "KISISHD1", 8) == 0 && rd<uint32_t>(b + 8) == 4 && rd<uint32_t>(b + 12) == 2 &&
+                             rd<uint32_t>(b + 16) == k + 1 && rd<uint32_t>(b + 20) == count && rd<uint64_t>(b + 24) == fsize &&
+                             rd<uint64_t>(b + 32) == ALIGN && rd<uint64_t>(b + 40) == pbytes && std::memcmp(b + 48, set_id_, 16) == 0 &&
+                             all_zero(b + 64, ALIGN - 64);
+            if (!need(hdr, "F02", "shard " + name + ": header does not match the model")) return false;
+        }
+        return true;
+    }
+
+    // ---- tensor_ext (spec 5.5) ----
+    struct Ext { uint32_t shard; uint8_t qmode, qbits; uint16_t qgroup; uint32_t scales, biases; uint8_t sha[32]; };
+    bool tensor_ext() {
+        if (minor_ < 2) return true;
+        const uint64_t o = sec_[7][0], n = sec_[7][1];
+        if (!need(n == uint64_t(n_tensors_) * 48, "X01", "tensor_ext size != n_tensors * 48")) return false;
+        ext_.resize(n_tensors_);
+        for (uint32_t i = 0; i < n_tensors_; ++i) {
+            const uint8_t* e = base_ + o + 48ull * i;
+            Ext& x = ext_[i];
+            x.shard = rd<uint32_t>(e); x.qmode = e[4]; x.qbits = e[5]; x.qgroup = rd<uint16_t>(e + 6);
+            x.scales = rd<uint32_t>(e + 8); x.biases = rd<uint32_t>(e + 12); std::memcpy(x.sha, e + 16, 32);
+        }
+        return true;
+    }
+
+    static uint64_t nbytes(uint32_t dt, const uint64_t* shape, uint32_t ndim, uint32_t qbits = 0) {
         if (ndim < 1 || ndim > 4) return 0;
         uint64_t n = 1;
         for (uint32_t i = 0; i < ndim; ++i) {
@@ -255,6 +382,7 @@ private:
         case U8: return n;
         case Q8_0: return cols % 32 ? 0 : n / 32 * 34;
         case Q4_0_QS: return cols % 32 ? 0 : n / 2;
+        case QPACK: return (!qbits_ok(qbits) || (cols * qbits) % 32) ? 0 : n * qbits / 8;
         }
         return 0;
     }
@@ -276,15 +404,57 @@ private:
             for (int k = 0; k < 4; ++k) t.shape[k] = rd<uint64_t>(e + 104 + 8 * k);
             t.offset = rd<uint64_t>(e + 136); t.bytes = rd<uint64_t>(e + 144); t.layer = rd<int32_t>(e + 152);
             const uint32_t pad = rd<uint32_t>(e + 156);
-            if (!need(t.dtype < 8 && pad == 0, "T04", "tensor " + t.name + ": unknown dtype or padding")) return false;
+            if (!need(t.dtype < (minor_ >= 2 ? 9u : 8u) && pad == 0, "T04", "tensor " + t.name + ": unknown dtype or padding")) return false;
             if (!need(t.ndim >= 1 && t.ndim <= 4, "T05", "tensor " + t.name + ": ndim")) return false;
             for (uint32_t k = t.ndim; k < 4; ++k) if (t.shape[k]) return fail("T05", "tensor " + t.name + ": unused dims not zero");
-            const uint64_t want = nbytes(t.dtype, t.shape, t.ndim);
-            if (!need(want != 0 && want == t.bytes, "T06", "tensor " + t.name + ": bytes do not match dtype/shape")) return false;
-            if (!need(t.offset % TENSOR_ALIGN == 0 && t.offset >= payload_off_ && fits(t.offset, t.bytes, size_), "T07",
-                      "tensor " + t.name + " outside the payload zone")) return false;
+            Ext x{0, 0, 0, 0, NONE32, NONE32, {0}};
+            if (!ext_.empty()) x = ext_[i];
+            if (t.dtype == QPACK) {
+                if (!need(x.qmode == 1 && qbits_ok(x.qbits) && (x.qgroup == 32 || x.qgroup == 64 || x.qgroup == 128), "Q01",
+                          "tensor " + t.name + ": QPACK needs qmode 1, qbits 2/3/4/5/6/8, qgroup 32/64/128")) return false;
+                const uint64_t want = nbytes(t.dtype, t.shape, t.ndim, x.qbits);
+                if (!need(t.cols() % x.qgroup == 0 && want != 0 && want == t.bytes, "Q02",
+                          "tensor " + t.name + ": cols, bits, group and bytes inconsistent")) return false;
+                t.qbits = x.qbits; t.qgroup = x.qgroup;
+            } else {
+                if (!need(x.qmode == 0 && x.qbits == 0 && x.qgroup == 0 && x.scales == NONE32 && x.biases == NONE32, "Q04",
+                          "tensor " + t.name + ": quantisation fields set on a non-QPACK tensor")) return false;
+                const uint64_t want = nbytes(t.dtype, t.shape, t.ndim);
+                if (!need(want != 0 && want == t.bytes, "T06", "tensor " + t.name + ": bytes do not match dtype/shape")) return false;
+            }
+            t.shard = x.shard;
+            if (x.shard == 0) {
+                if (!need(t.offset % TENSOR_ALIGN == 0 && t.offset >= payload_off_ && fits(t.offset, t.bytes, size_), "T07",
+                          "tensor " + t.name + " outside the payload zone")) return false;
+                t.data = base_ + t.offset;
+            } else {
+                if (!need(x.shard <= shards_.size(), "F03", "tensor " + t.name + ": shard does not exist")) return false;
+                const Shard& sh = shards_[x.shard - 1];
+                if (!need(t.offset % TENSOR_ALIGN == 0 && t.offset >= ALIGN && fits(t.offset, t.bytes, sh.file_size), "F03",
+                          "tensor " + t.name + " outside the payload of its shard")) return false;
+                t.data = sh.base + t.offset;
+            }
             if (!need(t.layer >= -1 && t.layer < int32_t(n_layers_), "T08", "tensor " + t.name + ": layer index")) return false;
-            t.data = base_ + t.offset;
+            t.has_sha = !ext_.empty(); std::memcpy(t.sha256, x.sha, 32);
+            qidx_.push_back({x.scales, x.biases});
+        }
+        for (uint32_t i = 0; i < n_tensors_; ++i) {                          // QPACK companions (spec 5.6)
+            Tensor& t = tensors_[i];
+            if (t.dtype != QPACK) continue;
+            const uint32_t isc = qidx_[i].first, ibi = qidx_[i].second;
+            if (!need(isc != ibi, "Q03", "tensor " + t.name + ": scales and biases must be two tensors")) return false;
+            uint64_t want[4] = {0, 0, 0, 0};
+            for (uint32_t k = 0; k < t.ndim; ++k) want[k] = t.shape[k];
+            want[t.ndim - 1] = t.cols() / t.qgroup;
+            for (uint32_t idx : {isc, ibi}) {
+                if (!need(idx < n_tensors_ && idx != i, "Q03", "tensor " + t.name + ": scales/biases index invalid")) return false;
+                const Tensor& c = tensors_[idx];
+                bool ok = (c.dtype == F16 || c.dtype == BF16 || c.dtype == F32) && c.ndim == t.ndim;
+                for (uint32_t k = 0; ok && k < t.ndim; ++k) ok = c.shape[k] == want[k];
+                if (!need(ok, "Q03", "tensor " + t.name + ": scales/biases must be F16/BF16/F32 of the group shape")) return false;
+            }
+            if (!need(tensors_[isc].dtype == tensors_[ibi].dtype, "Q03", "tensor " + t.name + ": scales and biases must share a dtype")) return false;
+            t.scales = int32_t(isc); t.biases = int32_t(ibi);
         }
         for (const Tensor& t : tensors_) {                                   // Q4_0 siblings (spec 5.3)
             if (t.dtype != Q4_0_QS && t.dtype != Q4_0_SC) continue;
@@ -334,7 +504,8 @@ private:
         tok_.kind = rd<uint32_t>(h); tok_.n_entries = rd<uint32_t>(h + 4); tok_.n_merges = rd<uint32_t>(h + 8);
         tok_.byte_fallback = rd<uint32_t>(h + 12); tok_.teacher_hash = rd<uint64_t>(h + 80);
         const uint8_t* te = h + 16; const void* nul = std::memchr(te, 0, 64);
-        if (!need(tok_.kind <= 2 && tok_.n_entries == vocab_ && tok_.byte_fallback <= 1 && nul, "K02", "tokenizer header invalid")) return false;
+        const bool ent_ok = minor_ < 2 ? tok_.n_entries == vocab_ : (tok_.n_entries >= 1 && tok_.n_entries <= vocab_);
+        if (!need(tok_.kind <= 2 && ent_ok && tok_.byte_fallback <= 1 && nul, "K02", "tokenizer header invalid")) return false;
         if (!need(tok_.kind == 1 || tok_.n_merges == 0, "K02", "n_merge only allowed for BPE")) return false;
         tok_.teacher.assign(reinterpret_cast<const char*>(te), static_cast<const uint8_t*>(nul) - te);
         uint64_t p = o + 88; const uint64_t end = o + n;
@@ -445,6 +616,37 @@ private:
         const bool ok = j.val() && (j.ws(), j.p == j.e);
         if (!need(ok, "P01", "provenance card is not valid UTF-8 JSON")) return false;
         prov_.assign(reinterpret_cast<const char*>(p), n);
+        JVal card;
+        JParser jp(p, n);
+        if (!need(jp.parse(card) && card.t == JVal::OBJ, "P01", "provenance card must be a JSON object")) return false;
+        signing_ = false;
+        if (minor_ >= 2) {                                                   // P02 (spec 9)
+            const JVal* lic = card.get("license");
+            if (!need(lic && lic->is_nonempty_str(), "P02", "provenance needs a non-empty license (SPDX expression)")) return false;
+            const JVal* cr = card.get("creator");
+            if (!need(!cr || cr->is_nonempty_str(), "P02", "creator must be a non-empty string")) return false;
+            const JVal* data = card.get("data");
+            bool dok = !data || data->t == JVal::ARR;
+            if (data && dok)
+                for (const JVal& x : data->a) {
+                    const JVal *nm = x.t == JVal::OBJ ? x.get("name") : nullptr, *li = x.t == JVal::OBJ ? x.get("license") : nullptr;
+                    dok = dok && nm && nm->is_nonempty_str() && li && li->is_nonempty_str();
+                }
+            if (!need(dok, "P02", "data must be a list of {name, license}")) return false;
+            const JVal* sg = card.get("signing");
+            if (sg && sg->t != JVal::NUL) {                                  // JSON null counts as absent (Python: None)
+                signing_ = true;
+                const JVal* alg = sg->t == JVal::OBJ ? sg->get("alg") : nullptr;
+                const JVal* sgn = sg->t == JVal::OBJ ? sg->get("signer") : nullptr;
+                const JVal* pk = sg->t == JVal::OBJ ? sg->get("public_key") : nullptr;
+                bool ok2 = sg->t == JVal::OBJ && alg && alg->t == JVal::STR && alg->s == "ed25519" && sgn && sgn->is_nonempty_str();
+                if (pk) ok2 = ok2 && pk->t == JVal::STR && pk->s.size() == 64 &&
+                              std::all_of(pk->s.begin(), pk->s.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+                else ok2 = false;                                            // default "" has length 0
+                if (!need(ok2, "P02", "signing must be {alg: ed25519, public_key: 64 lowercase hex, signer}")) return false;
+                for (int i = 0; i < 32; ++i) pubkey_[i] = uint8_t(std::stoi(pk->s.substr(2 * i, 2), nullptr, 16));
+            }
+        }
         return true;
     }
 
@@ -475,9 +677,12 @@ private:
         if (!need(n >= 8, "R01", "profile section too small")) return false;
         const uint8_t* p = base_ + o;
         prof_.present = true; prof_.family = rd<uint32_t>(p); prof_.version = rd<uint32_t>(p + 4); prof_.bytes = n;
-        if (!(minor_ >= 1 && (prof_.family == 1 || prof_.family == 2))) return true;    // unknown family: opaque, valid
-        if (!need(n == 256 && prof_.version == 1, "R02", "profile family must be 256 bytes, version 1")) return false;
-        for (uint64_t i = 120; i < 256; ++i) if (p[i]) return fail("R02", "profile reserved bytes not zero");
+        const bool f3 = minor_ >= 2 && prof_.family == 3;
+        if (!(minor_ >= 1 && (prof_.family == 1 || prof_.family == 2 || f3))) return true;   // unknown family: opaque, valid
+        if (!need(n == (f3 ? 512u : 256u) && prof_.version == 1, "R02", "profile family has the wrong size or version")) return false;
+        if (f3) {
+            if (!need(all_zero(p + 120, 8) && all_zero(p + 128 + 124, 512 - 128 - 124), "R02", "profile reserved bytes not zero")) return false;
+        } else if (!need(all_zero(p + 120, 136), "R02", "profile reserved bytes not zero")) return false;
         uint32_t u[24]; for (int i = 0; i < 24; ++i) u[i] = rd<uint32_t>(p + 4 * i);
         Profile& P = prof_;
         P.known = true;
@@ -490,7 +695,181 @@ private:
                   "profile does not match the header")) return false;
         if (!need(P.tie <= 1 && P.norm_plus_one <= 1 && P.angle_f32 <= 1 && P.has_tokenizer <= 1 && P.attn_plain <= 1, "R03",
                   "profile flags must be 0 or 1")) return false;
-        return need(tok_.present == bool(P.has_tokenizer), "R03", "has_tokenizer does not match section");
+        if (!need(tok_.present == bool(P.has_tokenizer), "R03", "has_tokenizer does not match section")) return false;
+        if (!f3) return true;
+        const uint8_t* e = p + 128;
+        Profile3& X = P.x3;
+        uint32_t* f[] = {&X.num_experts, &X.top_k, &X.moe_ffn, &X.shared_ffn, &X.norm_topk, &X.hc_count, &X.hc_lowrank, &X.ple_dim,
+                         &X.ple_conv_k, &X.ngram_size, &X.heads_per_ngram, &X.ix_heads, &X.ix_kv_heads, &X.ix_head_dim, &X.ix_budget,
+                         &X.ix_compress};
+        for (int i = 0; i < 16; ++i) *f[i] = rd<uint32_t>(e + 4 * i);
+        X.ngram_vocab_base = rd<uint64_t>(e + 64); X.output_gate = rd<uint32_t>(e + 72); X.pad1 = rd<uint32_t>(e + 76);
+        std::memcpy(X.ple_layers, e + 80, 32);
+        for (int i = 0; i < 3; ++i) X.mrope[i] = rd<uint32_t>(e + 112 + 4 * i);
+        bool high = false;                                                   // a ple_layers bit at or above n_layers
+        for (uint32_t b = n_layers_; b < 256; ++b) high = high || ((X.ple_layers[b / 8] >> (b % 8)) & 1);
+        return need(X.num_experts == num_experts_ && X.top_k == top_k_ && X.top_k >= 1 && X.top_k <= X.num_experts && X.moe_ffn >= 1 &&
+                    X.norm_topk <= 1 && X.output_gate <= 1 && X.pad1 == 0 && !high &&
+                    (X.ix_heads == 0 || (X.ix_compress >= 1 && X.ix_head_dim >= 1)), "R04", "family 3 MoE/extension fields invalid");
+    }
+
+    // ---- embedded files (spec 17) ----
+    bool files() {
+        if (!has_sec_[8]) return true;
+        const uint64_t o = sec_[8][0], n = sec_[8][1];
+        if (!need(n >= 8, "C01", "files section too small")) return false;
+        const uint32_t count = rd<uint32_t>(base_ + o), pad = rd<uint32_t>(base_ + o + 4);
+        if (!need(count >= 1 && count <= 1024 && pad == 0 && n >= 8 + 144ull * count, "C01", "files section header invalid")) return false;
+        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint8_t* r = base_ + o + 8 + 144ull * k;
+            uint32_t z = 0; while (z < 96 && r[z]) ++z;
+            bool ok = z > 0 && z < 96;
+            for (uint32_t i = 0; ok && i < z; ++i) ok = r[i] >= 0x21 && r[i] <= 0x7E && r[i] != '\\';
+            ok = ok && all_zero(r + z, 96 - z);
+            const std::string name(reinterpret_cast<const char*>(r), ok ? z : 0);
+            if (ok) {                                                       // '/'-separated parts: none empty, '.' or '..'
+                size_t a = 0;
+                for (;;) {
+                    const size_t b = name.find('/', a);
+                    const std::string part = name.substr(a, b == std::string::npos ? std::string::npos : b - a);
+                    ok = ok && !part.empty() && part != "." && part != "..";
+                    if (b == std::string::npos) break;
+                    a = b + 1;
+                }
+            }
+            for (const auto& f : files_) ok = ok && f.name != name;
+            if (!need(ok, "C01", "file " + std::to_string(k) + ": name invalid")) return false;
+            const uint64_t off = rd<uint64_t>(r + 96), nb = rd<uint64_t>(r + 104);
+            if (!need(off >= 8 + 144ull * count && off % 8 == 0 && fits(off, nb, n), "C01", "file " + name + " outside the section")) return false;
+            ranges.push_back({off, off + nb});
+            const uint8_t* body = base_ + o + off;
+            EmbeddedFile ef{name, o + off, nb, {0}};
+            std::memcpy(ef.sha256, r + 112, 32);
+            uint8_t h[32]; sha256(body, nb, h);
+            if (!need(std::memcmp(h, ef.sha256, 32) == 0, "C02", "file " + name + ": SHA-256 mismatch")) return false;
+            const size_t sl = name.rfind('/');
+            const std::string bn = sl == std::string::npos ? name : name.substr(sl + 1);
+            if (bn == "config.json" || bn == "generation_config.json" || bn == "tokenizer.json" || bn == "tokenizer_config.json") {
+                JVal v; JParser jp(body, nb);
+                if (!need(utf8_ok(body, nb) && jp.parse(v) && v.t == JVal::OBJ, "C03", "file " + name + " must be a UTF-8 JSON object")) return false;
+            } else if (name.size() >= 6 && name.compare(name.size() - 6, 6, ".jinja") == 0) {
+                if (!need(utf8_ok(body, nb), "C03", "file " + name + " must be UTF-8")) return false;
+            }
+            files_.push_back(ef);
+        }
+        std::sort(ranges.begin(), ranges.end());
+        for (size_t i = 1; i < ranges.size(); ++i)
+            if (!need(ranges[i - 1].second <= ranges[i].first, "C01", "embedded files overlap")) return false;
+        return true;
+    }
+
+    // ---- self-test (spec 19), same type rules as Python json + isinstance ----
+    static bool is_id_list(const JVal* x) {
+        if (!x || x->t != JVal::ARR) return false;
+        for (const JVal& v : x->a) if (v.t != JVal::INT) return false;
+        return true;
+    }
+    static bool is_num(const JVal* x) { return x && x->is_num_finite(); }
+    bool selftest() {
+        if (!has_sec_[10]) return true;
+        const uint8_t* p = base_ + sec_[10][0];
+        const uint64_t n = sec_[10][1];
+        JVal st; JParser jp(p, n);
+        if (!need(utf8_ok(p, n) && jp.parse(st), "V01", "selftest is not UTF-8 JSON")) return false;
+        const JVal* ver = st.t == JVal::OBJ ? st.get("version") : nullptr;
+        const bool v1 = ver && ((ver->t == JVal::INT && !ver->i_big && ver->i == 1) || (ver->t == JVal::FLT && ver->f == 1.0) ||
+                                (ver->t == JVal::BOOL && ver->b));          // Python: 1 == 1.0 == True
+        if (!need(v1, "V01", "selftest must be an object with version 1")) return false;
+        static const JVal empty_arr = [] { JVal a; a.t = JVal::ARR; return a; }();
+        const JVal* tk = st.get("tokenize"); if (!tk) tk = &empty_arr;
+        const JVal* ch = st.get("chat"); if (!ch) ch = &empty_arr;
+        const JVal* ge = st.get("generate"); if (!ge) ge = &empty_arr;
+        bool ok = tk->t == JVal::ARR;
+        for (size_t i = 0; ok && i < tk->a.size(); ++i) {
+            const JVal& c = tk->a[i];
+            ok = c.t == JVal::OBJ && c.get("text") && c.get("text")->t == JVal::STR && is_id_list(c.get("ids"));
+        }
+        if (!need(ok, "V01", "tokenize cases must be {text, ids}")) return false;
+        ok = ch->t == JVal::ARR;
+        for (size_t i = 0; ok && i < ch->a.size(); ++i) {
+            const JVal& c = ch->a[i];
+            const JVal* ms = c.t == JVal::OBJ ? c.get("messages") : nullptr;
+            ok = ms && ms->t == JVal::ARR;
+            for (size_t j = 0; ok && j < ms->a.size(); ++j) {
+                const JVal& m = ms->a[j];
+                ok = m.t == JVal::OBJ && m.get("role") && m.get("role")->t == JVal::STR && m.get("content") && m.get("content")->t == JVal::STR;
+            }
+            const JVal* agp = ok ? c.get("add_generation_prompt") : nullptr;
+            ok = ok && (!agp || agp->t == JVal::BOOL) && c.get("text") && c.get("text")->t == JVal::STR;
+        }
+        if (!need(ok, "V01", "chat cases must be {messages, add_generation_prompt, text}")) return false;
+        if (!need(ge->t == JVal::ARR, "V01", "generate must be a list")) return false;
+        for (const JVal& c : ge->a) {
+            const JVal* in = c.t == JVal::OBJ ? c.get("input_ids") : nullptr;
+            const JVal* gr = in ? c.get("greedy_ids") : nullptr;
+            const JVal* top = in ? c.get("top") : nullptr;
+            const JVal* mm = in ? c.get("min_margin") : nullptr;
+            const JVal* at = in ? c.get("atol") : nullptr;
+            const bool cok = is_id_list(in) && !in->a.empty() && is_id_list(gr) && top && top->t == JVal::ARR && is_num(mm) && is_num(at) &&
+                             mm->num() >= 0 && at->num() >= 0;
+            if (!need(cok, "V01", "generate cases must be {input_ids, greedy_ids, top, min_margin, atol}")) return false;
+            if (!need(top->a.size() == gr->a.size(), "V02", "one top list per generated token")) return false;
+            for (size_t k = 0; k < top->a.size(); ++k) {
+                const JVal& step = top->a[k];
+                bool sok = step.t == JVal::ARR && step.a.size() >= 2;
+                for (size_t j = 0; sok && j < step.a.size(); ++j) {
+                    const JVal& e = step.a[j];
+                    sok = e.t == JVal::ARR && e.a.size() == 2 && e.a[0].t == JVal::INT && e.a[1].is_num_finite();
+                }
+                if (!need(sok, "V02", "top lists must hold at least two [id, logit] pairs")) return false;
+                bool sorted = true;
+                for (size_t j = 1; j < step.a.size(); ++j) sorted = sorted && step.a[j - 1].a[1].num() >= step.a[j].a[1].num();
+                const JVal &t0 = step.a[0].a[0], &g = gr->a[k];
+                const bool same = !t0.i_big && !g.i_big && t0.i == g.i;
+                if (!need(sorted && same, "V02", "top lists must be sorted and start with the greedy token")) return false;
+            }
+        }
+        auto in_vocab = [&](const JVal& v) { return !v.i_big && v.i >= 0 && v.i < int64_t(vocab_); };
+        ok = true;
+        for (const JVal& c : tk->a) for (const JVal& v : c.get("ids")->a) ok = ok && in_vocab(v);
+        for (const JVal& c : ge->a) {
+            for (const JVal& v : c.get("input_ids")->a) ok = ok && in_vocab(v);
+            for (const JVal& v : c.get("greedy_ids")->a) ok = ok && in_vocab(v);
+            for (const JVal& step : c.get("top")->a) for (const JVal& e : step.a) ok = ok && in_vocab(e.a[0]);
+        }
+        if (!need(ok, "V02", "selftest token id outside the vocab")) return false;
+        selftest_ = std::move(st); has_selftest_ = true;
+        return true;
+    }
+
+    // ---- root hash and signature (spec 15) ----
+    void compute_root(uint8_t out[32]) const {
+        Sha256 h;
+        uint8_t hdr[ALIGN];
+        std::memcpy(hdr, base_, ALIGN);
+        std::memset(hdr + 384, 0, 104);
+        h.update(hdr, ALIGN);
+        h.update(base_ + ALIGN, meta_bytes_);
+        h.final(out);
+    }
+    bool root() {
+        if (minor_ < 2) return true;
+        if (hash_alg_ == 1) {
+            for (const Tensor& t : tensors_) if (!need(!all_zero(t.sha256, 32), "D01", "hash_alg 1 needs a SHA-256 for every tensor")) return false;
+            uint8_t r[32]; compute_root(r);
+            return need(std::memcmp(r, root_, 32) == 0, "D02", "root hash mismatch");
+        }
+        for (const Tensor& t : tensors_) if (!need(all_zero(t.sha256, 32), "D01", "tensor digests present but hash_alg is 0")) return false;
+        return true;
+    }
+    bool signature() {
+        if (minor_ < 2) return true;
+        if (!need((sig_alg_ == 1) == signing_, "G01", "sig_alg and provenance.signing must agree")) return false;
+        if (sig_alg_ != 1) return true;
+        uint8_t msg[48];
+        std::memcpy(msg, "KISI0004 root v1", 16); std::memcpy(msg + 16, root_, 32);
+        return need(ed25519_verify(pubkey_, msg, 48, sig_), "G02", "Ed25519 signature does not verify");
     }
 
     const uint8_t* base_ = nullptr;
@@ -506,7 +885,15 @@ private:
     std::vector<Special> specials_;
     Tokenizer tok_;
     Profile prof_;
-    std::string prov_, err_;
+    std::string prov_, err_, path_;
+    uint32_t hash_alg_ = 0, sig_alg_ = 0;
+    uint8_t root_[32] = {0}, sig_[64] = {0}, set_id_[16] = {0}, pubkey_[32] = {0};
+    bool signing_ = false, has_selftest_ = false;
+    std::vector<Shard> shards_;
+    std::vector<Ext> ext_;
+    std::vector<std::pair<uint32_t, uint32_t>> qidx_;
+    std::vector<EmbeddedFile> files_;
+    JVal selftest_;
 };
 
 }  // namespace kisi

@@ -6,9 +6,10 @@ Both sides do the same thing, the way mlx_lm itself reports speed:
   - prefill = the prompt ids (emas/<model>/ids.i32) up to and including the first token (warm: best of 3);
   - decode  = N greedy tokens after the prompt, EOS ignored (best of 3), tok/s over tokens 2..N.
 Bihaba: build/bihaba-kisi FILE --ids-gen (BIHABA_IGNORE_EOS=1), one process per run.
-MLX:    mlx_lm.load(HF folder) + generate_step (argmax), in one process; 8-bit = nn.quantize(group 32, bits 8),
-        the same layout the Q8_0 file is repacked into (MLX also quantizes the small a/b projections; the
-        KISI Q8 file keeps those BF16 — a small, noted difference).
+MLX:    mlx_lm.load(HF folder) + generate_step (argmax), in one process. Quantised rows use nn.quantize on the same
+        matrices the KISI converter quantises (everything except the small DeltaNet a/b projections):
+        Q8_0 file ↔ 8-bit group 32 (the layout Q8_0 is repacked into); QPACK b-bit group g ↔ b-bit group g, which is
+        byte-identical to the QPACK weights (konverter 0.2 = mx.quantize).
 Greedy tokens of both sides are compared too (informative: FP16 vs MLX BF16 rounding may split near-ties).
 
   python3 scripts/banding_kisi_mlx.py [--kisi ~/models/Qwen3.5-0.8B-KISI] [--hf ~/model/Qwen3.5-0.8B] [-n 128]
@@ -58,16 +59,18 @@ def bihaba(kisi_file: Path, ids: list[int], n: int, reps: int):
     return best_p, best_d, cold, toks
 
 
-def mlx(hf: Path, ids: list[int], n: int, reps: int, bits8: bool):
+def mlx(hf: Path, ids: list[int], n: int, reps: int, quant):
     import mlx.core as mx
     import mlx.nn as nn
     from mlx_lm import load
     from mlx_lm.generate import generate_step
 
     model, _ = load(str(hf))
-    if bits8:
-        nn.quantize(model, group_size=32, bits=8,
-                    class_predicate=lambda _p, m: hasattr(m, "to_quantized") and m.weight.shape[-1] % 32 == 0)
+    if quant:
+        bits, group = quant
+        nn.quantize(model, group_size=group, bits=bits,
+                    class_predicate=lambda p, m: hasattr(m, "to_quantized") and m.weight.shape[-1] % group == 0
+                    and not p.endswith(("in_proj_a", "in_proj_b")))
     mx.eval(model.parameters())
     sampler = lambda lp: mx.argmax(lp, axis=-1)
     prompt = mx.array(ids)
@@ -102,7 +105,8 @@ def main():
     a = ap.parse_args()
     kd, hf = Path(a.kisi).expanduser(), Path(a.hf).expanduser()
     ids = read_ids(kd / "emas" / a.emas / "ids.i32")
-    pairs = [("BF16", kd / "qwen35-08b.kisi4", False), ("8-bit", kd / "qwen35-08b_q8.kisi4", True)]
+    pairs = [("BF16", kd / "qwen35-08b.kisi4", None), ("Q8_0", kd / "qwen35-08b_q8.kisi4", (8, 32)),
+             ("QPACK4", kd / "qwen35-08b_qpack4.kisi4", (4, 64)), ("QPACK8", kd / "qwen35-08b_qpack8.kisi4", (8, 64))]
     print(f"▸ {a.emas}: prompt {len(ids)} token, decode {a.n} token greedy (EOS ignored), best of {a.reps}")
     print(f"  {'':6} {'engine':12} {'prefill ms':>10} {'prefill tok/s':>13} {'decode tok/s':>12}   greedy same as MLX")
     rows = []

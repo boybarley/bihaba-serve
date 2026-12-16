@@ -954,6 +954,7 @@ struct Qwen35Engine {
     // KISI (Bihaba engine): HF tensor name used by the loader → KISI name (spec appendix A.2), "" when not present.
     static std::string hf2kisi(const std::string& k) {
         if (k == "model.embed_tokens.weight") return "emb";
+        // QPACK companions are found through tensor_ext (scales/biases indices), not by name
         if (k == "lm_head.weight") return "kepala";
         if (k == "model.norm.weight") return "norm_akhir";
         static const char* P = "model.layers.";
@@ -995,6 +996,16 @@ struct Qwen35Engine {
                 return false;
             }
             if (P.attn_plain) { fprintf(stderr, "✗ KISI: attention tanpa gerbang (attn_plain) belum didukung\n"); return false; }
+            for (const kisi::Tensor& t : kf->tensors_list())
+                if (t.shard != 0) { fprintf(stderr, "✗ KISI valid, tetapi model ber-shard belum didukung engine Bihaba\n"); return false; }
+            // Scales/biases QPACK: kernel memakai satu tipe untuk semua matriks (FP16 atau BF16). Tipe mayoritas dipakai
+            // tanpa salin; scale bertipe lain (F32, atau campuran) dikonversi sekali saat muat.
+            {
+                size_t nbf = 0, nf16 = 0;
+                for (const kisi::Tensor& t : kf->tensors_list())
+                    if (t.dtype == kisi::QPACK) (kf->tensors_list()[t.scales].dtype == kisi::BF16 ? nbf : nf16)++;
+                scales_bf16 = nbf > nf16;
+            }
             kisi_mode = true;
             kisi_plus_one = P.norm_plus_one != 0;
             const size_t sl = dir_path.find_last_of('/');
@@ -1392,8 +1403,9 @@ struct Qwen35Engine {
                 for (size_t g = 0; g < nb; ++g) {
                     const uint8_t* blk = src + 34 * g;
                     uint16_t sh; memcpy(&sh, blk, 2);
-                    S[g] = sh;
-                    B[g] = f32_to_f16_bits(-128.0f * f16_bits_to_f32(sh));
+                    const float sf = f16_bits_to_f32(sh);
+                    S[g] = scales_bf16 ? f32_to_bf16_bits(sf) : sh;           // bf16 hanya bila berkas juga memuat QPACK bf16
+                    B[g] = scales_bf16 ? f32_to_bf16_bits(-128.0f * sf) : f32_to_f16_bits(-128.0f * sf);
                     for (int j = 0; j < 32; ++j) W[32 * g + j] = uint8_t(int(int8_t(blk[2 + j])) + 128);
                 }
                 fallback_bufs.push_back(wb); fallback_bufs.push_back(sb); fallback_bufs.push_back(bb);
@@ -1402,7 +1414,38 @@ struct Qwen35Engine {
                 check_qtensor(st_pfx.c_str(), 8, 32, K_expect, N);
                 return q;
             }
-            fprintf(stderr, "✗ KISI %s: dtype %s belum didukung untuk matriks (didukung: BF16, Q8_0)\n", st_pfx.c_str(), r.dtype.c_str());
+            if (r.dtype == "QPACK") {
+                // QPACK = bitstream MLX affine (spek 5.6): byte bobot identik dengan safetensors MLX → kernel yang sama, tanpa salin.
+                const kisi::Tensor* t = kf->find(hf2kisi(st_pfx + ".weight"));
+                const int bits = int(t->qbits), gs = int(t->qgroup);
+                if ((bits != 2 && bits != 3 && bits != 4 && bits != 8) || (gs != 32 && gs != 64)) {
+                    fprintf(stderr, "✗ KISI valid, tetapi %s QPACK %d-bit grup %d belum didukung engine Bihaba (didukung: 2/3/4/8-bit, grup 32/64)\n",
+                            st_pfx.c_str(), bits, gs);
+                    exit(1);
+                }
+                check_qtensor(st_pfx.c_str(), bits, gs, K_expect, N);
+                BufSlice sw = bind_zero_copy(r, 4);
+                const uint32_t want = scales_bf16 ? kisi::BF16 : kisi::F16;
+                auto companion = [&](const kisi::Tensor& c) -> BufSlice {
+                    RawRef rc{0, c.offset, c.bytes, kisi::dtype_name(c.dtype), {}};
+                    for (uint32_t i = 0; i < c.ndim; ++i) rc.shape.push_back(int64_t(c.shape[i]));
+                    if (c.dtype == want) return bind_zero_copy(rc, 2);
+                    std::vector<float> v;
+                    kf->values(c, v);
+                    id<MTLBuffer> cb = [dev newBufferWithLength:v.size() * 2 options:MTLResourceStorageModeShared];
+                    if (!cb) { fprintf(stderr, "✗ KISI %s: buffer scale gagal dialokasikan\n", st_pfx.c_str()); exit(1); }
+                    uint16_t* o = (uint16_t*)[cb contents];
+                    for (size_t i = 0; i < v.size(); ++i) o[i] = scales_bf16 ? f32_to_bf16_bits(v[i]) : f32_to_f16_bits(v[i]);
+                    fallback_bufs.push_back(cb);
+                    return {cb, 0};
+                };
+                const auto& tl = kf->tensors_list();
+                BufSlice ss = companion(tl[t->scales]), sb = companion(tl[t->biases]);
+                q.w_buf = sw.buf; q.w = sw.off; q.s_buf = ss.buf; q.s = ss.off; q.b_buf = sb.buf; q.b = sb.off;
+                q.bits = bits; q.gs = gs; q.gs_shift = gs == 32 ? 5 : 6;
+                return q;
+            }
+            fprintf(stderr, "✗ KISI %s: dtype %s belum didukung untuk matriks (didukung: BF16, Q8_0, QPACK)\n", st_pfx.c_str(), r.dtype.c_str());
             exit(1);
         };
         auto qt_from_st = [&](const std::string& st_pfx, int K_expect, bool is_switch = false) -> QTensor {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // kisi_cek: check / dump a KISI0004 file with the bihaba-serve reader (engines/kisi/kisi_reader.h).
-//   kisi_cek check FILE   → exit 0 when valid (spec 4.1, minors 0–1), else 1 with "RULE: message" on stderr
+//   kisi_cek check FILE   → exit 0 when valid (spec 4.2, minors 0–2), else 1 with "RULE: message" on stderr
+//   kisi_cek verify FILE  → check, then hash every tensor's bytes against its SHA-256 (rule D03)
 //   kisi_cek dump FILE    → the conformance kit's Level-2 JSON (shapes, dtypes, layers, value digests)
 #include "kisi_reader.h"
 #include <cstdio>
@@ -32,13 +33,21 @@ static std::string esc(const std::string& s) {         // JSON string; invalid U
 static std::string hex64(uint64_t v) { char b[20]; std::snprintf(b, sizeof b, "%016llx", (unsigned long long)v); return b; }
 static std::string num(double v) { char b[40]; std::snprintf(b, sizeof b, "%.17g", v); return b; }
 static std::string q(const char* s) { return std::string("\"") + s + "\""; }
+static std::string hex(const uint8_t* p, size_t n) { std::string o; char b[3]; for (size_t i = 0; i < n; ++i) { std::snprintf(b, 3, "%02x", p[i]); o += b; } return o; }
+static bool zero(const uint8_t* p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i]) return false; return true; }
 
 int main(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "usage: kisi_cek check|dump FILE\n"); return 2; }
+    if (argc < 3) { std::fprintf(stderr, "usage: kisi_cek check|verify|dump FILE\n"); return 2; }
     kisi::File f;
     if (!f.open(argv[2])) { std::fprintf(stderr, "%s\n", f.error().c_str()); return 1; }
     if (std::string(argv[1]) == "check") {
         std::printf("ok: KISI0004 minor %u, %zu tensors\n", f.minor(), f.tensors_list().size());
+        return 0;
+    }
+    if (std::string(argv[1]) == "verify") {
+        uint64_t n = 0;
+        if (!f.verify_payload(&n)) { std::fprintf(stderr, "%s\n", f.error().c_str()); return 1; }
+        std::printf("ok: %zu tensors, %llu bytes verified\n", f.tensors_list().size(), (unsigned long long)n);
         return 0;
     }
     std::string o = "{";
@@ -87,9 +96,25 @@ int main(int argc, char** argv) {
         static const char* pk[] = {"version", "n_layers", "dim", "ffn", "vocab", "heads", "kv_heads", "head_dim", "rot_dim", "nk", "nv",
                                    "dk", "dv", "conv_k", "tie", "norm_plus_one", "angle_f32", "has_tokenizer", "max_context",
                                    "bos_id", "eos_id", "attn_plain", "pad0"};
-        o += "{" + q("family") + ":" + q(P.family == 1 ? "qwen35" : "qwen3");
+        o += "{" + q("family") + ":" + q(P.family == 1 ? "qwen35" : P.family == 2 ? "qwen3" : "qwen_moe_hybrid");
         for (int i = 0; i < 23; ++i) o += "," + q(pk[i]) + ":" + std::to_string(u[i]);
-        o += "," + q("eps") + ":" + num(P.eps) + "," + q("eps_l2") + ":" + num(P.eps_l2) + "," + q("rope_theta") + ":" + num(P.rope_theta) + "}";
+        o += "," + q("eps") + ":" + num(P.eps) + "," + q("eps_l2") + ":" + num(P.eps_l2) + "," + q("rope_theta") + ":" + num(P.rope_theta);
+        if (P.family == 3) {
+            const kisi::Profile3& X = P.x3;
+            const uint32_t v3[] = {X.num_experts, X.top_k, X.moe_ffn, X.shared_ffn, X.norm_topk, X.hc_count, X.hc_lowrank, X.ple_dim,
+                                   X.ple_conv_k, X.ngram_size, X.heads_per_ngram, X.ix_heads, X.ix_kv_heads, X.ix_head_dim, X.ix_budget,
+                                   X.ix_compress, X.output_gate, X.mrope[0], X.mrope[1], X.mrope[2]};
+            static const char* k3[] = {"num_experts", "top_k", "moe_ffn", "shared_ffn", "norm_topk", "hc_count", "hc_lowrank", "ple_dim",
+                                       "ple_conv_k", "ngram_size", "heads_per_ngram", "ix_heads", "ix_kv_heads", "ix_head_dim", "ix_budget",
+                                       "ix_compress", "output_gate", "mrope0", "mrope1", "mrope2"};
+            for (int i = 0; i < 20; ++i) o += "," + q(k3[i]) + ":" + std::to_string(v3[i]);
+            o += "," + q("ngram_vocab_base") + ":" + std::to_string(X.ngram_vocab_base) + "," + q("ple_layers") + ":[";
+            bool first = true;
+            for (uint32_t b = 0; b < f.n_layers(); ++b)
+                if ((X.ple_layers[b / 8] >> (b % 8)) & 1) { o += (first ? "" : ",") + std::to_string(b); first = false; }
+            o += "]";
+        }
+        o += "}";
     }
     o += "," + q("provenance") + ":" + f.provenance_json() + "," + q("tensors") + ":[";
     std::vector<const kisi::Tensor*> ts;
@@ -101,9 +126,39 @@ int main(int argc, char** argv) {
              "," + q("shape") + ":[";
         for (uint32_t k = 0; k < x.ndim; ++k) o += (k ? "," : "") + std::to_string(x.shape[k]);
         o += "]," + q("layer") + ":" + std::to_string(x.layer) + "," + q("raw_fnv1a64") + ":" + q(hex64(kisi::fnv1a64(x.data, x.bytes)).c_str()) +
-             "," + q("value_fnv1a64") + ":" + q(hex64(f.value_digest(x)).c_str()) + "}";
+             "," + q("value_fnv1a64") + ":" + q(hex64(f.value_digest(x)).c_str());
+        if (f.minor() >= 2) {
+            o += "," + q("shard") + ":" + std::to_string(x.shard) + "," + q("sha256") + ":" +
+                 (zero(x.sha256, 32) ? std::string("null") : q(hex(x.sha256, 32).c_str()));
+            if (x.dtype == kisi::QPACK)
+                o += "," + q("quant") + ":{" + q("mode") + ":" + q("affine") + "," + q("bits") + ":" + std::to_string(x.qbits) + "," +
+                     q("group") + ":" + std::to_string(x.qgroup) + "," + q("scales") + ":" + esc(f.tensors_list()[x.scales].name) + "," +
+                     q("biases") + ":" + esc(f.tensors_list()[x.biases].name) + "}";
+        }
+        o += "}";
     }
-    o += "]}";
+    o += "]";
+    if (f.minor() >= 2) {
+        o += "," + q("hash_alg") + ":" + std::to_string(f.hash_alg()) + "," + q("root") + ":" +
+             (f.hash_alg() ? q(hex(f.root_hash(), 32).c_str()) : std::string("null")) + "," + q("signed") + ":" + (f.sig_alg() == 1 ? "true" : "false");
+        o += "," + q("shards") + ":[";
+        for (size_t i = 0; i < f.shard_list().size(); ++i) o += (i ? "," : "") + esc(f.shard_list()[i].name);
+        o += "]," + q("files") + ":{";
+        std::vector<const kisi::EmbeddedFile*> fs;
+        for (const auto& e : f.embedded_files()) fs.push_back(&e);
+        std::sort(fs.begin(), fs.end(), [](const kisi::EmbeddedFile* a, const kisi::EmbeddedFile* b) { return a->name < b->name; });
+        for (size_t i = 0; i < fs.size(); ++i)
+            o += (i ? "," : "") + esc(fs[i]->name) + ":{" + q("bytes") + ":" + std::to_string(fs[i]->bytes) + "," + q("sha256") + ":" +
+                 q(hex(fs[i]->sha256, 32).c_str()) + "}";
+        o += "}," + q("selftest") + ":";
+        if (!f.has_selftest()) o += "null";
+        else {
+            const kisi::JVal& st = f.selftest_json();
+            auto cnt = [&](const char* k) { const kisi::JVal* v = st.get(k); return std::to_string(v ? v->a.size() : 0); };
+            o += "{" + q("tokenize") + ":" + cnt("tokenize") + "," + q("chat") + ":" + cnt("chat") + "," + q("generate") + ":" + cnt("generate") + "}";
+        }
+    }
+    o += "}";
     std::puts(o.c_str());
     return 0;
 }
