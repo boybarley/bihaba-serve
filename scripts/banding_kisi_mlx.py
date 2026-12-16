@@ -55,8 +55,10 @@ def bihaba(kisi_file: Path, ids: list[int], n: int, reps: int):
             best_p, best_d = min(best_p, p), max(best_d, d)
             if r == 0:
                 cold = c
-                toks = [int(line.split()[0]) for line in t5.read_text().splitlines() if line.strip()]
-    return best_p, best_d, cold, toks
+                top = [line.split() for line in t5.read_text().splitlines() if line.strip()]
+                toks = [int(x[0]) for x in top]
+                top2 = [((int(x[0]), float(x[1])), (int(x[2]), float(x[3]))) for x in top]
+    return best_p, best_d, cold, toks, top2
 
 
 def mlx(hf: Path, ids: list[int], n: int, reps: int, quant):
@@ -74,12 +76,16 @@ def mlx(hf: Path, ids: list[int], n: int, reps: int, quant):
     mx.eval(model.parameters())
     sampler = lambda lp: mx.argmax(lp, axis=-1)
     prompt = mx.array(ids)
-    best_p, best_d, toks = 1e30, 0.0, []
+    best_p, best_d, toks, top2 = 1e30, 0.0, [], []
     for r in range(reps + 1):                      # run 0 = warm-up (compilation, first-use), not counted
         t0 = time.perf_counter()
         got, t1 = [], 0.0
-        for i, (tok, _) in zip(range(n), generate_step(prompt, model, max_tokens=n, sampler=sampler)):
+        for i, (tok, lp) in zip(range(n), generate_step(prompt, model, max_tokens=n, sampler=sampler)):
             got.append(int(tok))
+            if r == 0:                             # warm-up only: top-2 log-probs (margin = logit margin) for diagnosis
+                ix = mx.argsort(lp)[-2:]
+                v = lp[ix]
+                top2.append(((int(ix[1]), float(v[1])), (int(ix[0]), float(v[0]))))
             if i == 0:
                 t1 = time.perf_counter()
         t2 = time.perf_counter()
@@ -88,7 +94,7 @@ def mlx(hf: Path, ids: list[int], n: int, reps: int, quant):
             continue
         best_p = min(best_p, (t1 - t0) * 1000)
         best_d = max(best_d, (len(got) - 1) / max(t2 - t1, 1e-9))
-    return best_p, best_d, toks
+    return best_p, best_d, toks, top2
 
 
 def same_prefix(a: list[int], b: list[int]) -> int:
@@ -102,6 +108,7 @@ def main():
     ap.add_argument("--emas", default="qwen35_08b")
     ap.add_argument("-n", type=int, default=128)
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--only", default="", help="comma-separated labels, e.g. QPACK8")
     a = ap.parse_args()
     kd, hf = Path(a.kisi).expanduser(), Path(a.hf).expanduser()
     ids = read_ids(kd / "emas" / a.emas / "ids.i32")
@@ -111,12 +118,14 @@ def main():
     print(f"  {'':6} {'engine':12} {'prefill ms':>10} {'prefill tok/s':>13} {'decode tok/s':>12}   greedy same as MLX")
     rows = []
     for label, kf, q8 in pairs:
+        if a.only and label not in a.only.split(","):
+            continue
         if not kf.exists():
             print(f"  {label:6} skip: {kf} not found")
             continue
-        bp, bd, bc, bt = bihaba(kf, ids, a.n, a.reps)
+        bp, bd, bc, bt, b2 = bihaba(kf, ids, a.n, a.reps)
         try:
-            mp, md, mt = mlx(hf, ids, a.n, a.reps, q8)
+            mp, md, mt, m2 = mlx(hf, ids, a.n, a.reps, q8)
         except Exception as e:      # noqa: BLE001 — MLX missing or the HF folder not found: report Bihaba only
             print(f"  {label:6} {'bihaba-kisi':12} {bp:10.1f} {len(ids) * 1000 / bp:13.0f} {bd:12.1f}   (MLX: {e})")
             continue
@@ -124,6 +133,11 @@ def main():
         print(f"  {label:6} {'bihaba-kisi':12} {bp:10.1f} {len(ids) * 1000 / bp:13.0f} {bd:12.1f}   "
               f"first {k}/{a.n} identical (cold prefill {bc:.0f} ms)")
         print(f"  {'':6} {'mlx_lm':12} {mp:10.1f} {len(ids) * 1000 / mp:13.0f} {md:12.1f}")
+        if k < a.n:   # first divergence: both saw the same prefix; a near-tie explains it, a large margin does not
+            (bi0, bl0), (bi1, bl1) = b2[k]
+            (mi0, ml0), (mi1, ml1) = m2[k]
+            print(f"  {'':6} divergence at step {k}: bihaba top-2 {bi0} ({bl0:.3f}), {bi1} ({bl1:.3f}) margin {bl0 - bl1:.3f}"
+                  f" | MLX top-2 {mi0} ({ml0:.3f}), {mi1} ({ml1:.3f}) margin {ml0 - ml1:.3f}")
         rows.append((label, mp / bp, bd / md))
     for label, rp, rd in rows:
         print(f"  {label}: Bihaba vs MLX — prefill {rp:.2f}×, decode {rd:.2f}× (>1 = Bihaba faster)")
