@@ -5607,3 +5607,125 @@ kernel void moe_down_t32n64(
         if (mi < Mt && col < N) moe_out[pairs[mi] * N + col] = half(cb[idx]);
     }
 }
+
+// ════════════════════════════════════════════════════════════════════════════════════════════════════════
+// Bihaba engine: dense BF16 weights from KISI files (no quantisation), half output like the quantised kernels.
+// Weights are read as bf16 (upper 16 bits of f32) and widened in registers; accumulation in f32.
+struct KisiDenseParams { int M, K, N, add_res; };
+
+// Matvec, M ≤ 8 rows (decode, speculative verify). grid (⌈N/8⌉, ⌈M/8⌉), TG 256: 1 simdgroup = 1 output row × 8 tokens.
+kernel void kisi_dmv_bf16_h(device const half* x [[buffer(0)]], device const ushort* w [[buffer(1)]], device half* out [[buffer(4)]],
+                            constant KisiDenseParams& p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int n = int(tg.x) * 8 + int(sg), m0 = int(tg.y) * 8, K = p.K;
+    if (n >= p.N) return;
+    const int mc = min(8, p.M - m0);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const device ushort4* wr = (const device ushort4*)(w + ulong(n) * ulong(K));
+    for (int k4 = int(lane); k4 < (K >> 2); k4 += 32) {
+        const ushort4 wb = wr[k4];
+        const float4 wf = float4(as_type<float>(uint(wb.x) << 16), as_type<float>(uint(wb.y) << 16),
+                                 as_type<float>(uint(wb.z) << 16), as_type<float>(uint(wb.w) << 16));
+        for (int mm = 0; mm < mc; ++mm)
+            acc[mm] += dot(float4(((const device half4*)(x + ulong(m0 + mm) * ulong(K)))[k4]), wf);
+    }
+    for (int mm = 0; mm < mc; ++mm) {
+        const float t = simd_sum(acc[mm]);
+        if (lane == 0) {
+            device half* o = out + ulong(m0 + mm) * ulong(p.N) + ulong(n);
+            *o = half(p.add_res ? float(*o) + t : t);
+        }
+    }
+}
+
+inline void kisi_dm_store(simdgroup_float8x8 c, int r0, int c0, int M, int N, device half* C, int fm, int fn, int add) {
+    const int r = r0 + fm;
+    if (r >= M) return;
+    for (int e = 0; e < 2; ++e) {
+        const int col = c0 + fn + e;
+        if (col < N) {
+            const float v = c.thread_elements()[e];
+            device half* o = C + long(r) * N + col;
+            *o = half(add ? float(*o) + v : v);
+        }
+    }
+}
+// GEMM, M > 8 rows (prefill): MMA 64×64 tiles, same structure as q4_dmm_bf16 (bf16 → half in threadgroup memory).
+[[max_total_threads_per_threadgroup(128)]]
+kernel void kisi_dmm_bf16_h(device const half* A [[buffer(0)]], device const ushort* W [[buffer(1)]], device half* C [[buffer(4)]],
+                            constant KisiDenseParams& p [[buffer(5)]],
+                            uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half As[64 * Q4_DM_LD], Ws[64 * Q4_DM_LD];
+    const int n0 = int(tgp.x) * 64, m0 = int(tgp.y) * 64;
+    const int rowsA = min(64, p.M - m0), rowsW = min(64, p.N - n0);
+    const device half* Ab = A + long(m0) * p.K;
+    const device ushort* Wb = W + long(n0) * p.K;
+    const int sm = int(sg) >> 1, sn = int(sg) & 1;
+    const threadgroup half* ap = As + (sm * 32) * Q4_DM_LD;
+    const threadgroup half* bp = Ws + (sn * 32) * Q4_DM_LD;
+    simdgroup_float8x8 c[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) c[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const bool act = sm * 32 < rowsA && sn * 32 < rowsW;
+    const int lr = int(tid) >> 1, lk = (int(tid) & 1) * 8;
+    threadgroup half4* da = (threadgroup half4*)(As + lr * Q4_DM_LD + lk);
+    threadgroup half4* dw = (threadgroup half4*)(Ws + lr * Q4_DM_LD + lk);
+    half4 a0, a1, w0, w1;
+    q4_dm_fetch_a(Ab, p.K, rowsA, p.K, 0, lr, lk, a0, a1);
+    q4_dm_fetch_w(Wb, p.K, rowsW, p.K, 0, lr, lk, w0, w1);
+    for (int k0 = 0; k0 < p.K; k0 += 16) {
+        da[0] = a0; da[1] = a1; dw[0] = w0; dw[1] = w1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k0 + 16 < p.K) {
+            q4_dm_fetch_a(Ab, p.K, rowsA, p.K, k0 + 16, lr, lk, a0, a1);
+            q4_dm_fetch_w(Wb, p.K, rowsW, p.K, k0 + 16, lr, lk, w0, w1);
+        }
+        if (act) {
+            #pragma unroll
+            for (int kk = 0; kk < 16; kk += 8) {
+                simdgroup_half8x8 x[4], y[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    simdgroup_load(x[i], ap + i * 8 * Q4_DM_LD + kk, Q4_DM_LD);
+                    simdgroup_load(y[i], bp + i * 8 * Q4_DM_LD + kk, Q4_DM_LD, ulong2(0, 0), true);
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(c[i][j], x[i], y[j], c[i][j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (!act) return;
+    const int qd = int(lane) / 4;
+    const int fm = (qd & 4) + ((int(lane) / 2) % 4), fn = (qd & 2) * 2 + (int(lane) % 2) * 2;
+    const int mr = m0 + sm * 32, nc = n0 + sn * 32;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) kisi_dm_store(c[i][j], mr + i * 8, nc + j * 8, p.M, p.N, C, fm, fn, p.add_res);
+}
+
+// Embedding lookup from a dense BF16 table [vocab, D] → half rows. grid (D, M).
+kernel void kisi_embed_bf16(device const int* tok_ids [[buffer(0)]], device const ushort* w [[buffer(1)]], device half* out [[buffer(4)]],
+                            constant int& D [[buffer(5)]], uint2 gid [[thread_position_in_grid]])
+{
+    const int d = int(gid.x), m = int(gid.y);
+    if (d >= D) return;
+    out[ulong(m) * ulong(D) + ulong(d)] = half(as_type<float>(uint(w[ulong(tok_ids[m]) * ulong(D) + ulong(d)]) << 16));
+}
+
+// SwiGLU for dense FFN weights: out = silu(g) · u, element-wise over [M, N] (half in, half out, f32 math).
+kernel void kisi_silu_mul(device const half* g [[buffer(0)]], device const half* u [[buffer(1)]], device half* out [[buffer(2)]],
+                          constant int& n [[buffer(3)]], uint gid [[thread_position_in_grid]])
+{
+    if (int(gid) >= n) return;
+    const float a = float(g[gid]);
+    out[gid] = half(a / (1.0f + exp(-a)) * float(u[gid]));
+}

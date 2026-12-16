@@ -18,6 +18,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "../residency.h"
+#include "../kisi/kisi_reader.h"   // Bihaba engine: KISI0004 reader (validates before use, zero-copy mapping)
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -63,6 +64,7 @@ struct DeltaNetParams   { int32_t M, n_kh, n_vh, k_hd, v_hd; float eps; };
 struct HCParams         { int32_t M, dim, hc, lowrank, dn, mode; float eps; };
 struct PLEConvParams    { int32_t M, C, K, dil; };
 struct Q4DmmParams      { int32_t M, N, K; };
+struct KisiDenseParams  { int32_t M, K, N, add_res; };   // kisi_dmv_bf16_h / kisi_dmm_bf16_h
 struct IdxParams        { int32_t M, pos, n_heads, hd, rope_half, max_seq, r, kslot_base_div256, nb, k, words, act; float eps; int32_t mrope = 0, mr_hlim = 0, mr_wlim = 0; };
 struct QKNormRopeParams { int32_t M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int32_t mrope = 0, mr_hlim = 0, mr_wlim = 0; };
 struct GQA256Params     { int32_t M, n_heads, n_kv_heads, pos, max_seq; };
@@ -379,6 +381,12 @@ struct Qwen35Engine {
     size_t total_mapped_bytes = 0;
     bool scales_bf16 = false;
     bool direct_st_mode = false;
+    // Bihaba engine — KISI file: kisi::File owns the read-only mapping (mapped_files entry has fd = -2, never unmapped
+    // here); dense BF16 matrices are QTensor bits = 17 (kisi_* kernels), Q8_0 is repacked exactly to 8-bit affine g32.
+    std::unique_ptr<kisi::File> kf;
+    bool kisi_mode = false, kisi_plus_one = false;
+    id<MTLComputePipelineState> pso_kisi_dmv = nil, pso_kisi_dmm = nil, pso_kisi_embed = nil, pso_kisi_silu = nil;
+    id<MTLBuffer> b_kisi_g = nil, b_kisi_u = nil;
 
     int n_layers=0, dim=0, vocab=0, n_heads=0, n_kv_heads=0, head_dim=256, rope_dim=64;
     int lin_kh=16, lin_vh=32, lin_khd=128, lin_vhd=128, conv_k=4;
@@ -521,6 +529,7 @@ struct Qwen35Engine {
     // ─── Roofline: byte yang WAJIB dibaca per token decode vs bandwidth memori terukur ───
     static double qt_bytes(const QTensor& q) {
         if (q.N <= 0 || q.K <= 0) return 0.0;
+        if (q.bits == 17) return double(q.N) * double(q.K) * 2.0;   // KISI dense BF16
         return double(q.N) * double(q.K) * q.bits / 8.0 + 2.0 * double(q.N) * double(q.K >> q.gs_shift) * 2.0;
     }
     double probe_bandwidth_gbs() {
@@ -913,7 +922,7 @@ struct Qwen35Engine {
 
     ~Qwen35Engine() {
         for (auto& mf : mapped_files) {
-            if (mf.mapped && mf.mapped != MAP_FAILED) munmap(mf.mapped, mf.fsize);
+            if (mf.fd != -2 && mf.mapped && mf.mapped != MAP_FAILED) munmap(mf.mapped, mf.fsize);   // -2: owned by kisi::File
             if (mf.fd >= 0) close(mf.fd);
         }
     }
@@ -942,21 +951,92 @@ struct Qwen35Engine {
     }
 
     // Direct Zero-Copy .safetensors Multi-Shard Loader (0 GB Disk Duplication!)
+    // KISI (Bihaba engine): HF tensor name used by the loader → KISI name (spec appendix A.2), "" when not present.
+    static std::string hf2kisi(const std::string& k) {
+        if (k == "model.embed_tokens.weight") return "emb";
+        if (k == "lm_head.weight") return "kepala";
+        if (k == "model.norm.weight") return "norm_akhir";
+        static const char* P = "model.layers.";
+        if (k.compare(0, 13, P) != 0) return "";
+        const size_t d = k.find('.', 13);
+        if (d == std::string::npos) return "";
+        const std::string li = "L" + k.substr(13, d - 13) + ".", r = k.substr(d + 1);
+        static const std::pair<const char*, const char*> M[] = {
+            {"input_layernorm.weight", "n1"}, {"post_attention_layernorm.weight", "n2"},
+            {"mlp.gate_proj.weight", "ffn_gate"}, {"mlp.up_proj.weight", "ffn_up"}, {"mlp.down_proj.weight", "ffn_down"},
+            {"linear_attn.in_proj_qkv.weight", "qkv"}, {"linear_attn.in_proj_z.weight", "z"}, {"linear_attn.in_proj_a.weight", "a"},
+            {"linear_attn.in_proj_b.weight", "b"}, {"linear_attn.out_proj.weight", "keluar"}, {"linear_attn.conv1d.weight", "konv"},
+            {"linear_attn.A_log", "A_log"}, {"linear_attn.dt_bias", "dt_bias"}, {"linear_attn.norm.weight", "gn"},
+            {"self_attn.q_proj.weight", "q"}, {"self_attn.k_proj.weight", "k"}, {"self_attn.v_proj.weight", "v"},
+            {"self_attn.o_proj.weight", "o"}, {"self_attn.q_norm.weight", "qn"}, {"self_attn.k_norm.weight", "kn"}};
+        for (const auto& m : M) if (r == m.first) return li + m.second;
+        return "";
+    }
+    // Norms stored as raw HF values (profile norm_plus_one = 1) scale by (1 + w); MLX checkpoints have the +1 baked in,
+    // so the loader adds it for exactly the norms mlx-lm shifts. Not the DeltaNet gated norm (linear_attn.norm).
+    static bool kisi_is_plus_one_norm(const std::string& k) {
+        for (const char* sfx : {".input_layernorm.weight", ".post_attention_layernorm.weight", ".q_norm.weight", ".k_norm.weight"})
+            if (k.size() > strlen(sfx) && k.compare(k.size() - strlen(sfx), strlen(sfx), sfx) == 0) return true;
+        return k == "model.norm.weight";
+    }
+
     bool load_safetensors_dir(const std::string& dir_path, int override_topk, bool force_willneed, int req_max_seq) {
         direct_st_mode = true;
-        model_dir = dir_path;
         max_seq = req_max_seq;
+        // Bihaba engine: a .kisi4 file. Container rules are checked by kisi::File before any byte is used; tokenizer,
+        // generation_config and chat template are read from the file's folder.
+        std::string base_dir = dir_path;
+        if (dir_path.size() > 6 && dir_path.compare(dir_path.size() - 6, 6, ".kisi4") == 0) {
+            kf.reset(new kisi::File());
+            if (!kf->open(dir_path)) { fprintf(stderr, "✗ KISI ditolak (%s): %s\n", dir_path.c_str(), kf->error().c_str()); return false; }
+            const kisi::Profile& P = kf->prof();
+            if (!P.known || P.family != 1) {
+                fprintf(stderr, "✗ KISI valid, tetapi belum didukung engine Bihaba: profil family %u (didukung: 1, Qwen3.5 hibrida)\n", P.family);
+                return false;
+            }
+            if (P.attn_plain) { fprintf(stderr, "✗ KISI: attention tanpa gerbang (attn_plain) belum didukung\n"); return false; }
+            kisi_mode = true;
+            kisi_plus_one = P.norm_plus_one != 0;
+            const size_t sl = dir_path.find_last_of('/');
+            base_dir = sl == std::string::npos ? "." : dir_path.substr(0, sl);
+        }
+        model_dir = base_dir;
 
         auto read_json = [&](const std::string& rel) -> NSDictionary* {
-            NSString* p = [NSString stringWithUTF8String:(dir_path + "/" + rel).c_str()];
+            NSString* p = [NSString stringWithUTF8String:(base_dir + "/" + rel).c_str()];
             NSData* d = [NSData dataWithContentsOfFile:p];
             if (!d) return nil;
             return [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
         };
 
-        NSDictionary* cfg = read_json("config.json");
-        if (NSData* cfg_raw = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(dir_path + "/config.json").c_str()]])
-            model_fp = fnv1a(1469598103934665603ULL, [cfg_raw bytes], [cfg_raw length]);
+        NSDictionary* cfg = nil;
+        if (kisi_mode) {   // hyper-parameters from the KISI profile (normative), not from a config.json next to the file
+            const kisi::Profile& P = kf->prof();
+            NSMutableArray* lt = [NSMutableArray new];
+            for (const kisi::Layer& L : kf->layer_table()) {
+                if (L.kind != 5 && L.kind != 6) {
+                    fprintf(stderr, "✗ KISI: lapis jenis %s belum didukung engine Bihaba (didukung: qdelta, qattn)\n", kisi::layer_kind_name(L.kind));
+                    return false;
+                }
+                [lt addObject:(L.kind == 5 ? @"linear_attention" : @"full_attention")];
+            }
+            NSMutableDictionary* c = [NSMutableDictionary new];
+            c[@"model_type"] = @"qwen3_5_text";
+            c[@"num_hidden_layers"] = @(P.n_layers); c[@"hidden_size"] = @(P.dim); c[@"vocab_size"] = @(P.vocab);
+            c[@"rms_norm_eps"] = @(P.eps); c[@"num_attention_heads"] = @(P.heads); c[@"num_key_value_heads"] = @(P.kv_heads);
+            c[@"head_dim"] = @(P.head_dim); c[@"linear_num_key_heads"] = @(P.nk); c[@"linear_num_value_heads"] = @(P.nv);
+            c[@"linear_key_head_dim"] = @(P.dk); c[@"linear_value_head_dim"] = @(P.dv); c[@"linear_conv_kernel_dim"] = @(P.conv_k);
+            c[@"intermediate_size"] = @(P.ffn); c[@"tie_word_embeddings"] = @(P.tie != 0); c[@"layer_types"] = lt;
+            c[@"rope_parameters"] = @{@"rope_theta": @(P.rope_theta), @"rope_type": @"default",
+                                      @"partial_rotary_factor": @(double(P.rot_dim) / double(P.head_dim)), @"mrope_section": @[@11, @11, @10]};
+            if (P.eos_id != 0xFFFFFFFFu) c[@"eos_token_id"] = @(P.eos_id);
+            cfg = c;
+            model_fp = kf->meta_hash64();
+        } else {
+            cfg = read_json("config.json");
+            if (NSData* cfg_raw = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(dir_path + "/config.json").c_str()]])
+                model_fp = fnv1a(1469598103934665603ULL, [cfg_raw bytes], [cfg_raw length]);
+        }
         if (!cfg) { fprintf(stderr, "Cannot read %s/config.json\n", dir_path.c_str()); return false; }
         NSDictionary* tc = cfg[@"text_config"] ?: cfg;
 
@@ -1057,7 +1137,7 @@ struct Qwen35Engine {
         if (eos_ids.empty()) { eos_ids = {248046, 248044}; }
 
         // Load shard index & mmap every shard once
-        NSDictionary* idx = read_json("model.safetensors.index.json");
+        NSDictionary* idx = kisi_mode ? nil : read_json("model.safetensors.index.json");
         NSDictionary* wmap = nil;
         std::unordered_map<std::string, int> shard_idx_map;
 
@@ -1105,7 +1185,18 @@ struct Qwen35Engine {
             return id_i;
         };
 
-        if (idx && idx[@"weight_map"]) {
+        if (kisi_mode) {   // one Metal buffer over the whole read-only mapping of kisi::File (no copy; payload 16 KiB-aligned)
+            MappedFile mf;
+            mf.fd = -2;
+            mf.mapped = const_cast<uint8_t*>(kf->base());
+            mf.fsize = size_t(kf->size());
+            const size_t pg = size_t(getpagesize());
+            mf.map_len = (mf.fsize + pg - 1) / pg * pg;
+            mf.mtl_buf = [dev newBufferWithBytesNoCopy:mf.mapped length:mf.map_len options:MTLResourceStorageModeShared deallocator:nil];
+            if (!mf.mtl_buf) { fprintf(stderr, "✗ KISI: newBufferWithBytesNoCopy gagal\n"); return false; }
+            total_mapped_bytes += mf.fsize;
+            mapped_files.push_back(mf);
+        } else if (idx && idx[@"weight_map"]) {
             wmap = idx[@"weight_map"];
         } else {
             int s0 = open_shard("model.safetensors");
@@ -1117,6 +1208,7 @@ struct Qwen35Engine {
         }
 
         auto has_key = [&](const std::string& k) -> bool {
+            if (kisi_mode) { const std::string kn = hf2kisi(k); return !kn.empty() && kf->find(kn) != nullptr; }
             return wmap[[NSString stringWithUTF8String:k.c_str()]] != nil;
         };
 
@@ -1129,6 +1221,14 @@ struct Qwen35Engine {
             std::vector<int64_t> shape;
         };
         auto find_tensor = [&](const std::string& k) -> RawRef {
+            if (kisi_mode) {
+                const std::string kn = hf2kisi(k);
+                const kisi::Tensor* t = kn.empty() ? nullptr : kf->find(kn);
+                if (!t) { fprintf(stderr, "✗ KISI: tensor %s (%s) tidak ada di berkas\n", kn.c_str(), k.c_str()); exit(1); }
+                RawRef r{0, t->offset, t->bytes, kisi::dtype_name(t->dtype), {}};
+                for (uint32_t i = 0; i < t->ndim; ++i) r.shape.push_back(int64_t(t->shape[i]));
+                return r;
+            }
             NSString* nk = [NSString stringWithUTF8String:k.c_str()];
             NSString* fn = wmap[nk];
             if (!fn) { fprintf(stderr, "Missing safetensors key: %s\n", k.c_str()); exit(1); }
@@ -1157,14 +1257,18 @@ struct Qwen35Engine {
             const uint8_t* ptr = (const uint8_t*)mapped_files[r.shard].mapped + r.off;
             size_t n = 1; for (auto d : r.shape) n *= size_t(d);
             std::vector<uint16_t> out(n);
-            if (r.dtype == "F16") {
+            const float add = (kisi_mode && kisi_plus_one && kisi_is_plus_one_norm(k)) ? 1.0f : 0.0f;   // KISI: raw (1 + w) norms
+            if (r.dtype == "F16" && add == 0.0f) {
                 memcpy(out.data(), ptr, n * 2);
+            } else if (r.dtype == "F16") {
+                const uint16_t* p16 = (const uint16_t*)ptr;
+                for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16_bits(f16_bits_to_f32(p16[i]) + add);
             } else if (r.dtype == "BF16") {
                 const uint16_t* p16 = (const uint16_t*)ptr;
-                for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16_bits(bf16_to_f32(p16[i]));
+                for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16_bits(bf16_to_f32(p16[i]) + add);
             } else if (r.dtype == "F32") {
                 const float* pf = (const float*)ptr;
-                for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16_bits(pf[i]);
+                for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16_bits(pf[i] + add);
             } else {
                 fprintf(stderr, "Unsupported small tensor dtype %s for %s\n", r.dtype.c_str(), k.c_str()); exit(1);
             }
@@ -1258,7 +1362,51 @@ struct Qwen35Engine {
         };
 
         bool dtype_detected = false;
+        // KISI matrices: BF16 → dense QTensor (bits 17, zero copy); Q8_0 → exact repack to MLX affine 8-bit, group 32:
+        // q·s = s·(u − 128) with u = q + 128, scale s, bias −128·s (a power-of-two scaling of s, exact in f16).
+        auto qt_from_kisi = [&](const std::string& st_pfx, int K_expect) -> QTensor {
+            RawRef r = find_tensor(st_pfx + ".weight");
+            if (r.shape.size() != 2 || int(r.shape[1]) != K_expect) {
+                fprintf(stderr, "✗ KISI %s: bentuk [N, %d] diharapkan\n", st_pfx.c_str(), K_expect); exit(1);
+            }
+            const int N = int(r.shape[0]);
+            QTensor q{};
+            q.N = N; q.K = K_expect;
+            if (r.dtype == "BF16") {
+                if (K_expect % 4) { fprintf(stderr, "✗ KISI %s: K harus kelipatan 4\n", st_pfx.c_str()); exit(1); }
+                BufSlice sw = bind_zero_copy(r, 8);
+                q.w_buf = sw.buf; q.w = sw.off; q.s_buf = sw.buf; q.b_buf = sw.buf;
+                q.bits = 17; q.gs = 0; q.gs_shift = 31;
+                return q;
+            }
+            if (r.dtype == "Q8_0") {
+                const uint8_t* src = (const uint8_t*)mapped_files[r.shard].mapped + r.off;
+                const size_t nb = size_t(N) * size_t(K_expect) / 32;
+                id<MTLBuffer> wb = [dev newBufferWithLength:nb * 32 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> sb = [dev newBufferWithLength:nb * 2 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bb = [dev newBufferWithLength:nb * 2 options:MTLResourceStorageModeShared];
+                if (!wb || !sb || !bb) { fprintf(stderr, "✗ KISI %s: buffer Q8 gagal dialokasikan\n", st_pfx.c_str()); exit(1); }
+                uint8_t* W = (uint8_t*)[wb contents];
+                uint16_t* S = (uint16_t*)[sb contents];
+                uint16_t* B = (uint16_t*)[bb contents];
+                for (size_t g = 0; g < nb; ++g) {
+                    const uint8_t* blk = src + 34 * g;
+                    uint16_t sh; memcpy(&sh, blk, 2);
+                    S[g] = sh;
+                    B[g] = f32_to_f16_bits(-128.0f * f16_bits_to_f32(sh));
+                    for (int j = 0; j < 32; ++j) W[32 * g + j] = uint8_t(int(int8_t(blk[2 + j])) + 128);
+                }
+                fallback_bufs.push_back(wb); fallback_bufs.push_back(sb); fallback_bufs.push_back(bb);
+                q.w_buf = wb; q.s_buf = sb; q.b_buf = bb;
+                q.bits = 8; q.gs = 32; q.gs_shift = 5;
+                check_qtensor(st_pfx.c_str(), 8, 32, K_expect, N);
+                return q;
+            }
+            fprintf(stderr, "✗ KISI %s: dtype %s belum didukung untuk matriks (didukung: BF16, Q8_0)\n", st_pfx.c_str(), r.dtype.c_str());
+            exit(1);
+        };
         auto qt_from_st = [&](const std::string& st_pfx, int K_expect, bool is_switch = false) -> QTensor {
+            if (kisi_mode) return qt_from_kisi(st_pfx, K_expect);
             if (!is_switch && !has_key(st_pfx + ".scales")) {   // Qwen4: router MoE BF16 tidak dikuantisasi
                 RawRef rd = find_tensor(st_pfx + ".weight");
                 if (rd.dtype != "BF16" || rd.shape.size() != 2 || int(rd.shape[1]) != K_expect || (K_expect % 4)) {
@@ -1478,7 +1626,8 @@ struct Qwen35Engine {
         struct stat st{};
         if (stat(path.c_str(), &st) != 0) { perror(("stat " + path).c_str()); return false; }
 
-        if (!S_ISDIR(st.st_mode)) { fprintf(stderr, "Model harus berupa folder (config.json + *.safetensors): %s\n", path.c_str()); return false; }
+        const bool is_kisi = !S_ISDIR(st.st_mode) && path.size() > 6 && path.compare(path.size() - 6, 6, ".kisi4") == 0;
+        if (!S_ISDIR(st.st_mode) && !is_kisi) { fprintf(stderr, "Model harus berupa folder (config.json + *.safetensors) atau berkas .kisi4: %s\n", path.c_str()); return false; }
         bool ok = load_safetensors_dir(path, override_topk, force_willneed, req_max_seq);
         if (!ok) return false;
 
@@ -1526,6 +1675,10 @@ struct Qwen35Engine {
         const bool bf = scales_bf16;
         g_dn_sig = dn_gate_sig;
         pso_embed         = make_pso(dev, lib, "embed_lookup_q",          false, bf);
+        pso_kisi_dmv      = make_pso(dev, lib, "kisi_dmv_bf16_h",         false, bf);
+        pso_kisi_dmm      = make_pso(dev, lib, "kisi_dmm_bf16_h",         false, bf);
+        pso_kisi_embed    = make_pso(dev, lib, "kisi_embed_bf16",         false, bf);
+        pso_kisi_silu     = make_pso(dev, lib, "kisi_silu_mul",           false, bf);
         pso_rms           = make_pso(dev, lib, "rms_norm",                false, bf);
         pso_null          = make_pso(dev, lib, "null_kernel",             false, bf);
         pso_rep           = make_pso(dev, lib, "apply_rep_penalty_rows",  false, bf);
@@ -1806,6 +1959,10 @@ struct Qwen35Engine {
         b_moe_h     = mkbuf(MAX_P * std::max(top_k * moe_inter, 64) * 2);
         b_moe_out   = mkbuf(MAX_P * std::max(top_k * dim, 64) * 2);
         b_dense_h   = mkbuf(MAX_P * std::max(dense_inter, 64) * 2);
+        if (kisi_mode) {   // dense SwiGLU (BF16 gate/up): gate and up projections before silu·mul
+            b_kisi_g = mkbuf(MAX_P * std::max(dense_inter, 64) * 2);
+            b_kisi_u = mkbuf(MAX_P * std::max(dense_inter, 64) * 2);
+        }
         b_logits     = mkbuf(MAX_M * vocab * 2);
         b_out_tok    = mkbuf(MAX_M * sizeof(int32_t));
         if (pipe && !q4) b_ring = mkbuf(512);
@@ -2087,6 +2244,18 @@ struct Qwen35Engine {
     //   lainnya    : qmv multi-token; M>8 tanpa MMA (3/8-bit) dipecah per 8 baris (kernelnya hanya 8 akumulator)
     void enc_qmv(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> inp, const QTensor& qt, id<MTLBuffer> outp,
                  bool add_res, int in_row = 0, int out_row = 0) {
+        if (qt.bits == 17) {   // KISI dense BF16 → half (+ residual): matvec for M ≤ MAX_M, MMA GEMM 64×64 for prefill
+            const KisiDenseParams kp{M, qt.K, qt.N, add_res ? 1 : 0};
+            const bool gemm = M > MAX_M;
+            set_pso(e, gemm ? pso_kisi_dmm : pso_kisi_dmv);
+            [e setBuffer:inp offset:NSUInteger(in_row) * NSUInteger(qt.K) * 2 atIndex:0];
+            [e setBuffer:qt.w_buf offset:qt.w atIndex:1];
+            [e setBuffer:outp offset:NSUInteger(out_row) * NSUInteger(qt.N) * 2 atIndex:4];
+            [e setBytes:&kp length:sizeof(kp) atIndex:5];
+            if (gemm) [e dispatchThreadgroups:MTLSizeMake((qt.N + 63) / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            else      [e dispatchThreadgroups:MTLSizeMake((qt.N + 7) / 8, (M + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
         if (qt.bits == 16) {   // Qwen4 router BF16 → logit f32 (tanpa add_res; satu-satunya pemakai)
             if (q4_skip & 16) return;
             if (M > MAX_M && pso_dmm_bf16) {   // prefill: GEMM MMA 64×64 (matvec per baris membaca ulang x untuk tiap baris W)
@@ -2153,6 +2322,18 @@ struct Qwen35Engine {
 
     void enc_swiglu(id<MTLComputeCommandEncoder> e, int M, id<MTLBuffer> inp, const QTensor& gp, const QTensor& up, id<MTLBuffer> outp,
                     int row0 = 0) {
+        if (gp.bits == 17 || up.bits == 17) {   // KISI dense: g = W_gate·x, u = W_up·x, then silu(g)·u
+            enc_qmv(e, M, inp, gp, b_kisi_g, false, row0, 0);
+            enc_qmv(e, M, inp, up, b_kisi_u, false, row0, 0);
+            bar(e);
+            const int n = M * gp.N;
+            set_pso(e, pso_kisi_silu);
+            [e setBuffer:b_kisi_g offset:0 atIndex:0]; [e setBuffer:b_kisi_u offset:0 atIndex:1];
+            [e setBuffer:outp offset:NSUInteger(row0) * NSUInteger(gp.N) * 2 atIndex:2];
+            [e setBytes:&n length:sizeof(n) atIndex:3];
+            [e dispatchThreads:MTLSizeMake(NSUInteger(n), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
         const bool mma_ok = gp.bits >= 2 && gp.bits <= 8 && pso_swm[gp.bits][0] != nil && gp.bits == up.bits && (gp.K % 64 == 0);
         if (M > MAX_M && !mma_ok) {
             for (int r0 = 0; r0 < M; r0 += MAX_M) enc_swiglu(e, std::min(MAX_M, M - r0), inp, gp, up, outp, row0 + r0);
@@ -3128,6 +3309,15 @@ struct Qwen35Engine {
             pending_dn_commit = 0;
         }
 
+        if (embed.bits == 17) {   // KISI: dense BF16 embedding table
+            const int D = dim;
+            set_pso(e, pso_kisi_embed);
+            if (pipe_in) [e setBuffer:b_ring offset:pipe_in_off atIndex:0];
+            else         [e setBuffer:b_tok offset:0 atIndex:0];
+            [e setBuffer:embed.w_buf offset:embed.w atIndex:1]; [e setBuffer:b_x offset:0 atIndex:4];
+            [e setBytes:&D length:sizeof(D) atIndex:5];
+            [e dispatchThreads:MTLSizeMake(dim, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
         QMVParams ep{dim, vocab, embed.gs_shift};
         int ebits = embed.bits;
         set_pso(e, pso_embed);
@@ -3136,6 +3326,7 @@ struct Qwen35Engine {
         [e setBuffer:embed.w_buf offset:embed.w atIndex:1]; [e setBuffer:embed.s_buf offset:embed.s atIndex:2]; [e setBuffer:embed.b_buf offset:embed.b atIndex:3];
         [e setBuffer:b_x offset:0 atIndex:4]; [e setBytes:&ep length:sizeof(ep) atIndex:5]; [e setBytes:&ebits length:sizeof(ebits) atIndex:6];
         [e dispatchThreads:MTLSizeMake(dim, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
         bar(e);
         if (vis.active && vis.emb) {   // embedding gambar menimpa baris token pad yang masuk chunk ini
             bool any = false;
@@ -4391,6 +4582,54 @@ int main(int argc, char** argv) {
         eng.prefill_chunk = prefill_chunk;
         if (!eng.load(model_path, override_topk, willneed, req_max_seq)) return 1;
         eng.ckpt_disk_init();   // 1.8.6.dev4: opt-in BIHABA_CKPT_DIR
+
+        // Bihaba engine — KISI cek_logit: --dump-logits IDS.i32 OUT.f32
+        //   per-token forward (decode path) → logits of every position as f32 LE [T, vocab] for the KISI package's
+        //   cek_logit.py; then a single prefill of the whole prompt (timed) whose last-position logits are compared with
+        //   the per-token path (spec question C9: consistency across prefill splits).
+        for (int i = 2; i + 2 < argc; ++i) if (strcmp(argv[i], "--dump-logits") == 0) {
+            FILE* fi = fopen(argv[i + 1], "rb");
+            if (!fi) { perror(argv[i + 1]); return 1; }
+            std::vector<int32_t> ids;
+            int32_t v;
+            while (fread(&v, 4, 1, fi) == 1) ids.push_back(v);
+            fclose(fi);
+            const int T = int(ids.size());
+            if (T < 1 || T > eng.max_seq - 8 || T > int(Qwen35Engine::MAX_P)) { fprintf(stderr, "panjang ids %d tidak didukung\n", T); return 1; }
+            for (int32_t t : ids) if (t < 0 || t >= eng.vocab) { fprintf(stderr, "id token %d di luar vocab\n", t); return 1; }
+            FILE* fo = fopen(argv[i + 2], "wb");
+            if (!fo) { perror(argv[i + 2]); return 1; }
+            const RepRowsParams rp{};
+            std::vector<float> row(size_t(eng.vocab)), last_tok(size_t(eng.vocab));
+            eng.reset_states();
+            int32_t out_id = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int t = 0; t < T; ++t) {
+                eng.run_step_m(&ids[size_t(t)], 1, t, &out_id, true, rp);
+                const uint16_t* lg = (const uint16_t*)[eng.b_logits contents];
+                for (int k = 0; k < eng.vocab; ++k) row[size_t(k)] = f16_bits_to_f32(lg[k]);
+                fwrite(row.data(), 4, row.size(), fo);
+            }
+            const double tok_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            fclose(fo);
+            last_tok = row;
+            eng.reset_states();
+            const auto t1 = std::chrono::steady_clock::now();
+            eng.run_step_m(ids.data(), T, 0, &out_id, true, rp, nullptr, false, nullptr, nullptr, /*prefill=*/true, /*head_last_only=*/true);
+            const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+            const uint16_t* lg = (const uint16_t*)[eng.b_logits contents];
+            double dmax = 0.0; int am_tok = 0, am_pf = 0;
+            for (int k = 0; k < eng.vocab; ++k) {
+                const float a = last_tok[size_t(k)], b = f16_bits_to_f32(lg[k]);
+                dmax = std::max(dmax, double(std::fabs(a - b)));
+                if (a > last_tok[size_t(am_tok)]) am_tok = k;
+                if (b > f16_bits_to_f32(lg[am_pf])) am_pf = k;
+            }
+            printf("{\"dump\":\"%s\",\"T\":%d,\"vocab\":%d,\"per_token_ms\":%.1f,\"per_token_tok_s\":%.1f,"
+                   "\"prefill_ms\":%.1f,\"prefill_tok_s\":%.1f,\"last_pos_prefill_vs_token_max_diff\":%.4g,\"last_argmax_same\":%s}\n",
+                   argv[i + 2], T, eng.vocab, tok_ms, T * 1000.0 / tok_ms, pf_ms, T * 1000.0 / pf_ms, dmax, am_tok == am_pf ? "true" : "false");
+            return 0;
+        }
 
         // 1.7.6.dev8 — vision V3: gambar + prompt (id token sudah berisi token pad gambar) → greedy, dibandingkan dengan mlx-vlm
         //   bihaba-qwen35 <model_dir> --vision-gen <gambar> <ids.txt> [n_token]

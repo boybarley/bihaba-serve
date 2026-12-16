@@ -1,6 +1,20 @@
 # Changelog
 
 ## Unreleased (1.9.3.dev1)
+### Bihaba engine runs KISI 4.1 files (Qwen3.5 hybrid, profile family 1)
+- **`bihaba-kisi MODEL.kisi4 …`:** the engine opens a `.kisi4` file directly. `kisi::File` checks every container rule first, maps the file read-only, and the whole payload becomes one Metal buffer with no copy.
+  - Hyper-parameters come from the KISI profile, which is normative; tokenizer and EOS come from the file's folder.
+  - Valid files the engine cannot run yet (another family, a layer kind other than qdelta/qattn, ungated attention) are reported as "not supported", never as damaged.
+- **Dense BF16 matrices** (bits 17) run on new kernels in the Bihaba engine only: `kisi_dmv_bf16_h` (matvec, M ≤ 8), `kisi_dmm_bf16_h` (MMA GEMM 64×64 for prefill), `kisi_embed_bf16` and `kisi_silu_mul` (dense SwiGLU). All output half, with an optional residual add.
+- **Q8_0** is repacked exactly to MLX affine 8-bit, group 32: `q·s = s·(u − 128)` with `u = q + 128`, scale `s`, bias `−128·s`. The existing fast 8-bit kernels run it with no new kernel.
+- **Norms** stored raw with `norm_plus_one` get the +1 the MLX conversion bakes in: input, post-attention, final, q and k norms, but not the DeltaNet gated norm. This matches the float64 reference forward that passed the golden logits.
+- **`--dump-logits IDS.i32 OUT.f32`:**
+  - writes the logits of every position from the per-token path, for the package's `cek_logit.py`;
+  - times a single prefill of the whole prompt;
+  - compares that prefill's last-position logits with the per-token path (consistency across prefill splits, evaluation question C9).
+- **`scripts/kisi_cek_relatif.py`:** the half-precision logit check proposed to bihaba-creator (argmax except near-ties, top-5 ≥ 98%, max difference ≤ 5% of the logit range), standard library only. On FP16-simulated logits of `mini_bentuk_asli` it measures 0.11% of the range, argmax and top-5 150/150.
+- **qwen35 is untouched**: all of the above lives in `engines/bihaba`.
+
 ### Bihaba engine (`engines/bihaba`, `build/bihaba-kisi`): fork of qwen35 for the KISI format
 - **A full copy of `engines/qwen35`** (main.mm, kernels.metal, vision.metal and vision.h), with its own kernel files at build and run time (`bihaba_kernels.metal`, `bihaba_vision.metal`). The fork point is the git tree hash of `engines/qwen35` in `engines/bihaba/FORK_QWEN35`: it is content-based, so it matches in every clone, even when commits were applied with `git am` and got different hashes.
   - Work on the KISI format (loader, BF16 kernels, KISI-native layers, KSESI003 sessions) never touches qwen35.
