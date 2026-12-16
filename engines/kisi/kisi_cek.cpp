@@ -157,6 +157,8 @@ int main(int argc, char** argv) {
             auto cnt = [&](const char* k) { const kisi::JVal* v = st.get(k); return std::to_string(v ? v->a.size() : 0); };
             o += "{" + q("tokenize") + ":" + cnt("tokenize") + "," + q("chat") + ":" + cnt("chat") + "," + q("generate") + ":" + cnt("generate") + "}";
         }
+        if (f.compat_read())
+            o += "," + q("format_minor") + ":" + std::to_string(f.format_minor()) + "," + q("compat_minor") + ":" + std::to_string(f.compat_minor());
     }
     o += "}";
     std::puts(o.c_str());

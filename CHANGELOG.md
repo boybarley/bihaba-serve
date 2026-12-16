@@ -4,6 +4,12 @@
 ### KISI 4.2 (format_minor 2) in the reader and the Bihaba engine
 - **`kisi_reader.h` reads minor 2:** integrity fields, `tensor_ext`, QPACK (2–8 bit, groups 32/64/128, bit-exact values `fl32(fl32(s·q) + b)`), shards (`.kisi4s`, header SHA-256 and set id), embedded files (C01–C03), self-test (V01–V02), machine-readable provenance (P02), profile family 3 (R04), root hash (D01–D02) and Ed25519 signature (G01–G02). `MINOR_MAX` is 2.
   - JSON rules follow Python `json.loads`, which the reference reader uses (for example `"version": 1.0` and `"signing": null`).
+- **Forward compatibility (`compat_minor`, spec 4.5, package 2 v3):** a newer-minor file that declares 2 ≤ `compat_minor` ≤ 2 is read as minor 2.
+  - Its newer section slots, `flags`, `pad` and header bytes 492… are ignored.
+  - Meta hash, root and signature are still checked, and they cover those bytes.
+  - Shard headers carry the main file's `format_minor`.
+  - `dump` adds `format_minor` and `compat_minor`.
+  - Kit v3: 135/135 (minor 2 62/62), Level 2 15/15, all 120 invalid vectors rejected with the manifest's rule ID.
 - **`kisi_cek verify FILE`:** rule D03, hashes every tensor's bytes against its SHA-256.
 - **Conformance kit v2 (package 2):** minor 0 63/63, minor 1 10/10, minor 2 54/54, Level 2 14/14. All 113 invalid vectors are rejected with the exact rule ID from the manifest. The `dump` output of all 9 mini models in package 2 equals `ref/kisi_ref.py dump`, value digests of QPACK tensors included, and `verify` passes on all 9.
 - **Bihaba engine runs QPACK:** QPACK is the MLX affine bitstream, so 2/3/4/8-bit weights with groups 32/64 run zero-copy on the existing kernels.

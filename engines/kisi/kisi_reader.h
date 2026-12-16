@@ -164,7 +164,10 @@ public:
     const std::string& error() const { return err_; }
     const uint8_t* base() const { return base_; }
     uint64_t size() const { return size_; }
-    uint32_t minor() const { return minor_; }
+    uint32_t minor() const { return minor_; }                 // the minor the file is read as (compat_minor under spec 4.5)
+    uint32_t format_minor() const { return format_minor_; }
+    uint32_t compat_minor() const { return compat_minor_; }
+    bool compat_read() const { return compat_read_; }
     uint32_t n_layers() const { return n_layers_; }
     uint32_t dim() const { return dim_; }
     uint32_t heads() const { return heads_; }
@@ -259,7 +262,12 @@ private:
         meta_bytes_ = rd<uint64_t>(d + 80); meta_hash_ = rd<uint64_t>(d + 88);
         payload_off_ = rd<uint64_t>(d + 96); payload_bytes_ = rd<uint64_t>(d + 104);
         if (!need(version == 4, "H03", "version must be 4")) return false;
-        if (!need(minor_ <= MINOR_MAX, "H04", "format_minor " + std::to_string(minor_) + " is newer than this reader (1)")) return false;
+        format_minor_ = minor_; compat_minor_ = rd<uint32_t>(d + 488); compat_read_ = false;
+        if (minor_ > MINOR_MAX) {                                        // spec 4.5: newer file readable as compat_minor
+            if (!need(compat_minor_ >= 2 && compat_minor_ <= MINOR_MAX, "H04", "format_minor " + std::to_string(minor_) +
+                      " is newer than this reader (2) and compat_minor does not allow it")) return false;
+            minor_ = compat_minor_; compat_read_ = true;
+        }
         if (!need(file_size == size_, "H05", "file_size does not match the real size")) return false;
         if (!need(n_layers_ >= 1 && n_layers_ <= 256, "H06", "n_layers out of range")) return false;
         if (!need(dim_ >= 32 && dim_ <= 16384 && dim_ % 32 == 0, "H06", "dim invalid")) return false;
@@ -275,9 +283,11 @@ private:
             hash_alg_ = rd<uint32_t>(d + 376); sig_alg_ = rd<uint32_t>(d + 416);
             const uint32_t hflags = rd<uint32_t>(d + 380), spad = rd<uint32_t>(d + 420);
             std::memcpy(root_, d + 384, 32); std::memcpy(sig_, d + 424, 64);
-            bool z = hflags == 0 && spad == 0;
-            for (uint64_t i = 488; z && i < ALIGN; ++i) z = d[i] == 0;
-            if (!need(z, "H07", "header reserved bytes not zero")) return false;
+            if (!compat_read_) {                                         // compat read: flags, pad, bytes 492… belong to the newer minor
+                bool z = hflags == 0 && spad == 0;
+                for (uint64_t i = 488; z && i < ALIGN; ++i) z = d[i] == 0;
+                if (!need(z, "H07", "header reserved bytes not zero (compat_minor must be 0 in a minor 0-2 file)")) return false;
+            }
             if (!need(hash_alg_ <= 1, "D01", "hash_alg unknown")) return false;
             if (!need(hash_alg_ == 1 || all_zero(root_, 32), "D01", "root must be zero when hash_alg is 0")) return false;
             if (!need(sig_alg_ <= 1, "G01", "sig_alg unknown")) return false;
@@ -293,7 +303,10 @@ private:
         for (int i = 0; i < 16; ++i) {
             const uint64_t o = rd<uint64_t>(d + 120 + 16 * i), n = rd<uint64_t>(d + 128 + 16 * i);
             sec_[i][0] = sec_[i][1] = 0; has_sec_[i] = false;
-            if (uint32_t(i) >= used) { if (!need(o == 0 && n == 0, "H10", "unused section slot must be zero")) return false; continue; }
+            if (uint32_t(i) >= used) {
+                if (!compat_read_ && !need(o == 0 && n == 0, "H10", "unused section slot must be zero")) return false;
+                continue;
+            }
             if ((i == 6 || i == 8 || i == 9 || i == 10) && o == 0 && n == 0) continue;   // optional: profile, files, shards, selftest
             if (!need(o >= meta_off && o % 8 == 0 && fits(o, n, meta_end), "H10", "section outside the meta zone")) return false;
             sec_[i][0] = o; sec_[i][1] = n; has_sec_[i] = true;
@@ -342,7 +355,7 @@ private:
             const uint8_t* b = sh.base;
             uint8_t hs[32]; sha256(b, ALIGN, hs);
             if (!need(std::memcmp(hs, sh.header_sha256, 32) == 0, "F02", "shard " + name + ": header SHA-256 mismatch")) return false;
-            const bool hdr = std::memcmp(b, "KISISHD1", 8) == 0 && rd<uint32_t>(b + 8) == 4 && rd<uint32_t>(b + 12) == 2 &&
+            const bool hdr = std::memcmp(b, "KISISHD1", 8) == 0 && rd<uint32_t>(b + 8) == 4 && rd<uint32_t>(b + 12) == format_minor_ &&
                              rd<uint32_t>(b + 16) == k + 1 && rd<uint32_t>(b + 20) == count && rd<uint64_t>(b + 24) == fsize &&
                              rd<uint64_t>(b + 32) == ALIGN && rd<uint64_t>(b + 40) == pbytes && std::memcmp(b + 48, set_id_, 16) == 0 &&
                              all_zero(b + 64, ALIGN - 64);
@@ -886,7 +899,8 @@ private:
     Tokenizer tok_;
     Profile prof_;
     std::string prov_, err_, path_;
-    uint32_t hash_alg_ = 0, sig_alg_ = 0;
+    uint32_t hash_alg_ = 0, sig_alg_ = 0, format_minor_ = 0, compat_minor_ = 0;
+    bool compat_read_ = false;
     uint8_t root_[32] = {0}, sig_[64] = {0}, set_id_[16] = {0}, pubkey_[32] = {0};
     bool signing_ = false, has_selftest_ = false;
     std::vector<Shard> shards_;
