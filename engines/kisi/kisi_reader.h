@@ -113,8 +113,8 @@ public:
     File(const File&) = delete;
     File& operator=(const File&) = delete;
 
-    // defer_heavy: C02/C03 of embedded files other than config.json, the root hash (D02) and the signature (G02) are
-    // NOT checked by open(); the caller MUST call finish() and get true before it uses the model for anything (an
+    // defer_heavy: the meta hash (H11, accidental damage; not a bounding rule), C02/C03 of embedded files other than
+    // config.json, the root hash (D02) and the signature (G02) are NOT checked by open(); the caller MUST call finish() and get true before it uses the model for anything (an
     // engine runs finish() on a thread while it builds GPU buffers and joins before it reports ready). Every other
     // rule, including all bounding rules, is checked by open() as usual.
     bool open(const std::string& path, bool defer_heavy = false) {
@@ -137,13 +137,15 @@ public:
     bool finish() {
         if (!defer_) return true;
         defer_ = false;
+        if (deferred_h11_ && !need(fnv1a64(base_ + ALIGN, meta_bytes_) == meta_hash_, "H11", "meta zone hash mismatch")) return false;
+        deferred_h11_ = false;
         for (const EmbeddedFile& f : deferred_files_) if (!check_file_body(f)) return false;
         deferred_files_.clear();
         return root() && signature();
     }
     void close() {
         if (base_) munmap(const_cast<uint8_t*>(base_), size_);
-        deferred_files_.clear(); defer_ = false;
+        deferred_files_.clear(); defer_ = false; deferred_h11_ = false;
         for (auto& sh : shards_) if (sh.base) munmap(const_cast<uint8_t*>(sh.base), sh.file_size);
         base_ = nullptr; size_ = 0;
         tensors_.clear(); by_name_.clear(); layers_.clear(); specials_.clear(); shards_.clear(); ext_.clear(); files_.clear(); qidx_.clear();
@@ -324,6 +326,7 @@ private:
             if (!need(o >= meta_off && o % 8 == 0 && fits(o, n, meta_end), "H10", "section outside the meta zone")) return false;
             sec_[i][0] = o; sec_[i][1] = n; has_sec_[i] = true;
         }
+        if (defer_) { deferred_h11_ = true; return true; }   // FNV-1a is serial (±30 ms on 26 MB): checked in finish()
         return need(fnv1a64(d + meta_off, meta_bytes_) == meta_hash_, "H11", "meta zone hash mismatch");
     }
 
@@ -926,7 +929,7 @@ private:
     uint32_t hash_alg_ = 0, sig_alg_ = 0, format_minor_ = 0, compat_minor_ = 0;
     bool compat_read_ = false;
     uint8_t root_[32] = {0}, sig_[64] = {0}, set_id_[16] = {0}, pubkey_[32] = {0};
-    bool signing_ = false, has_selftest_ = false, defer_ = false;
+    bool signing_ = false, has_selftest_ = false, defer_ = false, deferred_h11_ = false;
     std::vector<EmbeddedFile> deferred_files_;
     std::vector<Shard> shards_;
     std::vector<Ext> ext_;

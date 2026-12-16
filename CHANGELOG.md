@@ -11,7 +11,9 @@
   The Bihaba engine runs `finish()` on a thread while it builds GPU buffers. It joins before "Ready" and rejects the file if any rule fails, so nothing is computed before every rule has passed.
   - All bounding rules are still checked before any byte is used.
   - `config.json`, which the engine reads for RoPE, is checked before use.
-- Kit v3 passes in both modes, and `kisi_cek` (non-deferred) is unchanged. On the synthetic 0.8B-sized file (portable SHA) the blocking part drops from 166 to 41 ms; 121 ms now overlaps.
+- **Measured on Qwythos-9B:** cold start 320 → 260–280 ms, against 235 ms for safetensors.
+- **The meta hash (H11) is deferred too.** FNV-1a is serial (each byte depends on the previous) and costs about 30 ms on a 26 MB meta zone. H11 guards against accidental damage and is not a bounding rule, so the reader stays memory-safe without it.
+- Kit v3 passes in both modes (deferred: 63/63, 10/10, 61/61; the one remaining minor-2 vector is D03, verify mode). `kisi_cek` (non-deferred) is unchanged. On the synthetic 0.8B-sized file (portable SHA) the blocking part drops from 166 to 27 ms.
 - The load banner now says "KISI 4.2" for minor-2 files.
 
 ### KISI: RoPE scaling from the embedded `config.json` (fixes YaRN models)
