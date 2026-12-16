@@ -14,7 +14,9 @@
 namespace kisi {
 
 // ---------------------------------------------------------------- SHA-256
-struct Sha256 {
+// Portable implementation (Linux, tests). On Apple platforms Sha256 is CommonCrypto, which uses the CPU's SHA-256
+// instructions (several × faster: the root hash, embedded files and verify mode read many MB at load).
+struct Sha256Portable {
     uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     uint8_t buf[64]; uint64_t len = 0; size_t n = 0;
     static uint32_t ror(uint32_t x, int r) { return (x >> r) | (x << (32 - r)); }
@@ -58,6 +60,22 @@ struct Sha256 {
         for (int i = 0; i < 8; ++i) for (int j = 0; j < 4; ++j) out[4 * i + j] = uint8_t(h[i] >> (24 - 8 * j));
     }
 };
+#if defined(__APPLE__)
+}  // namespace kisi
+#include <CommonCrypto/CommonDigest.h>
+namespace kisi {
+struct Sha256 {
+    CC_SHA256_CTX c;
+    Sha256() { CC_SHA256_Init(&c); }
+    void update(const void* data, size_t m) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        while (m) { const CC_LONG k = CC_LONG(m > (1u << 30) ? (1u << 30) : m); CC_SHA256_Update(&c, p, k); p += k; m -= k; }
+    }
+    void final(uint8_t out[32]) { CC_SHA256_Final(out, &c); }
+};
+#else
+using Sha256 = Sha256Portable;
+#endif
 inline void sha256(const void* d, size_t n, uint8_t out[32]) { Sha256 s; s.update(d, n); s.final(out); }
 
 // ---------------------------------------------------------------- SHA-512

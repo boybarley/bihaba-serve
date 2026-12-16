@@ -10,6 +10,11 @@
   - Shards (`.kisi4s`) and HF folders without weights are skipped.
 - **Engine `kisi` follows the qwen35 policies** (`QWEN35_FAMILY`): token-exact session cache, disk checkpoints, prefill chunk size.
   - The model size estimate for a file is the file size.
+- **Faster validation of minor-2 files at load.**
+  - Embedded JSON files (C03) are validated by a streaming checker with the same `json.loads` semantics, without building a tree. `tokenizer.json` can be over 10 MB.
+  - On Apple platforms SHA-256 (root hash, embedded files, verify mode) uses CommonCrypto, which runs on the CPU's SHA instructions; the portable code stays for Linux and tests.
+  - Synthetic 0.8B-sized file (248k-entry tokenizer, 8.7 MB embedded `tokenizer.json`) on Linux with portable SHA: 249 → 182 ms. Of the remainder, 103 ms is the portable SHA-256 over about 22 MB.
+  - Kit v3 still passes 135/135, Level 2 15/15.
 - **`scripts/cek_kisi_server.py`:** runs a `.kisi4` through `EngineDaemon` the way `/v1/chat/completions` does, against the same model as MLX safetensors on the qwen35 engine.
   - 3 prompts × greedy spec 7, greedy spec 0 and seeded sampling.
   - Pass: non-empty answers, a clean start and stop, and greedy with speculation equal to greedy without. Agreement with the reference is reported, not required.

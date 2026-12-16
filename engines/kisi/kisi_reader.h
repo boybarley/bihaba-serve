@@ -764,8 +764,11 @@ private:
             const size_t sl = name.rfind('/');
             const std::string bn = sl == std::string::npos ? name : name.substr(sl + 1);
             if (bn == "config.json" || bn == "generation_config.json" || bn == "tokenizer.json" || bn == "tokenizer_config.json") {
-                JVal v; JParser jp(body, nb);
-                if (!need(utf8_ok(body, nb) && jp.parse(v) && v.t == JVal::OBJ, "C03", "file " + name + " must be a UTF-8 JSON object")) return false;
+                // validasi tanpa membangun pohon (tokenizer.json bisa > 10 MB): sama dengan json.loads + isinstance(dict)
+                J j{body, body + nb};
+                j.ws();
+                const bool obj = j.p < j.e && *j.p == '{' && j.val() && (j.ws(), j.p == j.e);
+                if (!need(utf8_ok(body, nb) && obj, "C03", "file " + name + " must be a UTF-8 JSON object")) return false;
             } else if (name.size() >= 6 && name.compare(name.size() - 6, 6, ".jinja") == 0) {
                 if (!need(utf8_ok(body, nb), "C03", "file " + name + " must be UTF-8")) return false;
             }
