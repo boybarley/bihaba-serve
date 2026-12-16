@@ -1,9 +1,10 @@
 // ════════════════════════════════════════════════════════════════════════════════════════════════════════
 // Bihaba engine (build/bihaba-kisi): runs models in Bihaba's own KISI format on Apple Metal.
-// FORK of engines/qwen35 at commit ade7e53 (fork-qwen35: ade7e53). The engines share no files at build or run time:
+// FORK of engines/qwen35. The fork point is the git tree hash of engines/qwen35 in engines/bihaba/FORK_QWEN35
+// (content-based, so it is the same in every clone). The engines share no files at build or run time:
 // its own kernels (bihaba_kernels.metal, bihaba_vision.metal), so changes here never touch qwen35 and vice versa.
 // Bring proven qwen35 improvements over on purpose: `scripts/sinkron_bihaba.sh` lists every qwen35 change since
-// the fork point; port it, retest, then move the fork-qwen35 line above.
+// the fork point; port it, retest with scripts/cek_fork_bihaba.py, then write the new tree hash to FORK_QWEN35.
 // ════════════════════════════════════════════════════════════════════════════════════════════════════════
 // ============================================================================
 // bihaba-serve — Native Apple Silicon Metal Inference Engine (Qwen3.5 & MoE)

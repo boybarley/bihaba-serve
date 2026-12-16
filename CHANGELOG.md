@@ -2,11 +2,11 @@
 
 ## Unreleased (1.9.3.dev1)
 ### Bihaba engine (`engines/bihaba`, `build/bihaba-kisi`): fork of qwen35 for the KISI format
-- **A full copy of `engines/qwen35`** (main.mm, kernels.metal, vision.metal and vision.h) at commit `ade7e53`, with its own kernel files at build and run time (`bihaba_kernels.metal`, `bihaba_vision.metal`).
+- **A full copy of `engines/qwen35`** (main.mm, kernels.metal, vision.metal and vision.h), with its own kernel files at build and run time (`bihaba_kernels.metal`, `bihaba_vision.metal`). The fork point is the git tree hash of `engines/qwen35` in `engines/bihaba/FORK_QWEN35`: it is content-based, so it matches in every clone, even when commits were applied with `git am` and got different hashes.
   - Work on the KISI format (loader, BF16 kernels, KISI-native layers, KSESI003 sessions) never touches qwen35.
   - Changes to qwen35 never touch the Bihaba engine either.
 - **`make kisi`**, also part of `make all`; `install.sh` copies the binary and its kernels.
-- **`scripts/sinkron_bihaba.sh`** lists every qwen35 change since the fork point (`--diff` for the full diff), so proven optimisations are ported on purpose and retested, not copied blindly.
+- **`scripts/sinkron_bihaba.sh`** lists every qwen35 change since the fork point (`--diff` for the full diff, `--set` to record a new fork point after porting), so proven optimisations are ported on purpose and retested, not copied blindly.
 - **`scripts/cek_fork_bihaba.py`** runs the same safetensors model through both binaries: greedy with speculation on and off, plus seeded sampling.
   - Pass criteria: every token identical, and decode speed within ±3%.
   - Run it now to prove the starting point, and again after every port.
