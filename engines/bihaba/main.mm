@@ -1041,6 +1041,30 @@ struct Qwen35Engine {
             c[@"rope_parameters"] = @{@"rope_theta": @(P.rope_theta), @"rope_type": @"default",
                                       @"partial_rotary_factor": @(double(P.rot_dim) / double(P.head_dim)), @"mrope_section": @[@11, @11, @10]};
             if (P.eos_id != 0xFFFFFFFFu) c[@"eos_token_id"] = @(P.eos_id);
+            // Profil v1 tidak memuat penskalaan RoPE (YaRN, attention_factor, mrope_interleaved). Bila berkas membawa
+            // config.json asal (seksi files, dijaga SHA-256 + akar), parameter RoPE diambil dari sana; theta dan faktor
+            // rotary tetap dari profil (normatif). Tanpa ini model YaRN (mis. Qwythos-9B, factor 4) menghitung RoPE lain.
+            if (const kisi::EmbeddedFile* ef = kf->file("config.json")) {
+                NSData* d = [NSData dataWithBytesNoCopy:(void*)kf->file_data(*ef) length:NSUInteger(ef->bytes) freeWhenDone:NO];
+                id ec = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+                NSDictionary* et = [ec isKindOfClass:[NSDictionary class]] ? (ec[@"text_config"] ?: ec) : nil;
+                id rpe = [et isKindOfClass:[NSDictionary class]] ? (et[@"rope_parameters"] ?: et[@"rope_scaling"]) : nil;
+                if ([rpe isKindOfClass:[NSDictionary class]]) {
+                    NSMutableDictionary* m = [rpe mutableCopy];
+                    const double prf = double(P.rot_dim) / double(P.head_dim);
+                    if (m[@"rope_theta"] && std::fabs([m[@"rope_theta"] doubleValue] - P.rope_theta) > 1e-6 * P.rope_theta)
+                        fprintf(stderr, "⚠ KISI: rope_theta config.json tertanam (%g) ≠ profil (%g) → profil dipakai\n", [m[@"rope_theta"] doubleValue], P.rope_theta);
+                    if (m[@"partial_rotary_factor"] && std::fabs([m[@"partial_rotary_factor"] doubleValue] - prf) > 1e-9)
+                        fprintf(stderr, "⚠ KISI: partial_rotary_factor config.json tertanam ≠ profil → profil dipakai\n");
+                    m[@"rope_theta"] = @(P.rope_theta);
+                    m[@"partial_rotary_factor"] = @(prf);
+                    if (!m[@"mrope_section"]) m[@"mrope_section"] = @[@11, @11, @10];
+                    c[@"rope_parameters"] = m;
+                    if (m[@"rope_type"] && ![m[@"rope_type"] isEqual:@"default"])
+                        fprintf(stderr, "▸ KISI: RoPE %s (factor %g) dari config.json tertanam (profil v1 belum memuat penskalaan RoPE)\n",
+                                [[m[@"rope_type"] description] UTF8String], m[@"factor"] ? [m[@"factor"] doubleValue] : 1.0);
+                }
+            }
             cfg = c;
             model_fp = kf->meta_hash64();
         } else {

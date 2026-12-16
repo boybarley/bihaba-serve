@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased (1.9.3.dev1)
+### KISI: RoPE scaling from the embedded `config.json` (fixes YaRN models)
+- **Found on Qwythos-9B:** profile version 1 has no field for RoPE scaling. The engine therefore built plain RoPE for a model whose `config.json` says YaRN (factor 4, `original_max_position_embeddings` 262144, `mrope_interleaved`).
+  - Logits shifted slightly at every position, although all 927 tensors were byte-identical to the MLX checkpoint.
+  - Greedy text split from safetensors at near-ties (80/96, 5/8, 96/96), and `--selftest` exceeded atol in 9 of 256 pairs, with arg-max still 24/24.
+- **Fix:** when the file carries the original `config.json` (minor 2 `files` section, covered by SHA-256 and the root hash), the engine takes the RoPE parameters from it.
+  - These are `rope_type`, `factor`, `original_max_position_embeddings`, beta, `attention_factor` and mrope.
+  - `rope_theta` and the rotary factor still come from the profile, which is normative; a disagreement prints a warning.
+  - Profile version 2 (rope fields, draft 4.3) will make this explicit.
+
 ### Bihaba engine: Level 3 self-test from the file (`--selftest`, KISI 4.2 §19)
 - **`bihaba-kisi FILE.kisi4 --selftest`** runs the `generate` cases of the file's embedded self-test with teacher forcing: `input_ids`, then `greedy_ids[0 … k−1]`.
   - At each step the arg-max must equal `greedy_ids[k]` where the reference margin is at least `min_margin`.
