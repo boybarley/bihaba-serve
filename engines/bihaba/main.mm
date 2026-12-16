@@ -3172,7 +3172,8 @@ struct Qwen35Engine {
             [e setBuffer:L.up.w_buf offset:L.up.w atIndex:4]; [e setBuffer:L.up.s_buf offset:L.up.s atIndex:5]; [e setBuffer:L.up.b_buf offset:L.up.b atIndex:6];
             [e setBuffer:b_dense_h offset:0 atIndex:7]; [e setBytes:&p length:sizeof(p) atIndex:8];
             [e setBuffer:L.post_norm.buf offset:L.post_norm.off atIndex:9]; [e setBytes:&np length:sizeof(np) atIndex:10];
-            [e dispatchThreadgroups:MTLSizeMake((L.gate.N + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [e setThreadgroupMemoryLength:NSUInteger((dim * 2 + 15) & ~15) atIndex:0];
+            [e dispatchThreadgroups:MTLSizeMake((L.gate.N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             bar(e);
             enc_qmv(e, M, b_dense_h, L.down, b_x, true);
             bar(e);

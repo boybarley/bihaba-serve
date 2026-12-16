@@ -5735,7 +5735,8 @@ kernel void kisi_silu_mul(device const half* g [[buffer(0)]], device const half*
 // persis dengan rms_norm (256 thread: thread v menjumlah half4 v, v+256, …; simd_sum per simdgroup; simd_sum 8 parsial).
 // Thread t memerankan thread virtual t dan t+128, dengan lane yang sama → parsial, 1/rms dan nilai ternormalisasi
 // half(x·inv·w) identik bit dengan jalur rms_norm → b_xn. Lalu perkalian bobot sama dengan dense_swiglu_4b_m1w,
-// tetapi x dibaca dari memori threadgroup (nilai sama). dim ≤ 8192 (16 KiB threadgroup).
+// tetapi x dibaca dari memori threadgroup (nilai sama). Memori threadgroup dipesan host = dim × 2 byte (≤ 16 KiB).
+// Percobaan 1 (16 KiB tetap, 4 baris/threadgroup): identik bit, tetapi decode 342,5 → 278,8 tok/s (okupansi rendah).
 inline float dot_4bit_word_tg(const uint32_t wv, const half2 hs, const half2 hb, const threadgroup half4* xp) {
     const half2 c1024 = half2(1024.0h);
     const half4 lo = xp[0], hi = xp[1];
@@ -5751,9 +5752,9 @@ kernel void dense_swiglu_4b_m1w_norm(device const half* x [[buffer(0)]],
     device const uint32_t* wu [[buffer(4)]], device const ushort* su_a [[buffer(5)]], device const ushort* bu_a [[buffer(6)]],
     device half* out [[buffer(7)]], constant QMVMultiParams& p [[buffer(8)]],
     device const half* nw [[buffer(9)]], constant NormParams& np [[buffer(10)]],
+    threadgroup half4* xs4 [[threadgroup(0)]],          // dim × 2 byte (dipesan host sesuai dim: okupansi tetap tinggi)
     uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
 {
-    threadgroup half4 xs4[2048];
     threadgroup float partial[8];
     const int tid = int(sg) * 32 + int(lane);
     const int d4 = np.dim >> 2;
@@ -5774,25 +5775,30 @@ kernel void dense_swiglu_4b_m1w_norm(device const half* x [[buffer(0)]],
     for (int i = tid; i < d4; i += 128) xs4[i] = half4(float4(xm[i]) * inv * float4(wm[i]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // 16 baris per threadgroup (4 per simdgroup): pembuka norm dibagi ke lebih banyak baris. Hitungan per baris sama
+    // persis dengan dense_swiglu_4b_m1w (identik bit).
     const int K = p.K, N = p.N, gsh = p.gs_shift;
-    const int row = int(tg_x) * 4 + int(sg);
-    if (row >= N) return;
-    const ulong kw = ulong(K >> 3), wo = ulong(row) * kw, kg = ulong(K >> gsh), so = ulong(row) * kg;
-    float ag0 = 0.0f, au0 = 0.0f;
-    for (int k0 = 0; k0 < K; k0 += 1024) {
-        const int gk = k0 + int(lane) * 32;
-        if (gk >= K) break;
-        const int wi = gk >> 3, g = gk >> gsh;
-        const uint4 gv = *((const device uint4*)(wg + wo + wi));
-        const uint4 uv = *((const device uint4*)(wu + wo + wi));
-        const half2 hsg = half2(load_sb_h(sg_a, so + g)), hbg = half2(load_sb_h(bg_a, so + g));
-        const half2 hsu = half2(load_sb_h(su_a, so + g)), hbu = half2(load_sb_h(bu_a, so + g));
-        const threadgroup half4* xp = xs4 + (gk >> 2);
-        ag0 += dot_4bit_word_tg(gv.x, hsg, hbg, xp) + dot_4bit_word_tg(gv.y, hsg, hbg, xp + 2)
-             + dot_4bit_word_tg(gv.z, hsg, hbg, xp + 4) + dot_4bit_word_tg(gv.w, hsg, hbg, xp + 6);
-        au0 += dot_4bit_word_tg(uv.x, hsu, hbu, xp) + dot_4bit_word_tg(uv.y, hsu, hbu, xp + 2)
-             + dot_4bit_word_tg(uv.z, hsu, hbu, xp + 4) + dot_4bit_word_tg(uv.w, hsu, hbu, xp + 6);
+    const ulong kw = ulong(K >> 3), kg = ulong(K >> gsh);
+    for (int r = 0; r < 4; ++r) {
+        const int row = int(tg_x) * 16 + int(sg) * 4 + r;
+        if (row >= N) break;
+        const ulong wo = ulong(row) * kw, so = ulong(row) * kg;
+        float ag0 = 0.0f, au0 = 0.0f;
+        for (int k0 = 0; k0 < K; k0 += 1024) {
+            const int gk = k0 + int(lane) * 32;
+            if (gk >= K) break;
+            const int wi = gk >> 3, g = gk >> gsh;
+            const uint4 gv = *((const device uint4*)(wg + wo + wi));
+            const uint4 uv = *((const device uint4*)(wu + wo + wi));
+            const half2 hsg = half2(load_sb_h(sg_a, so + g)), hbg = half2(load_sb_h(bg_a, so + g));
+            const half2 hsu = half2(load_sb_h(su_a, so + g)), hbu = half2(load_sb_h(bu_a, so + g));
+            const threadgroup half4* xp = xs4 + (gk >> 2);
+            ag0 += dot_4bit_word_tg(gv.x, hsg, hbg, xp) + dot_4bit_word_tg(gv.y, hsg, hbg, xp + 2)
+                 + dot_4bit_word_tg(gv.z, hsg, hbg, xp + 4) + dot_4bit_word_tg(gv.w, hsg, hbg, xp + 6);
+            au0 += dot_4bit_word_tg(uv.x, hsu, hbu, xp) + dot_4bit_word_tg(uv.y, hsu, hbu, xp + 2)
+                 + dot_4bit_word_tg(uv.z, hsu, hbu, xp + 4) + dot_4bit_word_tg(uv.w, hsu, hbu, xp + 6);
+        }
+        const float gsum = simd_sum(ag0), usum = simd_sum(au0);
+        if (lane == 0) out[row] = half((gsum / (1.0f + exp(-gsum))) * usum);
     }
-    const float gsum = simd_sum(ag0), usum = simd_sum(au0);
-    if (lane == 0) out[row] = half((gsum / (1.0f + exp(-gsum))) * usum);
 }
