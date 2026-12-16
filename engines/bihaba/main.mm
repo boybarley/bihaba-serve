@@ -975,6 +975,8 @@ struct Qwen35Engine {
             {"self_attn.q_proj.weight", "q"}, {"self_attn.k_proj.weight", "k"}, {"self_attn.v_proj.weight", "v"},
             {"self_attn.o_proj.weight", "o"}, {"self_attn.q_norm.weight", "qn"}, {"self_attn.k_norm.weight", "kn"}};
         for (const auto& m : M) if (r == m.first) return li + m.second;
+        // family 3: MoE tensors keep the MLX suffix (L<i>.mlp.switch_mlp.gate_proj, L<i>.mlp.gate, L<i>.mlp.shared_expert…)
+        if (r.compare(0, 4, "mlp.") == 0 && r.size() > 11 && r.compare(r.size() - 7, 7, ".weight") == 0) return li + r.substr(0, r.size() - 7);
         return "";
     }
     // Norms stored as raw HF values (profile norm_plus_one = 1) scale by (1 + w); MLX checkpoints have the +1 baked in,
@@ -999,9 +1001,20 @@ struct Qwen35Engine {
             if (!kf->open(dir_path, /*defer_heavy=*/true)) { fprintf(stderr, "✗ KISI ditolak (%s): %s\n", dir_path.c_str(), kf->error().c_str()); return false; }
             kisi_verify = std::thread([this] { kisi_verify_ok = kf->finish(); });
             const kisi::Profile& P = kf->prof();
-            if (!P.known || P.family != 1) {
-                fprintf(stderr, "✗ KISI valid, tetapi belum didukung engine Bihaba: profil family %u (didukung: 1, Qwen3.5 hibrida)\n", P.family);
+            if (!P.known || (P.family != 1 && P.family != 3)) {
+                fprintf(stderr, "✗ KISI valid, tetapi belum didukung engine Bihaba: profil family %u (didukung: 1 Qwen3.5 hibrida, 3 MoE hibrida)\n", P.family);
                 return false;
+            }
+            if (P.family == 3) {   // family 3 = Qwen3.5 MoE hibrida; ekstensi Qwen4 (hc, PLE, n-gram, indexer, output gate) belum lewat KISI
+                const kisi::Profile3& X = P.x3;
+                if (X.hc_count || X.ple_dim || X.ngram_size || X.ix_heads || X.output_gate) {
+                    fprintf(stderr, "✗ KISI valid, tetapi ekstensi family 3 (hc/PLE/n-gram/indexer/output_gate) belum didukung lewat KISI\n");
+                    return false;
+                }
+                if (!X.norm_topk || !X.shared_ffn) {
+                    fprintf(stderr, "✗ KISI valid, tetapi MoE tanpa norm_topk atau tanpa expert bersama belum didukung engine Bihaba\n");
+                    return false;
+                }
             }
             if (P.attn_plain) { fprintf(stderr, "✗ KISI: attention tanpa gerbang (attn_plain) belum didukung\n"); return false; }
             for (const kisi::Tensor& t : kf->tensors_list())
@@ -1046,6 +1059,12 @@ struct Qwen35Engine {
             c[@"head_dim"] = @(P.head_dim); c[@"linear_num_key_heads"] = @(P.nk); c[@"linear_num_value_heads"] = @(P.nv);
             c[@"linear_key_head_dim"] = @(P.dk); c[@"linear_value_head_dim"] = @(P.dv); c[@"linear_conv_kernel_dim"] = @(P.conv_k);
             c[@"intermediate_size"] = @(P.ffn); c[@"tie_word_embeddings"] = @(P.tie != 0); c[@"layer_types"] = lt;
+            if (P.family == 3) {
+                c[@"model_type"] = @"qwen3_5_moe_text";
+                c[@"num_experts"] = @(P.x3.num_experts); c[@"num_experts_per_tok"] = @(P.x3.top_k);
+                c[@"moe_intermediate_size"] = @(P.x3.moe_ffn); c[@"shared_expert_intermediate_size"] = @(P.x3.shared_ffn);
+                c[@"norm_topk_prob"] = @YES;
+            }
             c[@"rope_parameters"] = @{@"rope_theta": @(P.rope_theta), @"rope_type": @"default",
                                       @"partial_rotary_factor": @(double(P.rot_dim) / double(P.head_dim)), @"mrope_section": @[@11, @11, @10]};
             if (P.eos_id != 0xFFFFFFFFu) c[@"eos_token_id"] = @(P.eos_id);
@@ -1432,12 +1451,14 @@ struct Qwen35Engine {
         bool dtype_detected = false;
         // KISI matrices: BF16 → dense QTensor (bits 17, zero copy); Q8_0 → exact repack to MLX affine 8-bit, group 32:
         // q·s = s·(u − 128) with u = q + 128, scale s, bias −128·s (a power-of-two scaling of s, exact in f16).
-        auto qt_from_kisi = [&](const std::string& st_pfx, int K_expect) -> QTensor {
+        auto qt_from_kisi = [&](const std::string& st_pfx, int K_expect, bool is_switch) -> QTensor {
             RawRef r = find_tensor(st_pfx + ".weight");
-            if (r.shape.size() != 2 || int(r.shape[1]) != K_expect) {
-                fprintf(stderr, "✗ KISI %s: bentuk [N, %d] diharapkan\n", st_pfx.c_str(), K_expect); exit(1);
+            const size_t nd = is_switch ? 3 : 2;      // expert MoE: [E, N, K] (QPACK saja)
+            if (r.shape.size() != nd || int(r.shape.back()) != K_expect || (is_switch && r.dtype != "QPACK")) {
+                fprintf(stderr, "✗ KISI %s: bentuk [%sN, %d]%s diharapkan\n", st_pfx.c_str(), is_switch ? "E, " : "", K_expect,
+                        is_switch ? " QPACK" : ""); exit(1);
             }
-            const int N = int(r.shape[0]);
+            const int N = int(r.shape[nd - 2]);
             QTensor q{};
             q.N = N; q.K = K_expect;
             if (r.dtype == "BF16") {
@@ -1500,13 +1521,17 @@ struct Qwen35Engine {
                 BufSlice ss = companion(tl[t->scales]), sb = companion(tl[t->biases]);
                 q.w_buf = sw.buf; q.w = sw.off; q.s_buf = ss.buf; q.s = ss.off; q.b_buf = sb.buf; q.b = sb.off;
                 q.bits = bits; q.gs = gs; q.gs_shift = gs == 32 ? 5 : 6;
+                if (is_switch) {                       // sama dengan jalur safetensors: langkah antar-expert dalam word / grup
+                    q.stride_w = uint64_t(N) * uint64_t(K_expect * bits / 32);
+                    q.stride_s = uint64_t(N) * uint64_t(K_expect / gs);
+                }
                 return q;
             }
             fprintf(stderr, "✗ KISI %s: dtype %s belum didukung untuk matriks (didukung: BF16, Q8_0, QPACK)\n", st_pfx.c_str(), r.dtype.c_str());
             exit(1);
         };
         auto qt_from_st = [&](const std::string& st_pfx, int K_expect, bool is_switch = false) -> QTensor {
-            if (kisi_mode) return qt_from_kisi(st_pfx, K_expect);
+            if (kisi_mode) return qt_from_kisi(st_pfx, K_expect, is_switch);
             if (!is_switch && !has_key(st_pfx + ".scales")) {   // Qwen4: router MoE BF16 tidak dikuantisasi
                 RawRef rd = find_tensor(st_pfx + ".weight");
                 if (rd.dtype != "BF16" || rd.shape.size() != 2 || int(rd.shape[1]) != K_expect || (K_expect % 4)) {

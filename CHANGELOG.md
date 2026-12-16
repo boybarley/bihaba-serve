@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased (1.9.3.dev1)
+### Bihaba engine: KISI family 3 (Qwen3.5 MoE hybrid)
+- **`.kisi4` files with profile family 3** run on the existing qwen35 MoE kernels.
+  - 3D QPACK experts `[E, N, K]` are mapped without copying, with the same per-expert strides as the safetensors path.
+  - The router, the shared expert and its gate come from `L<i>.mlp.<MLX suffix>`.
+- **Refused as unsupported:** the Qwen4 extensions (hc, PLE, n-gram, indexer, output gate), and MoE without `norm_topk` or without a shared expert.
+- **Package 4 checks:**
+  - `mini_yarn_mlx4` passes `cek_logit --profil setengah` (0.16% of the range, arg-max 150/151 with one reference near-tie) and `--selftest` (20/20, 256/256). If YaRN is ignored, 11 arg-max values differ.
+  - `mini_produksi_mlx4_mtp` gives bit-identical logits to `mini_produksi_mlx4`, so extra `mtp.*` tensors change nothing.
+
 ### KISI 4.3 (frozen draft): independent second reader
 - **`kisi_reader.h` reads minor 3** (KISI 4.3 frozen draft), written from the draft text and not from the reference code.
   - Profile version 2 with rule R05: RoPE type and YaRN fields, mrope, EOS list, sampling defaults with the single unset NaN `0x7FC00000`, and MTP layer indices.
