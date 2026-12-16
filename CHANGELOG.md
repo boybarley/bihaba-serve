@@ -1,6 +1,17 @@
 # Changelog
 
 ## Unreleased (1.9.3.dev1)
+### Bihaba engine (`engines/bihaba`, `build/bihaba-kisi`): fork of qwen35 for the KISI format
+- **A full copy of `engines/qwen35`** (main.mm, kernels.metal, vision.metal and vision.h) at commit `ade7e53`, with its own kernel files at build and run time (`bihaba_kernels.metal`, `bihaba_vision.metal`).
+  - Work on the KISI format (loader, BF16 kernels, KISI-native layers, KSESI003 sessions) never touches qwen35.
+  - Changes to qwen35 never touch the Bihaba engine either.
+- **`make kisi`**, also part of `make all`; `install.sh` copies the binary and its kernels.
+- **`scripts/sinkron_bihaba.sh`** lists every qwen35 change since the fork point (`--diff` for the full diff), so proven optimisations are ported on purpose and retested, not copied blindly.
+- **`scripts/cek_fork_bihaba.py`** runs the same safetensors model through both binaries: greedy with speculation on and off, plus seeded sampling.
+  - Pass criteria: every token identical, and decode speed within ±3%.
+  - Run it now to prove the starting point, and again after every port.
+- In progress: the KISI reader for minor 2 (`kisi_crypto.h`: SHA-256, SHA-512 and Ed25519, checked against FIPS and RFC 8032 vectors; `kisi_json.h`: JSON with Python semantics). Not used yet.
+
 ### KISI 4.1: reader and reference forward (format from bihaba-creator)
 - **`engines/kisi/kisi_reader.h`:** a header-only C++17 reader for KISI0004 (spec 4.1, format minor 0 and 1).
   - It checks every rule of spec section 13 (H01–H11, T01–T09, L01–L04, K01–K04, S01–S02, P01, M01–M04, R01–R03) before using the bytes that rule protects, and reports the first broken rule as `RULE: message`.

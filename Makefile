@@ -5,9 +5,9 @@ FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framewo
 
 BUILD_DIR  := build
 
-.PHONY: all qwen35 transformer supertonic clean install uninstall
+.PHONY: all qwen35 kisi transformer supertonic clean install uninstall
 
-all: qwen35 transformer supertonic
+all: qwen35 kisi transformer supertonic
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -18,6 +18,13 @@ qwen35: $(BUILD_DIR)
 	@cp engines/qwen35/kernels.metal $(BUILD_DIR)/qwen35_kernels.metal
 	@cp engines/qwen35/vision.metal $(BUILD_DIR)/qwen35_vision.metal
 	@echo "✓ Built $(BUILD_DIR)/bihaba-qwen35"
+
+kisi: $(BUILD_DIR)
+	@echo "▸ Compiling bihaba-kisi (Bihaba engine: KISI format; fork of qwen35)..."
+	$(CXX) $(CXXFLAGS) engines/bihaba/main.mm $(FRAMEWORKS) -o $(BUILD_DIR)/bihaba-kisi
+	@cp engines/bihaba/kernels.metal $(BUILD_DIR)/bihaba_kernels.metal
+	@cp engines/bihaba/vision.metal $(BUILD_DIR)/bihaba_vision.metal
+	@echo "✓ Built $(BUILD_DIR)/bihaba-kisi"
 
 transformer: $(BUILD_DIR)
 	@echo "▸ Compiling bihaba-transformer (Qwen2.5 / Qwen3 / Llama / MNN-Pocket)..."

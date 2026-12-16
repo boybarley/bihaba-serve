@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// KISI0004 reader for bihaba-serve engines: spec KISI-FORMAT 4.1 (format_minor 0 and 1).
+// KISI0004 reader for bihaba-serve engines: format_minor 0, 1 (spec KISI-FORMAT 4.1) and 2 (spec 4.2, as implemented
+// by the bihaba-creator reference reader ref/kisi_ref.py: QPACK, tensor digests and root hash, Ed25519 signature,
+// shards, embedded files, self-test).
 //
 // Header-only, C++17, no dependencies beyond POSIX mmap. The whole file is mapped read-only; tensors are
 // returned as pointers into the mapping (zero copy), so the payload can be handed to Metal with
@@ -20,18 +22,21 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "kisi_crypto.h"
+#include "kisi_json.h"
 
 namespace kisi {
 
 constexpr uint64_t ALIGN = 16384, TENSOR_ALIGN = 64;
-constexpr uint32_t MINOR_MAX = 1;   // spec 4.1
+constexpr uint32_t MINOR_MAX = 1;   // spec 4.1 (minor 2 is accepted only once all its rules are implemented)
 constexpr uint32_t NONE32 = 0xFFFFFFFFu;
 
-enum DType : uint32_t { F32 = 0, F16 = 1, BF16 = 2, Q8_0 = 3, Q4_0_QS = 4, Q4_0_SC = 5, I32 = 6, U8 = 7 };
+enum DType : uint32_t { F32 = 0, F16 = 1, BF16 = 2, Q8_0 = 3, Q4_0_QS = 4, Q4_0_SC = 5, I32 = 6, U8 = 7, QPACK = 8 };
 inline const char* dtype_name(uint32_t d) {
-    static const char* n[] = {"F32", "F16", "BF16", "Q8_0", "Q4_0_QS", "Q4_0_SC", "I32", "U8"};
-    return d < 8 ? n[d] : "?";
+    static const char* n[] = {"F32", "F16", "BF16", "Q8_0", "Q4_0_QS", "Q4_0_SC", "I32", "U8", "QPACK"};
+    return d < 9 ? n[d] : "?";
 }
+inline bool qbits_ok(uint32_t b) { return b == 2 || b == 3 || b == 4 || b == 5 || b == 6 || b == 8; }
 inline const char* layer_kind_name(uint32_t k) {
     static const char* n[] = {"?", "kisi3", "delta", "attention", "eq_moe", "qdelta", "qattn"};
     return k < 7 ? n[k] : "?";
@@ -68,7 +73,11 @@ struct Tensor {
     uint64_t shape[4] = {0, 0, 0, 0};
     uint64_t offset = 0, bytes = 0;
     int32_t layer = -1;
-    const uint8_t* data = nullptr;       // into the mapping
+    uint32_t shard = 0;                  // 0 = main file, k = shard k (minor 2)
+    uint32_t qbits = 0, qgroup = 0;      // QPACK
+    int32_t scales = -1, biases = -1;    // QPACK companions (index into tensors_list())
+    bool has_sha = false; uint8_t sha256[32] = {0};
+    const uint8_t* data = nullptr;       // into the mapping (main file or shard)
     uint64_t numel() const { uint64_t n = 1; for (uint32_t i = 0; i < ndim; ++i) n *= shape[i]; return n; }
     uint64_t cols() const { return shape[ndim - 1]; }
 };
@@ -81,13 +90,20 @@ struct Tokenizer {
     const uint8_t* entries = nullptr; uint64_t entries_bytes = 0;   // {u16 len, f32 score, bytes} × n_entries, then merges
     const uint8_t* merges = nullptr;                                 // {u32 a, u32 b} × n_merges
 };
-// Profile families 1 (qwen35) and 2 (qwen3), version 1 (spec 11).
+// Profile families 1 (qwen35) and 2 (qwen3), version 1 (spec 11); family 3 (qwen_moe_hybrid, minor 2) adds `x3`.
+struct Profile3 {
+    uint32_t num_experts, top_k, moe_ffn, shared_ffn, norm_topk, hc_count, hc_lowrank, ple_dim, ple_conv_k, ngram_size,
+             heads_per_ngram, ix_heads, ix_kv_heads, ix_head_dim, ix_budget, ix_compress;
+    uint64_t ngram_vocab_base; uint32_t output_gate, pad1; uint8_t ple_layers[32]; uint32_t mrope[3];
+};
+struct EmbeddedFile { std::string name; uint64_t offset, bytes; uint8_t sha256[32]; };
 struct Profile {
     bool present = false, known = false;
     uint32_t family = 0, version = 0; uint64_t bytes = 0;
     uint32_t n_layers, dim, ffn, vocab, heads, kv_heads, head_dim, rot_dim, nk, nv, dk, dv, conv_k, tie, norm_plus_one,
              angle_f32, has_tokenizer, max_context, bos_id, eos_id, attn_plain, pad0;
     double eps, eps_l2, rope_theta;
+    Profile3 x3{};
 };
 
 class File {
