@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased (1.9.3.dev1)
+### Bihaba engine: Level 3 self-test from the file (`--selftest`, KISI 4.2 §19)
+- **`bihaba-kisi FILE.kisi4 --selftest`** runs the `generate` cases of the file's embedded self-test with teacher forcing: `input_ids`, then `greedy_ids[0 … k−1]`.
+  - At each step the arg-max must equal `greedy_ids[k]` where the reference margin is at least `min_margin`.
+  - Every reference pair must satisfy `|z[id] − logit| ≤ atol`.
+  - It prints one JSON line: cases passed, arg-max steps checked and correct, pairs within atol, the worst difference as a fraction of atol and of the engine's logit range.
+  - Exit code 0 means LULUS. The `tokenize` and `chat` cases need the tokenizer and the template, so they are counted but not run here.
+
 ### `.kisi4` in the server
 - **`detect_model(FILE.kisi4)`** gives engine `kisi` (`build/bihaba-kisi`), template `qwen35`, and layers and dim from the 16 KiB header.
   - The engine itself validates every rule and reports valid-but-unsupported files.

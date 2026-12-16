@@ -4674,6 +4674,67 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        // Bihaba: --selftest — Level 3 (spek KISI 4.2 §19) dari seksi uji diri yang dibawa berkas .kisi4 sendiri.
+        //   Teacher forcing: input_ids lalu greedy_ids[0..k−1]; di langkah k logit z dibandingkan dengan top[k]:
+        //   (1) margin acuan ≥ min_margin → argmax engine harus = greedy_ids[k]; (2) |z[id] − logit| ≤ atol untuk tiap pasangan.
+        //   Dilaporkan juga selisih maksimum relatif terhadap rentang logit engine (profil presisi-setengah, draf 4.3).
+        //   Kasus tokenize/chat butuh tokenizer dan templat (sisi Python), bukan engine: hanya dihitung.
+        for (int i = 2; i < argc; ++i) if (strcmp(argv[i], "--selftest") == 0) {
+            if (!eng.kisi_mode || !eng.kf || !eng.kf->has_selftest()) { fprintf(stderr, "✗ --selftest: berkas .kisi4 tanpa seksi uji diri\n"); return 2; }
+            const kisi::JVal& st = eng.kf->selftest_json();
+            const kisi::JVal* ge = st.get("generate");
+            const RepRowsParams rp{};
+            int n_steps = 0, n_arg = 0, n_arg_ok = 0, n_pairs = 0, n_atol_ok = 0, cases_ok = 0, n_cases = 0;
+            double worst_atol_frac = 0.0, worst_rel = 0.0;
+            std::vector<float> z(size_t(eng.vocab));
+            for (const kisi::JVal& c : (ge ? ge->a : std::vector<kisi::JVal>{})) {
+                ++n_cases;
+                std::vector<int32_t> seq;
+                for (const kisi::JVal& v : c.get("input_ids")->a) seq.push_back(int32_t(v.i));
+                const size_t n_in = seq.size();
+                const auto& g = c.get("greedy_ids")->a;
+                for (size_t k = 0; k + 1 < g.size(); ++k) seq.push_back(int32_t(g[k].i));
+                const double min_margin = c.get("min_margin")->num(), atol = c.get("atol")->num();
+                if (int(seq.size()) > eng.max_seq - 8) { fprintf(stderr, "✗ --selftest: kasus terlalu panjang\n"); return 2; }
+                eng.reset_states();
+                bool ok = true;
+                int32_t out_id = 0;
+                for (size_t t = 0; t < seq.size(); ++t) {
+                    eng.run_step_m(&seq[t], 1, int(t), &out_id, true, rp);
+                    if (t + 1 < n_in) continue;
+                    const size_t k = t + 1 - n_in;                     // langkah uji diri
+                    const uint16_t* lg = (const uint16_t*)[eng.b_logits contents];
+                    float zmin = 1e30f, zmax = -1e30f; int am = 0;
+                    for (int v = 0; v < eng.vocab; ++v) {
+                        z[size_t(v)] = f16_bits_to_f32(lg[v]);
+                        zmin = std::min(zmin, z[size_t(v)]); zmax = std::max(zmax, z[size_t(v)]);
+                        if (z[size_t(v)] > z[size_t(am)]) am = v;
+                    }
+                    const auto& top = c.get("top")->a[k].a;
+                    const double margin = top[0].a[1].num() - top[1].a[1].num();
+                    ++n_steps;
+                    if (margin >= min_margin) { ++n_arg; if (am == int(g[k].i)) ++n_arg_ok; else ok = false; }
+                    for (const kisi::JVal& pr : top) {
+                        const int id = int(pr.a[0].i);
+                        const double d = std::fabs(double(z[size_t(id)]) - pr.a[1].num());
+                        ++n_pairs;
+                        if (d <= atol) ++n_atol_ok; else ok = false;
+                        if (atol > 0) worst_atol_frac = std::max(worst_atol_frac, d / atol);
+                        if (zmax > zmin) worst_rel = std::max(worst_rel, d / double(zmax - zmin));
+                    }
+                }
+                if (ok) ++cases_ok;
+            }
+            const auto cnt = [&](const char* k) { const kisi::JVal* v = st.get(k); return v ? int(v->a.size()) : 0; };
+            const bool pass = n_cases > 0 && cases_ok == n_cases;
+            printf("{\"selftest\":\"%s\",\"generate_cases\":%d,\"cases_pass\":%d,\"steps\":%d,\"argmax_checked\":%d,\"argmax_ok\":%d,"
+                   "\"pairs\":%d,\"pairs_within_atol\":%d,\"worst_diff_over_atol\":%.4f,\"worst_diff_over_logit_range\":%.5f,"
+                   "\"tokenize_cases_not_run\":%d,\"chat_cases_not_run\":%d}\n",
+                   pass ? "LULUS" : "GAGAL", n_cases, cases_ok, n_steps, n_arg, n_arg_ok, n_pairs, n_atol_ok, worst_atol_frac, worst_rel,
+                   cnt("tokenize"), cnt("chat"));
+            return pass ? 0 : 1;
+        }
+
         // 1.7.6.dev8 — vision V3: gambar + prompt (id token sudah berisi token pad gambar) → greedy, dibandingkan dengan mlx-vlm
         //   bihaba-qwen35 <model_dir> --vision-gen <gambar> <ids.txt> [n_token]
         // 1.8.5.dev7: --ids-gen FILE [N] [TOP5_OUT] — prompt berupa id token (mis. dari scripts/cek_qwen4.py), prefill + greedy N token.
