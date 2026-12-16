@@ -83,8 +83,8 @@ def check(m: dict):
         rule(m["conv_k"] == 4, "WAJIB", f"conv_k {m['conv_k']}: konvolusi kausal hanya 4", "validate_arch")
         rule(D % 64 == 0, "CEPAT", f"dim {D} bukan kelipatan 64: proyeksi masuk DeltaNet tanpa MMA (prefill lebih lambat)", "enc_dn_inproj")
         rule(bits == 4, "CEPAT", f"{bits}-bit: proyeksi masuk DeltaNet terfusi (qkv+z+a+b satu kernel) hanya ada untuk 4-bit", "enc_dn_inproj")
-        rule(bits != 4 or m.get("quant_ab", False), "CEPAT",
-             "a/b DeltaNet tidak dikuantisasi: jalur terfusi 4-bit butuh qkv, z, a dan b semua 4-bit grup sama", "enc_dn_inproj")
+        # a/b BF16 skips the fused 4-bit input projection, but measured on 0.8B (291.1 vs 291.5 tok/s) it costs nothing:
+        # no rule.
     if n_attn:
         rule(bits == 4, "CEPAT", f"{bits}-bit: proyeksi q/k/v terfusi hanya ada untuk 4-bit", "pso_full_qkv4_m1w")
     for name in ("ffn", "moe_ffn"):

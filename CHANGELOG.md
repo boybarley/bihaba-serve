@@ -18,7 +18,8 @@
   - The engine keeps its fixed kernel shapes (head_dim 256, DeltaNet key head 128). The package's mini models (head_dim 32) are therefore reported as unsupported architectures.
 - **`scripts/cek_bentuk_kisi.py`:** checks a planned model shape (HF `config.json` or KISI profile keys) against the Bihaba engine before training.
   - WAJIB rules are those the engine enforces: attention head_dim 256 and RoPE 64, DeltaNet key head 128, conv 4, 2/3/4/8-bit with groups 32/64, MoE limits.
-  - CEPAT rules are missed fast paths: fused 4-bit projections need qkv, z, a and b all 4-bit; MMA needs multiples of 64; split-G needs an even GQA ratio.
+  - CEPAT rules are missed fast paths: 4-bit fused projections, MMA (multiples of 64), split-G (even GQA ratio).
+  - BF16 DeltaNet `a`/`b` (as the KISI converter writes them) skip the fused 4-bit input projection, but cost nothing measurable on Qwen3.5-0.8B. The same model as MLX 4-bit safetensors (a/b 4-bit) and as KISI QPACK4 (a/b BF16) decodes at 291.5 vs 291.1 tok/s in the same engine, with identical greedy tokens, so there is no rule for it.
   - It also estimates the bytes read per decoded token, the output head's share of them, KV per token and the DeltaNet state size.
 - **`banding_kisi_mlx.py`** also measures `qwen35-08b_qpack4/8.kisi4` when present. The MLX side quantises the same matrices as the KISI converter (all except DeltaNet `a`/`b`): QPACK b-bit group g against `nn.quantize` b-bit group g, which is byte-identical; Q8_0 against 8-bit group 32.
 - **Measured against mlx_lm 0.32.2 (M1 Max, Qwen3.5-0.8B, 96-token prompt, 128 greedy tokens):** BF16 prefill 41.0 vs 49.8 ms and decode 157.7 vs 149.1 tok/s; Q8 prefill 36.0 vs 47.1 ms and decode 253.1 vs 207.1 tok/s. All 128 greedy tokens are identical to MLX in both formats.
