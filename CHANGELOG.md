@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased (1.9.3.dev1)
+### Bihaba engine, phase 1: RMSNorm fused into the FFN SwiGLU (opt-in `BIHABA_NORMFUSE=1`)
+- **Phase 0 attribution (Qwen3.5-0.8B QPACK4, decode M = 1):** GPU time is 2.97 ms per token.
+  - The 196 barriers cost 1.10 ms (37%). Pure dispatch overhead is 0.36 ms (12%) and CPU encode 0.10 ms.
+  - Bandwidth use is 42%, so on small models the chain of dependent steps is the bottleneck, not the number of dispatches.
+  - Pipelined decode reaches 333.7 tok/s, against 292.8 without the pipe; the 128 tokens are identical.
+- **`dense_swiglu_4b_m1w_norm`** computes the FFN RMSNorm inside each SwiGLU threadgroup, which removes one `rms_norm` dispatch and one barrier per layer.
+  - Its summation order is the same as `rms_norm`: 128 threads play its 256 threads, lane for lane. The normalised values, and so the output, are meant to be bit-identical.
+  - It applies to dense models, decode M = 1, 4-bit w16 gate/up and dim ≤ 8192. Everything else keeps the old path. The engine is unchanged unless the variable is set.
 ### KISI 4.2 (format_minor 2) in the reader and the Bihaba engine
 - **`kisi_reader.h` reads minor 2:** integrity fields, `tensor_ext`, QPACK (2–8 bit, groups 32/64/128, bit-exact values `fl32(fl32(s·q) + b)`), shards (`.kisi4s`, header SHA-256 and set id), embedded files (C01–C03), self-test (V01–V02), machine-readable provenance (P02), profile family 3 (R04), root hash (D01–D02) and Ed25519 signature (G01–G02). `MINOR_MAX` is 2.
   - JSON rules follow Python `json.loads`, which the reference reader uses (for example `"version": 1.0` and `"signing": null`).

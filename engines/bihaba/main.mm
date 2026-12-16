@@ -600,6 +600,8 @@ struct Qwen35Engine {
     int qmv_var = 1;
     // 1.7.2: proyeksi fusi M=1 (gate+up, in_proj DeltaNet, q/k/v) versi w16 — default dense sejak 1.7.2.dev3 (MoE mati, dev4); env BIHABA_W16_FUSED=0/1 memaksa
     id<MTLComputePipelineState> pso_sw1w = nil, pso_dn_in4_m1w = nil, pso_full_qkv4_m1w = nil;
+    id<MTLComputePipelineState> pso_sw1w_norm = nil;   // Bihaba Fase 1: RMSNorm difusi ke SwiGLU FFN (M = 1)
+    bool normfuse = false;                             // BIHABA_NORMFUSE=1 (opt-in sampai terukur identik dan lebih cepat)
     // 1.8.4.dev4: w16 untuk M = 2..3 (verifikasi spekulatif), per baris identik bit dengan M = 1; BIHABA_W16M=1 (uji)
     id<MTLComputePipelineState> pso_qmv_w16m[4] = {nil, nil, nil, nil}, pso_qmv_w16m_add[4] = {nil, nil, nil, nil}, pso_sw_w16m[4] = {nil, nil, nil, nil};
     // dev12: M=3 w16m terukur 79.6 ms vs jalur lama 42.7 ms (dev11, W16M=0) → default mati; BIHABA_W16M3=1 untuk uji
@@ -1757,6 +1759,7 @@ struct Qwen35Engine {
         if (const char* vv = getenv("BIHABA_QMV_VAR")) qmv_var = std::max(0, std::min(1, atoi(vv)));
         w16_fused = !is_moe;   // 1.7.2.dev4: MoE tidak untung (decode 101→100) dan jawabannya bergeser → kelas MoE tetap kernel lama
         if (const char* fv = getenv("BIHABA_W16_FUSED")) w16_fused = atoi(fv) != 0;
+        if (const char* nv = getenv("BIHABA_NORMFUSE")) normfuse = atoi(nv) != 0;
         if (const char* sv = getenv("BIHABA_SPIN_WAIT")) spin_wait = atoi(sv) != 0;
         if (const char* pv = getenv("BIHABA_PIPE")) pipe = atoi(pv) != 0;   // 1.8.6.dev2: bawaan nyala, 0 = mati
         if (const char* mm = getenv("BIHABA_MMA_MIN_M4")) { const int v = atoi(mm); if (v >= 2 && v <= 8) g_mma_min_m4 = v; }   // uji ambang MMA, bawaan 4
@@ -1839,6 +1842,7 @@ struct Qwen35Engine {
             if (b == 4) { pso_qmv4sk = make_pso(dev, lib, "qmv_4b_sk", false, bf); pso_qmv4sk_add = make_pso(dev, lib, "qmv_4b_sk", true, bf);
                           pso_qmv_w16[1] = make_pso(dev, lib, "qmv_4b_w16r2", false, bf); pso_qmv_w16_add[1] = make_pso(dev, lib, "qmv_4b_w16r2", true, bf);
                           pso_sw1w = make_pso(dev, lib, "dense_swiglu_4b_m1w", false, bf);
+                          pso_sw1w_norm = make_pso(dev, lib, "dense_swiglu_4b_m1w_norm", false, bf);
                           for (int mm = 2; mm <= 3; ++mm) {
                               // dev8: saklar terpisah. BIHABA_W16M_QR = 4 (default) | 2 baris bobot qmv per simdgroup;
                               // BIHABA_W16M_SW = 0 (default, tanpa hoist x, R=1) | 1 (hoist R=1) | 2 (hoist R=2)
@@ -3155,6 +3159,25 @@ struct Qwen35Engine {
 
     void enc_layer_ffn(id<MTLComputeCommandEncoder> e, int M, int l) {
         const auto& L = layers[l];
+        // Fase 1: decode dense M = 1 dengan SwiGLU 4-bit w16 → norm dihitung di dalam kernel SwiGLU (tanpa rms_norm + barrier)
+        const bool nf = normfuse && M == 1 && !q4 && !is_moe && w16_fused && pso_sw1w && pso_sw1w_norm &&
+                        L.gate.bits == 4 && L.up.bits == 4 && w16_ok(L.gate) && w16_ok(L.up) && L.gate.K == dim &&
+                        dim % 4 == 0 && dim <= 8192;
+        if (nf) {
+            QMVMultiParams p{1, L.gate.K, L.gate.N, L.gate.gs_shift};
+            NormParams np{dim, rms_eps};
+            set_pso(e, pso_sw1w_norm);
+            [e setBuffer:b_x offset:0 atIndex:0];
+            [e setBuffer:L.gate.w_buf offset:L.gate.w atIndex:1]; [e setBuffer:L.gate.s_buf offset:L.gate.s atIndex:2]; [e setBuffer:L.gate.b_buf offset:L.gate.b atIndex:3];
+            [e setBuffer:L.up.w_buf offset:L.up.w atIndex:4]; [e setBuffer:L.up.s_buf offset:L.up.s atIndex:5]; [e setBuffer:L.up.b_buf offset:L.up.b atIndex:6];
+            [e setBuffer:b_dense_h offset:0 atIndex:7]; [e setBytes:&p length:sizeof(p) atIndex:8];
+            [e setBuffer:L.post_norm.buf offset:L.post_norm.off atIndex:9]; [e setBytes:&np length:sizeof(np) atIndex:10];
+            [e dispatchThreadgroups:MTLSizeMake((L.gate.N + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            bar(e);
+            enc_qmv(e, M, b_dense_h, L.down, b_x, true);
+            bar(e);
+            return;
+        }
         if (q4) enc_q4_pre(e, M, l, true);
         else {
         NormParams np{dim, rms_eps};

@@ -5729,3 +5729,70 @@ kernel void kisi_silu_mul(device const half* g [[buffer(0)]], device const half*
     const float a = float(g[gid]);
     out[gid] = half(a / (1.0f + exp(-a)) * float(u[gid]));
 }
+
+// ─── Bihaba Fase 1: RMSNorm difusi ke SwiGLU FFN (decode M = 1, 4-bit w16) — menghapus satu barrier per lapis ───
+// Setiap threadgroup (128 thread) menghitung ulang 1/rms dari baris residual x dengan URUTAN PENJUMLAHAN yang sama
+// persis dengan rms_norm (256 thread: thread v menjumlah half4 v, v+256, …; simd_sum per simdgroup; simd_sum 8 parsial).
+// Thread t memerankan thread virtual t dan t+128, dengan lane yang sama → parsial, 1/rms dan nilai ternormalisasi
+// half(x·inv·w) identik bit dengan jalur rms_norm → b_xn. Lalu perkalian bobot sama dengan dense_swiglu_4b_m1w,
+// tetapi x dibaca dari memori threadgroup (nilai sama). dim ≤ 8192 (16 KiB threadgroup).
+inline float dot_4bit_word_tg(const uint32_t wv, const half2 hs, const half2 hb, const threadgroup half4* xp) {
+    const half2 c1024 = half2(1024.0h);
+    const half4 lo = xp[0], hi = xp[1];
+    half2 acc = half2(lo.x, hi.x) * fma(hs, as_type<half2>(( wv        & 0x000F000Fu) | 0x64006400u) - c1024, hb);
+    acc = fma(half2(lo.y, hi.y),    fma(hs, as_type<half2>(((wv >> 4)  & 0x000F000Fu) | 0x64006400u) - c1024, hb), acc);
+    acc = fma(half2(lo.z, hi.z),    fma(hs, as_type<half2>(((wv >> 8)  & 0x000F000Fu) | 0x64006400u) - c1024, hb), acc);
+    acc = fma(half2(lo.w, hi.w),    fma(hs, as_type<half2>(((wv >> 12) & 0x000F000Fu) | 0x64006400u) - c1024, hb), acc);
+    return float(acc.x) + float(acc.y);
+}
+
+kernel void dense_swiglu_4b_m1w_norm(device const half* x [[buffer(0)]],
+    device const uint32_t* wg [[buffer(1)]], device const ushort* sg_a [[buffer(2)]], device const ushort* bg_a [[buffer(3)]],
+    device const uint32_t* wu [[buffer(4)]], device const ushort* su_a [[buffer(5)]], device const ushort* bu_a [[buffer(6)]],
+    device half* out [[buffer(7)]], constant QMVMultiParams& p [[buffer(8)]],
+    device const half* nw [[buffer(9)]], constant NormParams& np [[buffer(10)]],
+    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half4 xs4[2048];
+    threadgroup float partial[8];
+    const int tid = int(sg) * 32 + int(lane);
+    const int d4 = np.dim >> 2;
+    const device half4* xm = (const device half4*)x;
+    float s0 = 0.0f, s1 = 0.0f;
+    for (int i = tid; i < d4; i += 256) { float4 v = float4(xm[i]); s0 += dot(v, v); }
+    for (int i = tid + 128; i < d4; i += 256) { float4 v = float4(xm[i]); s1 += dot(v, v); }
+    s0 = simd_sum(s0); s1 = simd_sum(s1);
+    if (lane == 0) { partial[sg] = s0; partial[sg + 4] = s1; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float total = simd_sum((lane < 8) ? partial[lane] : 0.0f);
+        if (lane == 0) partial[0] = rsqrt(total / float(np.dim) + np.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = partial[0];
+    const device half4* wm = (const device half4*)nw;
+    for (int i = tid; i < d4; i += 128) xs4[i] = half4(float4(xm[i]) * inv * float4(wm[i]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int K = p.K, N = p.N, gsh = p.gs_shift;
+    const int row = int(tg_x) * 4 + int(sg);
+    if (row >= N) return;
+    const ulong kw = ulong(K >> 3), wo = ulong(row) * kw, kg = ulong(K >> gsh), so = ulong(row) * kg;
+    float ag0 = 0.0f, au0 = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 1024) {
+        const int gk = k0 + int(lane) * 32;
+        if (gk >= K) break;
+        const int wi = gk >> 3, g = gk >> gsh;
+        const uint4 gv = *((const device uint4*)(wg + wo + wi));
+        const uint4 uv = *((const device uint4*)(wu + wo + wi));
+        const half2 hsg = half2(load_sb_h(sg_a, so + g)), hbg = half2(load_sb_h(bg_a, so + g));
+        const half2 hsu = half2(load_sb_h(su_a, so + g)), hbu = half2(load_sb_h(bu_a, so + g));
+        const threadgroup half4* xp = xs4 + (gk >> 2);
+        ag0 += dot_4bit_word_tg(gv.x, hsg, hbg, xp) + dot_4bit_word_tg(gv.y, hsg, hbg, xp + 2)
+             + dot_4bit_word_tg(gv.z, hsg, hbg, xp + 4) + dot_4bit_word_tg(gv.w, hsg, hbg, xp + 6);
+        au0 += dot_4bit_word_tg(uv.x, hsu, hbu, xp) + dot_4bit_word_tg(uv.y, hsu, hbu, xp + 2)
+             + dot_4bit_word_tg(uv.z, hsu, hbu, xp + 4) + dot_4bit_word_tg(uv.w, hsu, hbu, xp + 6);
+    }
+    const float gsum = simd_sum(ag0), usum = simd_sum(au0);
+    if (lane == 0) out[row] = half((gsum / (1.0f + exp(-gsum))) * usum);
+}
