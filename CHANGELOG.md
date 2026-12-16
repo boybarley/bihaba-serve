@@ -1,6 +1,22 @@
 # Changelog
 
 ## Unreleased (1.9.3.dev1)
+### `.kisi4` in the server
+- **`detect_model(FILE.kisi4)`** gives engine `kisi` (`build/bihaba-kisi`), template `qwen35`, and layers and dim from the 16 KiB header.
+  - The engine itself validates every rule and reports valid-but-unsupported files.
+  - Tokenizer and chat template come from the file's folder (`model_dir`), as for the engine.
+- **`scan_models_dir`** (`--models-dir`, `list`) lists every `.kisi4` as its own model, by file stem, so the BF16, Q8 and QPACK files in one folder sit side by side.
+  - A stem that appears twice is qualified with its folder.
+  - Shards (`.kisi4s`) and HF folders without weights are skipped.
+- **Engine `kisi` follows the qwen35 policies** (`QWEN35_FAMILY`): token-exact session cache, disk checkpoints, prefill chunk size.
+  - The model size estimate for a file is the file size.
+- **`scripts/cek_kisi_server.py`:** runs a `.kisi4` through `EngineDaemon` the way `/v1/chat/completions` does, against the same model as MLX safetensors on the qwen35 engine.
+  - 3 prompts × greedy spec 7, greedy spec 0 and seeded sampling.
+  - Pass: non-empty answers, a clean start and stop, and greedy with speculation equal to greedy without. Agreement with the reference is reported, not required.
+- **Measured step cost against tokens per step** (Qwen3.5-0.8B QPACK4, `--profile`): M = 2 costs 1.11× M = 1, M = 8 costs 2.28×.
+  - One draft token per step is the sweet spot for speculative decoding and MTP on small models.
+  - M = 3 → 4 jumps from 1.55× to 2.12× while 4 … 8 stay flat, which points to a kernel switch worth tuning later.
+
 ### Bihaba engine, phase 0–1: where the 3 ms per token goes on small models (measured; the fusion was withdrawn)
 - **Phase 0 attribution (Qwen3.5-0.8B QPACK4, decode M = 1):** GPU time is 2.97 ms per token.
   - Pure dispatch overhead is 0.36 ms (12%) and CPU encode 0.10 ms.

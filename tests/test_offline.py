@@ -2121,6 +2121,36 @@ class TestKisiReader(unittest.TestCase):
         self.assertTrue(r.stderr.startswith("P01:"), r.stderr)
 
 
+class TestKisiDetect(unittest.TestCase):
+    """.kisi4 → engine kisi (build/bihaba-kisi); folder dengan beberapa .kisi4 = beberapa model; folder HF tanpa bobot dilewati."""
+
+    def test_detect_and_scan(self):
+        from bihaba_serve.detector import detect_model, scan_models_dir
+        from bihaba_serve.daemon import QWEN35_FAMILY, SESSION_CACHE_BY_ENGINE, default_prefill_chunk
+        with tempfile.TemporaryDirectory() as d:
+            m = Path(d) / "Qwen-KISI"
+            m.mkdir()
+            (m / "config.json").write_text('{"model_type": "qwen3_5"}')   # folder HF tanpa *.safetensors
+            for stem in ("m_bf16", "m_qpack4"):
+                (m / (stem + ".kisi4")).write_bytes(_kisi_min())
+            (m / "x-00001-of-00002.kisi4s").write_bytes(b"shard")          # shard bukan model
+            (Path(d) / "lepas.kisi4").write_bytes(_kisi_min())
+            info = detect_model(m / "m_qpack4.kisi4")
+            self.assertEqual((info.engine, info.template, info.name, info.num_layers, info.hidden_size),
+                             ("kisi", "qwen35", "m_qpack4", 1, 32))
+            found = scan_models_dir(d)
+            self.assertEqual(sorted(found), ["lepas", "m_bf16", "m_qpack4"])
+            self.assertTrue(all(v.engine == "kisi" for v in found.values()))
+            self.assertIn("kisi", QWEN35_FAMILY)
+            self.assertTrue(SESSION_CACHE_BY_ENGINE["kisi"])
+            self.assertEqual(default_prefill_chunk(info), 2048)
+            bad = Path(d) / "rusak.kisi4"
+            bad.write_bytes(b"BUKAN" * 20)
+            with self.assertRaises(ValueError):
+                detect_model(bad)
+            self.assertNotIn("rusak", scan_models_dir(d))
+
+
 class TestVoiceRegression(unittest.TestCase):
     """cek_suara.py: WER & resample benar; uji_semua punya baris suara (dilewati bila model STT/TTS tidak ada)."""
 

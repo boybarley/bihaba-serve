@@ -21,7 +21,7 @@ class ModelInfo:
     name: str
     path: Path
     model_type: str
-    engine: str          # "qwen35" or "transformer"
+    engine: str          # "qwen35", "transformer" or "kisi" (KISI .kisi4 file → engine Bihaba, build/bihaba-kisi)
     template: str        # "qwen35", "chatml", or "llama3"
     is_moe: bool = False
     num_layers: int = 0
@@ -38,8 +38,32 @@ def _modular_base(p: Path) -> Path | None:
     return b if (b / "config.json").exists() and (p / "cards" / "meta.json").exists() else None
 
 
+def _detect_kisi(p: Path) -> ModelInfo:
+    """KISI0004 file (spec 4.2) → engine Bihaba. Only the 16 KiB header is read here; the engine validates every
+    rule before use and reports a valid-but-unsupported file itself. Tokenizer and chat template come from the
+    file's folder, as for the engine (model_dir)."""
+    import struct
+    with open(p, "rb") as f:
+        h = f.read(64)
+    if len(h) < 64 or h[:8] != b"KISI0004":
+        raise ValueError(f"{p.name}: not a KISI0004 file")
+    n_layers, dim, heads, num_experts = struct.unpack_from("<4I", h, 16)
+    return ModelInfo(name=p.stem, path=p, model_type="qwen3_5", engine="kisi", template="qwen35",
+                     is_moe=num_experts > 0, num_layers=int(n_layers), hidden_size=int(dim))
+
+
+def kisi_files(folder: Path) -> list[Path]:
+    """.kisi4 files in a folder (shards are .kisi4s and are not listed)."""
+    try:
+        return sorted(x for x in folder.iterdir() if x.is_file() and x.suffix == ".kisi4")
+    except OSError:
+        return []
+
+
 def detect_model(model_path: str | Path) -> ModelInfo:
     p = Path(model_path).expanduser().resolve()
+    if p.is_file() and p.suffix == ".kisi4":
+        return _detect_kisi(p)
     cfg_path = p / "config.json"
     mb = None if cfg_path.exists() else _modular_base(p)
     if mb is not None:            # paket modular: model = base, nama = folder paket, bank kartu = <root>/cards
@@ -111,6 +135,22 @@ def scan_models_dir(models_dir: str | Path, engine_filter: str | None = None) ->
     if not root.is_dir():
         return found
     for child in sorted(root.iterdir()):
+        if child.is_file() and child.suffix == ".kisi4":
+            kids = [child]
+        elif child.is_dir():
+            kids = kisi_files(child)
+        else:
+            kids = []
+        for k in kids:                                   # every .kisi4 is its own model (BF16, Q8, QPACK4 … side by side)
+            try:
+                info = _detect_kisi(k)
+            except Exception:
+                continue
+            if engine_filter and info.engine != engine_filter:
+                continue
+            if info.name in found:                       # same stem in two folders: qualify with the folder
+                info.name = f"{k.parent.name}/{k.stem}"
+            found[info.name] = info
         if not child.is_dir():
             continue
         wdir = child if (child / "config.json").exists() else _modular_base(child)

@@ -102,7 +102,8 @@ def _msg_key(messages: list[dict]) -> list[tuple[str, str]]:
 # qwen35: sesi token-persis (TTFT ~0.3 s). Diuji 1.7.0.dev3: kanonik + checkpoint tetap harus mem-prefill ulang
 # jawaban lama (±1000 token → ±4.6 s di 9B), jadi checkpoint hanya cadangan jalur kanonik (sesi meleset,
 # riwayat diedit, klien API, uji acuan). --no-session-cache memaksa jalur kanonik.
-SESSION_CACHE_BY_ENGINE = {"qwen35": True, "transformer": False}
+SESSION_CACHE_BY_ENGINE = {"qwen35": True, "transformer": False, "kisi": True}
+QWEN35_FAMILY = ("qwen35", "kisi")   # engine Bihaba (KISI) = fork qwen35: protokol, sesi dan checkpoint sama
 
 
 class StreamDecoder:
@@ -160,7 +161,7 @@ def default_prefill_chunk(info) -> int:
     """Chunk prefill default per kelas. qwen35 (dense & MoE) 512: MoE 350 → 401 tok/s (1.7.0.dev15),
     dense 9B 275 → 285, 27B 78 → 81 (1.7.0.dev19). Transformer 512 sejak 1.7.3.dev4: 1.7B 1142 → 1266 tok/s
     (chunk 128 → 512, prefill check 32/32 identik). Tetap per kelas agar tiap kelas bisa disetel sendiri."""
-    if getattr(info, "engine", "") == "qwen35":
+    if getattr(info, "engine", "") in QWEN35_FAMILY:
         # 1.8.2.dev8: MoE 2048 (expert per chunk lebih penuh; 8k: 128/256/512 = 340/413/471 tok/s, belum jenuh).
         # 1.8.4.dev26: dense hidden ≤ 4096 (9B) juga 2048 — 8k: 512/1024/2048 = 300/306/308 tok/s (vs MLX 296);
         # satu chunk 2048 ±6.6 s. Dense lebih besar (27B) tetap 512: satu chunk 2048 ≈ 22 s di satu command buffer.
@@ -556,7 +557,7 @@ class EngineDaemon:
 
     def _sess_disk_path(self) -> Path | None:
         d = os.environ.get("BIHABA_CKPT_DIR")
-        if not d or not self.session_cache or getattr(self.info, "engine", None) != "qwen35":
+        if not d or not self.session_cache or getattr(self.info, "engine", None) not in QWEN35_FAMILY:
             return None
         try:
             self._sess_fp = self._sess_disk_fp()
@@ -935,13 +936,13 @@ class EngineDaemon:
                 yield from self._stream_tools_auto(prompt_ids, prefix_len, tools, kwargs)
                 return
         ck = None
-        if not hit and not images and chatml and getattr(getattr(self, "info", None), "engine", None) == "qwen35":
+        if not hit and not images and chatml and getattr(getattr(self, "info", None), "engine", None) in QWEN35_FAMILY:
             if getattr(self, "_asst_hdr", None) is None:
                 self._asst_hdr = self.tok.encode_raw("<|im_start|>assistant\n")
             ck = ckpt_point(prompt_ids, self._asst_hdr)
         if ck is not None:
             kwargs["ckpt_at"] = ck
-        if use_sess and not images and getattr(getattr(self, "info", None), "engine", None) == "qwen35":
+        if use_sess and not images and getattr(getattr(self, "info", None), "engine", None) in QWEN35_FAMILY:
             kwargs["snap_end"] = True
         self._sess = None
         text: list[str] = []
@@ -979,7 +980,10 @@ def model_bytes(info: ModelInfo | None) -> int:
     if info is None:
         return 0
     try:
-        return sum(f.stat().st_size for f in Path(info.path).glob("*.safetensors"))
+        p = Path(info.path)
+        if p.is_file():                                   # KISI: one file (shards are not supported by the engine yet)
+            return p.stat().st_size
+        return sum(f.stat().st_size for f in p.glob("*.safetensors"))
     except OSError:
         return 0
 
