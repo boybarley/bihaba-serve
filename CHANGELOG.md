@@ -16,6 +16,15 @@
 - **Class 1:** a state whose card names this engine (`bihaba-kisi (bihaba-serve, Apple Metal)`) is checked bit for bit, so the top 8 ids and their f32 values must be identical. Any other state is checked in class 3.
 - **`--state-ttft NAME IDS.i32 N_USER [REPS]`** measures time to first token for one cold prefill of the whole prompt against state load + `ids[t − 1]` + `cek` + user-turn prefill. It also reports the load time against the prefill the state replaces, for criteria (c) and (d). Medians follow one warm-up, and the first token must be the same on both paths.
 - `scripts/persona_kisi_1000.json`: an Indonesian shop-assistant system prompt of about 1000 tokens, for criterion (c) on Qwen3.5-0.8B.
+- **Measured on Qwen3.5-0.8B (MLX 4-bit g64 → KISI profile version 2, M1 Max), persona of t = 868 tokens + a 44-token user turn:**
+  - the state written by this engine is 30.2 MB, has `value_root` equal to the base file's, and gets `ok` from the reference reader;
+  - loading it passes `cek` class 1 bit for bit;
+  - **criterion (c):** TTFT is 268.2 ms for a full prefill and 44.3 ms from the state, so **6.05×** at the server's `prefill_chunk` 2048 (7.94× at the CLI default of 128), against a threshold of 5×;
+  - **criterion (d):** load takes 5.8 ms, **2.3 %** of the 252.7 ms prefill it replaces, against a threshold of 10 %;
+  - the first token is the same on both paths;
+  - **criteria (a) and (e):** both are bit-identical (class 1) on the 0.8B as well, so the state path plus the user-turn prefill gives the same bits as one prefill of the whole prompt;
+  - "cold" here means a new process; the file was not evicted from the macOS cache (that needs `sudo purge`).
+  - **What this does not claim:** a running server already reuses a system prompt it has seen through its in-RAM snapshot (about 0.4 ms). The embedded state helps the first request after a load, a restart, another machine, or a persona the server has not seen yet.
 
 ### Bihaba engine: KISI 4.3 embedded state, Level 3 test modes (package 5)
 - **`kisi_state_snapshot`** turns `state.<name>.*` into the engine's own snapshot:
