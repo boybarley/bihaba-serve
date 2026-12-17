@@ -6,6 +6,12 @@
 - Two structure details are tested as variants and the best is chosen: hidden state before or after the final norm, and the concat order (e, h) or (h, e).
 - The draft head can be cut to the first K vocab ids, because the draft is only a proposal and the main model still verifies with the full head. On the 0.8B the full head (V 248320) costs far more than one MTP layer.
 - The threshold is set before measuring: go to the engine only if the median estimated speedup over the 3 prompts is at least 1.25× for some K.
+- **Result on Qwen3.5-0.8B (M1 Max): not met, MTP for the 0.8B is deferred.**
+  - Structure confirmed: hidden after the final norm, concat (e, h): 48.0% on chat. The (h, e) order gives 0%, and the hidden before the norm gives 43.3%.
+  - First-draft acceptance with the full head: prose 48.0%, chat 48.0%, code 82.7%. Cutting the head to K ids lowers acceptance on prose and chat (K 65536: 33.9% and 37.0%).
+  - Best median estimate is 1.15× (K 65536), against the 1.25× threshold. Code alone reaches 1.39–1.54×, but n-gram speculation already covers much of code.
+  - The decision does not hinge on the assumed costs: even with a free draft head, prose and chat give (1 + 0.48) / (1.11 + 0.04) = 1.29× at best, and any realistic head cost (the head is about a quarter of the 0.8B weights) pulls the median below 1.25×.
+  - Same pattern as Qwen4 (47% / 65% / 94%) and the 27B: on everyday text one MTP draft is accepted only about half the time, which is too little to pay for the verify step.
 
 ### Bihaba engine: KISI family 3 (Qwen3.5 MoE hybrid)
 - **`.kisi4` files with profile family 3** run on the existing qwen35 MoE kernels.
