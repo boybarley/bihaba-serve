@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased (1.9.3.dev1)
+### MTP for Qwen3.5-0.8B: offline acceptance measurement first
+- `scripts/ukur_mtp_q35.py` (new) measures one-draft MTP acceptance with mlx-lm before any kernel is written: prose, chat and code, 128 greedy tokens each, teacher-forced like a verify step. The MTP layer is the same mlx-lm attention `DecoderLayer` class as the main model, loaded from the `mtp.*` tensors of the original HF folder (`--mtp-dari` for MLX conversions).
+- Two structure details are tested as variants and the best is chosen: hidden state before or after the final norm, and the concat order (e, h) or (h, e).
+- The draft head can be cut to the first K vocab ids, because the draft is only a proposal and the main model still verifies with the full head. On the 0.8B the full head (V 248320) costs far more than one MTP layer.
+- The threshold is set before measuring: go to the engine only if the median estimated speedup over the 3 prompts is at least 1.25× for some K.
+
 ### Bihaba engine: KISI family 3 (Qwen3.5 MoE hybrid)
 - **`.kisi4` files with profile family 3** run on the existing qwen35 MoE kernels.
   - 3D QPACK experts `[E, N, K]` are mapped without copying, with the same per-expert strides as the safetensors path.
