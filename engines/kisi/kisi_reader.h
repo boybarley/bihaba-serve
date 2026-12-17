@@ -16,6 +16,7 @@
 #include <cmath>
 #include <string>
 #include <vector>
+#include <map>
 #include <unordered_map>
 #include <algorithm>
 #include <fcntl.h>
@@ -181,9 +182,10 @@ public:
         Sha256 h;
         h.update("KISI-VALUE-ROOT-1\0", 18);
         if (has_sec_[6]) h.update(base_ + sec_[6][0], sec_[6][1]);
-        // Kit 4 (v3_signed, v2_signed): without a profile section config.json is NOT included; the 4.3 draft text
-        // ("if profile version < 2") does not say what happens without a profile. Reported as ambiguity A2.
-        if (prof_.present && prof_.version < 2) {
+        // 4.3 §5 (A2): config.json only for a profile of family 1, 2 or 3 with version 1. No profile, or another
+        // family (opaque to this reader), adds nothing.
+        const bool known_family = prof_.family == 1 || prof_.family == 2 || (prof_.family == 3 && minor_ >= 2);
+        if (prof_.present && known_family && prof_.version == 1) {
             if (const EmbeddedFile* cf = file("config.json")) {
                 uint8_t d[32]; sha256(base_ + cf->offset, cf->bytes, d);
                 h.update("config.json\0", 12); h.update(d, 32);
@@ -210,6 +212,31 @@ public:
             h.update(ts256, 32);
         }
         h.final(out);
+    }
+    // Embedded state (spec 4.3 §6, rules S01 and S02): per state name "ok", "S01" or "S02". These reject the state,
+    // never the file. Empty when the file has no "state.*" tensor. Written from the text of §6 and KSESI-003 §3:
+    //   S01: name not [a-z0-9_]{1,32}; a part missing or unknown; dtype, shape or layer (−1) other than the table;
+    //        no profile of family 1, 2 or 3; pos != t − 1; t < 2. Layer kinds: 2 delta and 5 qdelta carry delta/konv,
+    //        3 attention and 6 qattn carry k/v; any other kind (kisi3, eq_moe) cannot carry state.
+    //   S02: the card has no "state" entry for the name, or its "value_root" is not the file's (lowercase hex).
+    std::vector<std::pair<std::string, std::string>> states() const {
+        std::map<std::string, std::vector<const Tensor*>> by;
+        for (const Tensor& t : tensors_) {
+            if (t.name.compare(0, 6, "state.") != 0) continue;
+            const size_t d = t.name.find('.', 6);
+            by[d == std::string::npos ? t.name.substr(6) : t.name.substr(6, d - 6)].push_back(&t);
+        }
+        std::vector<std::pair<std::string, std::string>> out;
+        if (by.empty()) return out;
+        uint8_t vr[32]; value_root(vr);
+        static const char* hx = "0123456789abcdef";
+        std::string vrh; for (int i = 0; i < 32; ++i) { vrh += hx[vr[i] >> 4]; vrh += hx[vr[i] & 15]; }
+        JVal card; bool card_ok = false;
+        if (!prov_.empty()) { JParser jp(reinterpret_cast<const uint8_t*>(prov_.data()), prov_.size()); card_ok = jp.parse(card) && card.t == JVal::OBJ; }
+        const JVal* sobj = card_ok ? card.get("state") : nullptr;
+        const bool fam = prof_.present && (prof_.family == 1 || prof_.family == 2 || (prof_.family == 3 && minor_ >= 2));
+        for (const auto& kv : by) out.emplace_back(kv.first, state_rule(kv.first, kv.second, fam, sobj, vrh));
+        return out;
     }
     struct Shard { std::string name; uint64_t file_size = 0; uint8_t header_sha256[32]; const uint8_t* base = nullptr; };
     uint32_t hash_alg() const { return hash_alg_; }
@@ -551,6 +578,56 @@ private:
             }
         }
         return true;
+    }
+
+    std::string state_rule(const std::string& nm, const std::vector<const Tensor*>& ts, bool fam, const JVal* sobj,
+                           const std::string& vrh) const {
+        bool name_ok = !nm.empty() && nm.size() <= 32;
+        for (char c : nm) name_ok = name_ok && ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_');
+        if (!name_ok || !fam) return "S01";
+        const std::string pre = "state." + nm + ".";
+        std::map<std::string, const Tensor*> part;
+        for (const Tensor* t : ts) {
+            if (t->name.size() <= pre.size() || t->name.compare(0, pre.size(), pre) != 0 || t->layer != -1) return "S01";
+            part[t->name.substr(pre.size())] = t;
+        }
+        auto is = [](const Tensor* t, uint32_t dt, std::initializer_list<uint64_t> sh) {
+            if (!t || t->dtype != dt || t->ndim != sh.size()) return false;
+            uint32_t k = 0; for (uint64_t v : sh) if (t->shape[k++] != v) return false;
+            return true;
+        };
+        auto fdt = [](const Tensor* t) { return t && (t->dtype == F32 || t->dtype == F16 || t->dtype == BF16); };
+        const Tensor* ids = part.count("ids") ? part["ids"] : nullptr;
+        if (!ids || ids->dtype != I32 || ids->ndim != 1 || ids->shape[0] < 2) return "S01";
+        const uint64_t t = ids->shape[0];
+        const Tensor* pos = part.count("pos") ? part["pos"] : nullptr;
+        if (!is(pos, I32, {1}) || int64_t(rd<int32_t>(pos->data)) != int64_t(t - 1)) return "S01";
+        if (!is(part.count("cek_ids") ? part["cek_ids"] : nullptr, I32, {8}) || !is(part.count("cek") ? part["cek"] : nullptr, F32, {8}))
+            return "S01";
+        const Profile& P = prof_;
+        const uint64_t C = 2ull * P.nk * P.dk + uint64_t(P.nv) * P.dv;
+        size_t expect = 4;
+        for (uint32_t i = 0; i < layers_.size(); ++i) {
+            const uint32_t k = layers_[i].kind;
+            const std::string L = ".L" + std::to_string(i);
+            if (k == 2 || k == 5) {
+                const Tensor* d = part.count("delta" + L) ? part["delta" + L] : nullptr;
+                const Tensor* c = part.count("konv" + L) ? part["konv" + L] : nullptr;
+                if (!fdt(d) || !is(d, d->dtype, {P.nv, P.dk, P.dv}) || !fdt(c) || !is(c, c->dtype, {C, uint64_t(P.conv_k) - 1}))
+                    return "S01";
+            } else if (k == 3 || k == 6) {
+                const Tensor* kk = part.count("k" + L) ? part["k" + L] : nullptr;
+                const Tensor* vv = part.count("v" + L) ? part["v" + L] : nullptr;
+                if (!fdt(kk) || !is(kk, kk->dtype, {t - 1, P.kv_heads, P.head_dim}) ||
+                    !fdt(vv) || !is(vv, vv->dtype, {t - 1, P.kv_heads, P.head_dim})) return "S01";
+            } else return "S01";
+            expect += 2;
+        }
+        if (part.size() != expect) return "S01";                          // an unknown or extra part
+        const JVal* e = sobj && sobj->t == JVal::OBJ ? sobj->get(nm.c_str()) : nullptr;
+        const JVal* r = e && e->t == JVal::OBJ ? e->get("value_root") : nullptr;
+        if (!r || r->t != JVal::STR || r->s != vrh) return "S02";
+        return "ok";
     }
 
     bool layers() {

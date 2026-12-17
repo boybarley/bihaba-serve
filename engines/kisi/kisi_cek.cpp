@@ -160,6 +160,14 @@ int main(int argc, char** argv) {
     }
     o += "]";
     if (f.reader_minor() >= 3) { uint8_t vr[32]; f.value_root(vr); o += "," + q("value_root") + ":" + q(hex(vr, 32).c_str()); }
+    if (f.reader_minor() >= 3) {                                      // 4.3 §6: "states" only when the file has state.*
+        const auto st = f.states();
+        if (!st.empty()) {
+            o += "," + q("states") + ":{";
+            for (size_t i = 0; i < st.size(); ++i) o += (i ? "," : "") + q(st[i].first.c_str()) + ":" + q(st[i].second.c_str());
+            o += "}";
+        }
+    }
     if (f.minor() >= 2) {
         o += "," + q("hash_alg") + ":" + std::to_string(f.hash_alg()) + "," + q("root") + ":" +
              (f.hash_alg() ? q(hex(f.root_hash(), 32).c_str()) : std::string("null")) + "," + q("signed") + ":" + (f.sig_alg() == 1 ? "true" : "false");
