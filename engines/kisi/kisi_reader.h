@@ -29,7 +29,7 @@
 namespace kisi {
 
 constexpr uint64_t ALIGN = 16384, TENSOR_ALIGN = 64;
-constexpr uint32_t MINOR_MAX = 3;   // spec 4.3 (frozen draft): minors 0 … 3; set_reader_minor(2) reads exactly as a 4.2 reader
+constexpr uint32_t MINOR_MAX = 3;   // spec 4.3.0 (final, 17 Dec 2026): minors 0 … 3; set_reader_minor(2) reads exactly as a 4.2 reader
 constexpr uint32_t NONE32 = 0xFFFFFFFFu;
 
 enum DType : uint32_t { F32 = 0, F16 = 1, BF16 = 2, Q8_0 = 3, Q4_0_QS = 4, Q4_0_SC = 5, I32 = 6, U8 = 7, QPACK = 8 };
@@ -939,7 +939,7 @@ private:
         if (!need(n == (f3 ? 512u : 256u) && (prof_.version == 1 || (v2 && minor_ >= 3)), "R02",
                   "profile family has the wrong size or version")) return false;
         const uint64_t blk = f3 ? 256 : 120;                                // version 2 common block
-        // 4.3 §1: a version 2 profile needs compat_minor 0 (a 4.2 reader would get RoPE / EOS wrong)
+        // 4.3 §1 (R02): a version 2 profile never with compat_minor 2 (a 4.2 reader would open it and get RoPE / EOS wrong)
         if (!need(!v2 || compat_minor_ != 2, "R02", "profile version 2 requires compat_minor 0")) return false;
         if (f3) {
             bool z = all_zero(p + 120, 8) && all_zero(p + 252, 4);

@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased (1.9.3.dev1)
+### KISI 4.3.0 final (17 Dec 2026)
+- The reader is now the reader of the final 4.3.0 text: the frozen draft v4 became final unchanged, the kit vectors are byte-identical (only the MANIFEST status changed), and the reader passes kit 4 (97/97, Level 2 19/19, rule IDs 78/78) on Linux and macOS.
+- The engine banner says "KISI 4.3 zero-copy" for minor 3 files.
+- README: a short section on `.kisi4` model files under Supported models.
+
 ### KISI 4.3 frozen draft v2: embedded state rules and A2
 - **Embedded state (§6, rules S01 and S02)** in the reader, written from the text of §6 and KSESI-003 §3:
   - S01: name not `[a-z0-9_]{1,32}`, a part missing or unknown, wrong dtype (`delta` F32 only; `konv`, `k`, `v` F32, F16 or BF16), shape or layer, no profile of family 1, 2 or 3, `pos` ≠ t − 1, or t < 2;

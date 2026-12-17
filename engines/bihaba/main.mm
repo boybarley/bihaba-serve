@@ -2143,7 +2143,7 @@ struct Qwen35Engine {
         }
         double load_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
         fprintf(stderr, "▸ bihaba-serve [Bihaba-Metal v1.0] (%s, %s, BakedState+Top64) Ready on %s (cold: %.1f ms | %.2f GB / %zu shards)\n",
-                kisi_mode ? (kf->minor() >= 2 ? "KISI 4.2 zero-copy" : "KISI 4.1 zero-copy") : "Direct .safetensors 0-Dup",
+                kisi_mode ? (kf->minor() >= 3 ? "KISI 4.3 zero-copy" : kf->minor() >= 2 ? "KISI 4.2 zero-copy" : "KISI 4.1 zero-copy") : "Direct .safetensors 0-Dup",
                 scales_bf16 ? "Native-BF16" : "FP16",
                 [[dev name] UTF8String], load_ms, total_mapped_bytes / 1e9, mapped_files.size());
         fprintf(stderr, "  arch=%s | %dL dim=%d hd=%d | %s | vocab=%d\n",

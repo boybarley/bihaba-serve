@@ -316,6 +316,8 @@ Vision: Qwen3.5 and Qwen4 models that ship a `vision_config` and vision tower we
 
 Speech-to-text: Qwen3-ASR (`qwen3_asr`) in the transformer engine, tested with the official BF16 `Qwen/Qwen3-ASR-1.7B` checkpoint (the mlx-community 8-bit one repeats itself on long Indonesian audio). It needs a `tokenizer.json`; the server prints the one-line command to create it if it is missing.
 
+KISI model files (`.kisi4`): the `bihaba-kisi` engine (`engines/bihaba/`, a fork of the qwen35 engine that is checked to stay identical to it) runs Qwen3.5 dense and MoE-hybrid models from a single KISI file, zero-copy, at the same decode speed as the `.safetensors` folder. The file carries the weights, tokenizer, chat template, RoPE scaling, EOS list and a self-test, and while the model loads the engine checks the file's structure, metadata hash, root hash and signature in the background; `kisi_cek verify` also hashes every tensor against its SHA-256. The reader (`engines/kisi/`, `kisi_cek check|verify|dump`) implements KISI 4.3 Level 2 for minors 0–3 and passes conformance kit 4 (97 vectors) on Linux and macOS. `make kisi` builds the engine; the server lists every `.kisi4` in the models folder as its own model.
+
 Not supported yet: GGUF containers, native text-to-speech models (the macOS system voices work through `--tts-model system`), image generation.
 
 ## Benchmarks (Apple M1 Max, 64 GB)
