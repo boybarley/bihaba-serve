@@ -135,6 +135,7 @@ struct StateSnapshot {
     std::vector<int32_t> ids;
     int pos = 0;
     bool end_turn = false;   // 1.8.1.dev7: snapshot akhir giliran (snap_end), bukan titik grid awal jawaban
+    bool pinned = false;     // state tertanam KISI (§6): tidak digusur LRU checkpoint
     std::vector<std::vector<uint8_t>> conv_data;
     std::vector<std::vector<uint8_t>> dn_data;
     // Compact KV storage: for each full-attn layer, stores [n_kv_heads, pos, head_dim] half (NOT max_seq!)
@@ -735,8 +736,10 @@ struct Qwen35Engine {
         const size_t need = s.bytes();
         if (need == 0 || need > ckpt_budget) return;
         while (!ckpts.empty() && ckpt_bytes() + need > ckpt_budget) {
-            size_t lru = 0;
-            for (size_t i = 1; i < ckpts.size(); ++i) if (ckpt_used[i] < ckpt_used[lru]) lru = i;
+            size_t lru = ckpts.size();
+            for (size_t i = 0; i < ckpts.size(); ++i)
+                if (!ckpts[i].pinned && (lru == ckpts.size() || ckpt_used[i] < ckpt_used[lru])) lru = i;
+            if (lru == ckpts.size()) return;                  // hanya state tertanam tersisa: snapshot baru tidak disimpan
             if (dk_on()) dk_spill(std::move(ckpts[lru]));   // 1.8.6.dev4: tergusur dari RAM → ke disk (bila belum ada)
             ckpts.erase(ckpts.begin() + long(lru)); ckpt_used.erase(ckpt_used.begin() + long(lru));
         }
@@ -2350,6 +2353,50 @@ struct Qwen35Engine {
             }
         }
         return true;
+    }
+
+    static bool kisi_cek_class1(const std::vector<float>& z, const std::vector<int32_t>& ids, const std::vector<float>& cek) {
+        std::vector<int32_t> top(z.size());
+        for (size_t v = 0; v < z.size(); ++v) top[v] = int32_t(v);
+        std::partial_sort(top.begin(), top.begin() + 8, top.end(), [&](int32_t a, int32_t b) {
+            return z[size_t(a)] > z[size_t(b)] || (z[size_t(a)] == z[size_t(b)] && a < b); });
+        for (int k = 0; k < 8; ++k)
+            if (top[size_t(k)] != ids[size_t(k)] || memcmp(&z[size_t(ids[size_t(k)])], &cek[size_t(k)], 4) != 0) return false;
+        return true;
+    }
+
+    // Server: every embedded state of the file that passes S01/S02 and its cek (class 1 for this engine's own states,
+    // class 3 otherwise) becomes a pinned prefix checkpoint at position t, so a prompt that starts with its ids skips
+    // that prefill. Checked once at load: restore, process ids[t − 1], compare with cek, snapshot. Returns the count.
+    int kisi_states_register() {
+        if (!kisi_mode || !kf || qsa || q4 || ckpt_budget == 0) return 0;
+        int n = 0;
+        for (const auto& st : kf->states()) {
+            const std::string& nm = st.first;
+            StateSnapshot snap; std::vector<int32_t> ids, cid; std::vector<float> cv; std::string why;
+            reset_states();
+            if (!kisi_state_snapshot(nm, snap, ids, cid, cv, why)) { fprintf(stderr, "▸ state %s tidak dipakai: %s\n", nm.c_str(), why.c_str()); continue; }
+            restore_snapshot(snap);
+            const RepRowsParams rp{}; int32_t oid = 0;
+            run_step_m(&ids.back(), 1, snap.pos, &oid, true, rp);
+            std::vector<float> z(size_t(vocab));
+            const uint16_t* lg = (const uint16_t*)[b_logits contents];
+            for (int v = 0; v < vocab; ++v) z[size_t(v)] = f16_bits_to_f32(lg[v]);
+            const bool own = kisi_state_engine_of(nm) == KISI_STATE_ENGINE;
+            const bool ok = own ? kisi_cek_class1(z, cid, cv) : kisi_cek_class3(z, cid, cv);
+            if (!ok) { fprintf(stderr, "▸ state %s tidak dipakai: cek kelas %d gagal\n", nm.c_str(), own ? 1 : 3); continue; }
+            StateSnapshot full;
+            capture_snapshot(full, ids, int(ids.size()));
+            full.pinned = true;
+            const size_t before = ckpts.size();
+            ckpt_add(std::move(full), /*to_disk=*/false);
+            if (ckpts.size() > before) {
+                ++n;
+                fprintf(stderr, "▸ state %s: %zu token siap sebagai awalan (cek kelas %d lulus)\n", nm.c_str(), ids.size(), own ? 1 : 3);
+            }
+        }
+        reset_states();
+        return n;
     }
 
     // KISI 4.3 §6, class 3 tolerance (normative): R = the engine's own logit range at that position.
@@ -5758,6 +5805,8 @@ int main(int argc, char** argv) {
             if (g_rset.start(eng.dev, rb))
                 fprintf(stderr, "▸ residency: %d buffer, %.1f GB dijaga ter-wire GPU hingga %.0f s setelah request terakhir\n",
                         g_rset.n, g_rset.bytes / 1e9, g_rset.keep_s);
+            const int kisi_states = eng.kisi_states_register();
+            (void)kisi_states;
             printf("{\"ready\":true,\"cancel\":true,\"yield\":true,\"lockstep\":true,\"version\":\"v15\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":%d,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d}\n",
                    eng.arch_name.c_str(), eng.model_dir.c_str(), eng.top_k, max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk);
             fflush(stdout);

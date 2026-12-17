@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased (1.9.4.dev1)
+### Server: embedded KISI states are used automatically
+- **When the server loads a `.kisi4`, every embedded state that passes S01/S02 and its `cek` becomes a prefix checkpoint.** States written by this engine are checked in class 1, any other state in class 3.
+  - The check runs once at load: restore the state, process `ids[t − 1]`, compare with `cek`, then snapshot at position t.
+  - A prompt that starts with the state's `ids` skips that prefill through the existing checkpoint lookup, so there is no new API. The client only sends the same system prompt.
+  - These checkpoints are pinned, so the LRU of the per-message checkpoints never evicts them. They are not written to the disk tier, because they already live in the file.
+  - A state that fails is logged and not used. The file stays valid.
+  - Off when checkpoints are off (`BIHABA_CKPT_MB=0`).
+
 ### KISI 4.3.1
 - The reader follows KISI 4.3.1. It is a text-only revision of 4.3.0, approved 17 Dec 2026, that rewords the S03 test (a `cek` change of more than 0.05 · R, with the correct `cek` carried in the test material) and adds this engine's package 5 results to the conformance note.
 - No rule, rule ID, kit vector or reader behaviour changes, so the code is unchanged apart from a comment. Kit 4 still passes 97/97, Level 2 19/19.
