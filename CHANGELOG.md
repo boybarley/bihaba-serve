@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased (1.9.5.dev1)
+- README: the KISI paragraph links to the published format repository, [boybarley/kisi-format](https://github.com/boybarley/kisi-format), with its Zenodo DOI (specification 4.3.2).
+
 ## v1.9.4
 A KISI file can now carry a ready system prompt. When the server loads a `.kisi4` with embedded prompt state (KISI 4.3 §6), the first request that uses that system prompt skips its prefill. The state is checked once at load against the file's own `cek`, bit for bit when this engine wrote it. The engine passes every Level 3 test of KISI package 5, and the reader follows KISI 4.3.1. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline.
 
