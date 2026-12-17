@@ -29,7 +29,7 @@
 namespace kisi {
 
 constexpr uint64_t ALIGN = 16384, TENSOR_ALIGN = 64;
-constexpr uint32_t MINOR_MAX = 3;   // spec 4.3.0 (final, 17 Dec 2026): minors 0 … 3; set_reader_minor(2) reads exactly as a 4.2 reader
+constexpr uint32_t MINOR_MAX = 3;   // spec 4.3.1 (final, 17 Dec 2026; same rules as 4.3.0): minors 0 … 3; set_reader_minor(2) reads exactly as a 4.2 reader
 constexpr uint32_t NONE32 = 0xFFFFFFFFu;
 
 enum DType : uint32_t { F32 = 0, F16 = 1, BF16 = 2, Q8_0 = 3, Q4_0_QS = 4, Q4_0_SC = 5, I32 = 6, U8 = 7, QPACK = 8 };

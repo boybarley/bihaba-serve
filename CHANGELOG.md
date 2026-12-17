@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased (1.9.4.dev1)
+### KISI 4.3.1
+- The reader follows KISI 4.3.1. It is a text-only revision of 4.3.0, approved 17 Dec 2026, that rewords the S03 test (a `cek` change of more than 0.05 · R, with the correct `cek` carried in the test material) and adds this engine's package 5 results to the conformance note.
+- No rule, rule ID, kit vector or reader behaviour changes, so the code is unchanged apart from a comment. Kit 4 still passes 97/97, Level 2 19/19.
+
 ### Bihaba engine: writing embedded state, class 1, and TTFT measurement
 - **`--state-export IDS.i32 DIR`** has the engine compute a state for a prompt and write it in the layout of KISI 4.3 §6:
   - the prefill runs on the server path (`prefill_range`, `prefill_chunk`);
