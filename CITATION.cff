@@ -14,7 +14,7 @@ authors:
 repository-code: "https://github.com/boybarley/bihaba-serve"
 url: "https://bihaba.id/"
 license: Apache-2.0
-doi: 10.5281/zenodo.25298910   # Zenodo archive of v1.9.2; updated once the v1.9.3 archive has its DOI
+doi: 10.5281/zenodo.25316117   # Zenodo archive of v1.9.3
 version: "1.9.3"
 date-released: "2026-12-17"
 keywords:

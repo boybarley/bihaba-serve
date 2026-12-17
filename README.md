@@ -12,7 +12,7 @@
   <a href="https://huggingface.co/Bihaba"><img src="https://img.shields.io/badge/models-Hugging_Face-111111?style=flat-square" alt="Hugging Face"></a>
   <a href="https://bihaba.id/"><img src="https://img.shields.io/badge/ecosystem-bihaba.id-111111?style=flat-square" alt="bihaba.id"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-111111?style=flat-square" alt="License"></a>
-  <a href="https://doi.org/10.5281/zenodo.25298910"><img src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25298910-111111?style=flat-square" alt="DOI 10.5281/zenodo.25298910"></a>
+  <a href="https://doi.org/10.5281/zenodo.25316117"><img src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25316117-111111?style=flat-square" alt="DOI 10.5281/zenodo.25316117"></a>
 </p>
 
 </div>
@@ -524,7 +524,7 @@ If you use bihaba-serve in research or a product, please cite it. GitHub's "Cite
 [`CITATION.cff`](CITATION.cff); the archived release is on Zenodo.
 
 > Boy Barley (2026). *bihaba-serve: native Apple Metal LLM inference engine and OpenAI-compatible server for Apple
-> Silicon* (v1.9.2). Zenodo. https://doi.org/10.5281/zenodo.25298910
+> Silicon* (v1.9.3). Zenodo. https://doi.org/10.5281/zenodo.25316117
 
 ## Credits
 

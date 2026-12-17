@@ -11,6 +11,8 @@ bihaba-serve now runs single-file KISI models. The `bihaba-kisi` engine runs Qwe
 | KISI 4.3 conformance kit 4 | 97/97, Level 2 19/19, rule IDs 78/78 (Linux and macOS) |
 | Bihaba engine vs qwen35 (`cek_fork_bihaba.py`) | identical in greedy, speculative and sampled decoding, +0.0% speed |
 
+Archived on Zenodo: https://doi.org/10.5281/zenodo.25316117
+
 ### KISI 4.3.0 final (17 Dec 2026)
 - The reader is now the reader of the final 4.3.0 text: the frozen draft v4 became final unchanged, the kit vectors are byte-identical (only the MANIFEST status changed), and the reader passes kit 4 (97/97, Level 2 19/19, rule IDs 78/78) on Linux and macOS.
 - The engine banner says "KISI 4.3 zero-copy" for minor 3 files.
