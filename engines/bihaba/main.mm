@@ -2379,7 +2379,7 @@ struct Qwen35Engine {
             restore_snapshot(snap);
             const RepRowsParams rp{}; int32_t oid = 0;
             run_step_m(&ids.back(), 1, snap.pos, &oid, true, rp);
-            std::vector<float> z(size_t(vocab));
+            std::vector<float> z(static_cast<size_t>(vocab));
             const uint16_t* lg = (const uint16_t*)[b_logits contents];
             for (int v = 0; v < vocab; ++v) z[size_t(v)] = f16_bits_to_f32(lg[v]);
             const bool own = kisi_state_engine_of(nm) == KISI_STATE_ENGINE;
