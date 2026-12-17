@@ -11,6 +11,8 @@ A KISI file can now carry a ready system prompt. When the server loads a `.kisi4
 | State + user turn vs one prefill of the whole prompt | **bit-identical** |
 | KISI package 5, Level 3 (profile v2, S03, teacher forcing, greedy) | **all pass**, 64/64 greedy tokens |
 
+Archived on Zenodo: https://doi.org/10.5281/zenodo.25331923
+
 ### Server: embedded KISI states are used automatically
 - **When the server loads a `.kisi4`, every embedded state that passes S01/S02 and its `cek` becomes a prefix checkpoint.** States written by this engine are checked in class 1, any other state in class 3.
   - The check runs once at load: restore the state, process `ids[t − 1]`, compare with `cek`, then snapshot at position t.
