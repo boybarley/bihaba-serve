@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased (1.9.3.dev1)
+## v1.9.3
+bihaba-serve now runs single-file KISI models. The `bihaba-kisi` engine runs Qwen3.5 dense and MoE-hybrid models from one `.kisi4` file, zero-copy, at the same decode speed as the `.safetensors` folder, and stays token-identical to the qwen35 engine. Its reader is the independent second reader of KISI 4.3.0 and passes conformance kit 4 on Linux and macOS. Three speed ideas for small models were measured against thresholds set beforehand and closed. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline.
+
+| Measured on Apple M1 Max (64 GB) | Result |
+|---|---|
+| Qwythos-9B as KISI vs MLX safetensors | 927 tensors byte-identical, greedy 9/9 identical, same speed, self-test LULUS |
+| Cold start, Qwythos-9B | KISI 236–259 ms (all rules checked) vs safetensors 245 ms |
+| Qwen3.5-0.8B KISI vs mlx_lm 0.32.2, decode | QPACK4 1.20×, QPACK8 1.31×, Q8 253.1 vs 207.1 tok/s; BF16 and Q8 greedy 128/128 identical to MLX |
+| KISI 4.3 conformance kit 4 | 97/97, Level 2 19/19, rule IDs 78/78 (Linux and macOS) |
+| Bihaba engine vs qwen35 (`cek_fork_bihaba.py`) | identical in greedy, speculative and sampled decoding, +0.0% speed |
+
 ### KISI 4.3.0 final (17 Dec 2026)
 - The reader is now the reader of the final 4.3.0 text: the frozen draft v4 became final unchanged, the kit vectors are byte-identical (only the MANIFEST status changed), and the reader passes kit 4 (97/97, Level 2 19/19, rule IDs 78/78) on Linux and macOS.
 - The engine banner says "KISI 4.3 zero-copy" for minor 3 files.

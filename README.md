@@ -475,6 +475,10 @@ Apache License 2.0.
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.9.3:** single-file KISI models.
+  - The `bihaba-kisi` engine runs Qwen3.5 dense and MoE-hybrid `.kisi4` files zero-copy, at the same decode speed as `.safetensors` and token-identical to the qwen35 engine.
+  - Qwythos-9B as KISI: all tensors byte-identical, same tokens, cold start 236–259 ms against 245 ms.
+  - The reader implements KISI 4.3.0 Level 2 and passes conformance kit 4 (97/97) on Linux and macOS.
 - **v1.9.2:**
   - Bihaba Modular release 03b verified with two skill cards switched per request: about 1 ms per switch, and the prompt tokens identical to both goldens.
   - A tool call the model starts on its own (`tool_choice: auto`) is constrained, so it always parses.

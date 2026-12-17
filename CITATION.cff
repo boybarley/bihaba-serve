@@ -5,7 +5,7 @@ title: "bihaba-serve: native Apple Metal LLM inference engine and OpenAI-compati
 abstract: >-
   bihaba-serve is a local inference runtime written in Objective-C++ and Apple Metal for Macs with Apple Silicon.
   It runs quantized Qwen4 MoE, Qwen3.5 dense and 256-expert MoE (with image input), Qwen3, Qwen2.5 and Llama models
-  straight from MLX-format .safetensors folders through zero-copy mmap(), and serves an OpenAI-compatible API with
+  straight from MLX-format .safetensors folders or single-file KISI models through zero-copy mmap(), and serves an OpenAI-compatible API with
   streaming chat, guaranteed-valid JSON, function calling, speech-to-text, text-to-speech and a voice assistant.
 authors:
   - family-names: "Boy Barley"   # one name, not split into given/family (shown as "Boy Barley", not "Barley, Boy")
@@ -14,9 +14,9 @@ authors:
 repository-code: "https://github.com/boybarley/bihaba-serve"
 url: "https://bihaba.id/"
 license: Apache-2.0
-doi: 10.5281/zenodo.25298910   # Zenodo archive of v1.9.2
-version: "1.9.2"
-date-released: "2026-12-16"
+doi: 10.5281/zenodo.25298910   # Zenodo archive of v1.9.2; updated once the v1.9.3 archive has its DOI
+version: "1.9.3"
+date-released: "2026-12-17"
 keywords:
   - llm
   - inference
@@ -28,3 +28,4 @@ keywords:
   - text-to-speech
   - function-calling
   - qwen
+  - kisi
