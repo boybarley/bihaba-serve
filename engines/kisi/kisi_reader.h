@@ -215,7 +215,7 @@ public:
     }
     // Embedded state (spec 4.3 §6, rules S01 and S02): per state name "ok", "S01" or "S02". These reject the state,
     // never the file. Empty when the file has no "state.*" tensor. Written from the text of §6 and KSESI-003 §3:
-    //   S01: name not [a-z0-9_]{1,32}; a part missing or unknown; dtype, shape or layer (−1) other than the table;
+    //   S01: name not [a-z0-9_]{1,32}; a part missing or unknown; dtype (delta F32 only), shape or layer (−1) other than the table;
     //        no profile of family 1, 2 or 3; pos != t − 1; t < 2. Layer kinds: 2 delta and 5 qdelta carry delta/konv,
     //        3 attention and 6 qattn carry k/v; any other kind (kisi3, eq_moe) cannot carry state.
     //   S02: the card has no "state" entry for the name, or its "value_root" is not the file's (lowercase hex).
@@ -613,7 +613,7 @@ private:
             if (k == 2 || k == 5) {
                 const Tensor* d = part.count("delta" + L) ? part["delta" + L] : nullptr;
                 const Tensor* c = part.count("konv" + L) ? part["konv" + L] : nullptr;
-                if (!fdt(d) || !is(d, d->dtype, {P.nv, P.dk, P.dv}) || !fdt(c) || !is(c, c->dtype, {C, uint64_t(P.conv_k) - 1}))
+                if (!is(d, F32, {P.nv, P.dk, P.dv}) || !fdt(c) || !is(c, c->dtype, {C, uint64_t(P.conv_k) - 1}))   // delta F32 only (§6 item 18)
                     return "S01";
             } else if (k == 3 || k == 6) {
                 const Tensor* kk = part.count("k" + L) ? part["k" + L] : nullptr;

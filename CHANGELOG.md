@@ -3,12 +3,12 @@
 ## Unreleased (1.9.3.dev1)
 ### KISI 4.3 frozen draft v2: embedded state rules and A2
 - **Embedded state (§6, rules S01 and S02)** in the reader, written from the text of §6 and KSESI-003 §3:
-  - S01: name not `[a-z0-9_]{1,32}`, a part missing or unknown, wrong dtype, shape or layer, no profile of family 1, 2 or 3, `pos` ≠ t − 1, or t < 2;
+  - S01: name not `[a-z0-9_]{1,32}`, a part missing or unknown, wrong dtype (`delta` F32 only; `konv`, `k`, `v` F32, F16 or BF16), shape or layer, no profile of family 1, 2 or 3, `pos` ≠ t − 1, or t < 2;
   - S02: no `state` entry in the card for the name, or its `value_root` is not the file's;
   - both reject the state, never the file;
   - `kisi_cek dump --spek 4.3` adds `"states": {"<name>": "ok" | "S01" | "S02"}` only when the file has `state.*` tensors.
 - **`value_root` (A2):** `config.json` is included only for a profile of family 1, 2 or 3 with version 1.
-- **Kit version 4, v2 (93 vectors):** 93/93, Level 2 16/16, all 77 rule IDs equal to MANIFEST. Kit 3 under 4.3: 134/134 + D03, Level 2 15/15. As a 4.2 reader the output is unchanged.
+- **Kit version 4, frozen draft v4 (97 vectors):** 97/97, Level 2 19/19, all 78 rule IDs equal to MANIFEST. Kit 3 under 4.3: 134/134 + D03, Level 2 15/15. As a 4.2 reader the output is unchanged.
 
 ### MTP for Qwen3.5-0.8B: offline acceptance measurement first
 - `scripts/ukur_mtp_q35.py` (new) measures one-draft MTP acceptance with mlx-lm before any kernel is written: prose, chat and code, 128 greedy tokens each, teacher-forced like a verify step. The MTP layer is the same mlx-lm attention `DecoderLayer` class as the main model, loaded from the `mtp.*` tensors of the original HF folder (`--mtp-dari` for MLX conversions).
