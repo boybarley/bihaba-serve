@@ -475,6 +475,10 @@ Apache License 2.0.
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.9.4:** a KISI file can carry a ready system prompt.
+  - Embedded prompt state (KISI 4.3 §6) is checked once at load and used automatically as a prefix, so there is no new API.
+  - On Qwen3.5-0.8B with an 868-token system prompt, the first request takes 49 ms instead of 288 ms (5.9×). State + user turn is bit-identical to a full prefill.
+  - `scripts/tanam_state_kisi.py` writes the engine's own state into a `.kisi4`. The reader follows KISI 4.3.1.
 - **v1.9.3:** single-file KISI models.
   - The `bihaba-kisi` engine runs Qwen3.5 dense and MoE-hybrid `.kisi4` files zero-copy, at the same decode speed as `.safetensors` and token-identical to the qwen35 engine.
   - Qwythos-9B as KISI: all tensors byte-identical, same tokens, cold start 236–259 ms against 245 ms.

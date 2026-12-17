@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased (1.9.4.dev1)
+## v1.9.4
+A KISI file can now carry a ready system prompt. When the server loads a `.kisi4` with embedded prompt state (KISI 4.3 §6), the first request that uses that system prompt skips its prefill. The state is checked once at load against the file's own `cek`, bit for bit when this engine wrote it. The engine passes every Level 3 test of KISI package 5, and the reader follows KISI 4.3.1. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline.
+
+| Measured on Apple M1 Max (64 GB), Qwen3.5-0.8B 4-bit, system prompt 868 tokens | Result |
+|---|---|
+| First request through the server, embedded state vs full prefill (`max_tokens` 1) | **49 ms vs 288 ms** (5.9×) |
+| Engine TTFT, state vs full prefill (`--state-ttft`, prefill chunk 2048) | 44.3 vs 268.2 ms (**6.05×**) |
+| State load / prefill it replaces | 5.8 / 252.7 ms (**2.3 %**) |
+| State + user turn vs one prefill of the whole prompt | **bit-identical** |
+| KISI package 5, Level 3 (profile v2, S03, teacher forcing, greedy) | **all pass**, 64/64 greedy tokens |
+
 ### Server: embedded KISI states are used automatically
 - **When the server loads a `.kisi4`, every embedded state that passes S01/S02 and its `cek` becomes a prefix checkpoint.** States written by this engine are checked in class 1, any other state in class 3.
   - The check runs once at load: restore the state, process `ids[t − 1]`, compare with `cek`, then snapshot at position t.
@@ -36,6 +46,7 @@
   - the first token is the same on both paths;
   - **criteria (a) and (e):** both are bit-identical (class 1) on the 0.8B as well, so the state path plus the user-turn prefill gives the same bits as one prefill of the whole prompt;
   - "cold" here means a new process; the file was not evicted from the macOS cache (that needs `sudo purge`).
+  - **Through the server (port 8091, API, `max_tokens` 1, temperature 0):** the persona with the embedded state takes 49.1 ms for 890 prompt tokens. The same persona with one character in front (no prefix match) takes 287.5 ms for 891 tokens, a full prefill. A repeat of the first request takes 29.5 ms, served from the live cache.
   - **What this does not claim:** a running server already reuses a system prompt it has seen through its in-RAM snapshot (about 0.4 ms). The embedded state helps the first request after a load, a restart, another machine, or a persona the server has not seen yet.
 
 ### Bihaba engine: KISI 4.3 embedded state, Level 3 test modes (package 5)
