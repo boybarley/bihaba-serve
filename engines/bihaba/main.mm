@@ -4894,12 +4894,13 @@ int main(int argc, char** argv) {
                 eng.run_step_m(&sids[sids.size() - 1], 1, snap.pos, &oid, true, rp);
                 logits_row(z);
                 double worst = 0;
-                used = Qwen35Engine::kisi_cek_class3(z, cid, cv, &worst);
+                const bool cek_ok = Qwen35Engine::kisi_cek_class3(z, cid, cv, &worst);
                 const bool paksa = getenv("BIHABA_STATE_PAKSA") && atoi(getenv("BIHABA_STATE_PAKSA")) == 1;   // uji jalur "state dipakai"
-                if (!used && paksa) fprintf(stderr, "▸ BIHABA_STATE_PAKSA=1: state tetap dipakai walau cek GAGAL (hanya untuk uji)\n");
-                if (paksa) { used = true; }
+                used = cek_ok || paksa;
                 fprintf(stderr, "▸ state %s: t %zu, muat %.1f ms, cek kelas 3 %s (selisih terburuk %.4f R)%s\n", nm.c_str(), sids.size(),
-                        load_ms, used ? "LULUS" : "GAGAL", worst, used ? "" : " → state tidak dipakai, hitung ulang dari ids");
+                        load_ms, cek_ok ? "LULUS" : "GAGAL", worst,
+                        cek_ok ? "" : paksa ? " → BIHABA_STATE_PAKSA=1: state tetap dipakai (hanya untuk uji)"
+                                            : " → state tidak dipakai, hitung ulang dari ids");
             } else {
                 if (sids.empty()) { fprintf(stderr, "✗ state %s: %s\n", nm.c_str(), why.c_str()); return false; }
                 fprintf(stderr, "▸ state %s ditolak (%s) → hitung ulang dari ids\n", nm.c_str(), why.c_str());

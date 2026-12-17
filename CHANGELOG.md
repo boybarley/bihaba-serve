@@ -16,6 +16,13 @@
   - `--state-banding IDS.i32 T N_USER A.f32 A0.f32 E.f32`: the engine's own state with a snapshot round trip (A), the same batches without it (A0), and one prefill of the whole prompt (E), for criteria (a) and (e).
 - `BIHABA_STATE_PAKSA=1` keeps a state in use even when `cek` fails. It exists only to test the "state used" path with package 5's persona_a, whose `cek` was changed on purpose.
 - **`scripts/uji_paket5.sh PAKET_DIR`** runs steps 2–7 of package 5 against `build/bihaba-kisi` and the package's `cek_logit.py` / `cek_state.py`.
+- **Package 5 on M1 Max: every step passes.**
+  - Engine precision: activations, KV and konv f16; DeltaNet memory f32; accumulation f32.
+  - Profile version 2 without `config.json`: 0.16% of the range, top-5 99.6%, arg-max 150/151 with one reference near-tie. The main file and `_profil_saja` give bit-identical logits.
+  - persona_b (konv BF16, k/v F16, t = 417): the state loads in 0.5 ms and `cek` passes class 3 at 0.07% of R. Teacher forcing over 108 rows reaches 0.20% of the range, arg-max 108/108, and greedy decoding matches 64/64 tokens.
+  - persona_a (`cek` sign bit flipped): the engine's class 3 check fails at 1.21 R, so it recomputes from `ids`, and the recomputed z passes against the correct `cek`. With the state forced in use, z passes at 0.06% of R, teacher forcing reaches 0.21% of the range over 91 rows, and greedy decoding matches 64/64.
+  - **Criterion (a):** the engine's own state through a snapshot round trip is bit-identical to the same prefill without one (class 1).
+  - **Criterion (e):** state + user turn as one prefill is bit-identical to one prefill of the whole prompt (class 1) for both personas. The prefill path gives the same bits whatever the batch boundary. Measured on the 2-layer mini model; to be confirmed on 0.8B.
 - Server use of embedded states (registering them as read-only prefix checkpoints) follows after these tests pass.
 
 ## v1.9.3
