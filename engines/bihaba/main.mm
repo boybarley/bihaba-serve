@@ -2263,6 +2263,103 @@ struct Qwen35Engine {
         }
     }
 
+    // KISI 4.3 §6: embedded state "state.<name>.*" → StateSnapshot in the engine's own layout.
+    //   delta [nv, dk, dv] F32 (S[h][i=k][j=v])  → dn_states  [nv][dv][dk] f32 (transposed)
+    //   konv  [C, conv_k − 1] F32/F16/BF16 (last column newest) → conv_states [conv_k − 1][C] f16 (row conv_k − 2 newest)
+    //   k, v  [t − 1, kv_heads, head_dim] F32/F16/BF16 (k after norm and RoPE) → per head [pos][head_dim] f16
+    // The reader's S01/S02 verdict must be "ok". The snapshot covers ids[0 … t − 2] (pos = t − 1); the caller
+    // processes ids[t − 1] and checks cek. Out: the full ids (t), cek_ids and cek.
+    bool kisi_state_snapshot(const std::string& nm, StateSnapshot& snap, std::vector<int32_t>& ids_all,
+                             std::vector<int32_t>& cek_ids, std::vector<float>& cek, std::string& why) {
+        if (!kisi_mode || !kf) { why = "bukan berkas .kisi4"; return false; }
+        std::string verdict = "missing";
+        for (const auto& st : kf->states()) if (st.first == nm) verdict = st.second;
+        if (verdict != "ok") { why = "state " + nm + ": " + verdict; return false; }
+        if (qsa || q4) { why = "state tertanam belum didukung untuk arsitektur ini"; return false; }
+        auto T = [&](const std::string& part) { return kf->find("state." + nm + "." + part); };
+        auto val = [](const kisi::Tensor* t, uint64_t i) -> float {
+            if (t->dtype == kisi::F32) { float f; memcpy(&f, t->data + i * 4, 4); return f; }
+            uint16_t u; memcpy(&u, t->data + i * 2, 2);
+            return t->dtype == kisi::F16 ? f16_bits_to_f32(u) : bf16_to_f32(u);
+        };
+        const kisi::Tensor* ti = T("ids");
+        const int t = int(ti->shape[0]), pos = t - 1;
+        if (pos + 64 > max_seq) { why = "state terlalu panjang untuk max_seq"; return false; }
+        ids_all.resize(size_t(t));
+        memcpy(ids_all.data(), ti->data, size_t(t) * 4);
+        for (int32_t v : ids_all) if (v < 0 || v >= vocab) { why = "id di luar vocab"; ids_all.clear(); return false; }
+        const kisi::Tensor* tci = T("cek_ids"); const kisi::Tensor* tc = T("cek");
+        cek_ids.resize(8); cek.resize(8);
+        memcpy(cek_ids.data(), tci->data, 32); memcpy(cek.data(), tc->data, 32);
+        flush_pending_commit();
+        snap.ids.assign(ids_all.begin(), ids_all.begin() + pos);
+        snap.pos = pos;
+        snap.end_turn = false;
+        snap.conv_data.assign(n_layers, {}); snap.dn_data.assign(n_layers, {});
+        snap.k_data.assign(n_layers, {}); snap.v_data.assign(n_layers, {});
+        const int K1 = conv_k - 1, C = qkv_lin_dim;
+        for (int l = 0; l < n_layers; ++l) {
+            const std::string L = ".L" + std::to_string(l);
+            if (layers[l].type == 0) {
+                const kisi::Tensor* d = T("delta" + L); const kisi::Tensor* c = T("konv" + L);
+                if (!d || !c || d->numel() != uint64_t(lin_vh) * lin_khd * lin_vhd || c->shape[0] != uint64_t(C) ||
+                    c->shape[1] != uint64_t(K1) || [dn_states[l] length] != d->numel() * 4 ||
+                    [conv_states[l] length] != size_t(K1) * size_t(C) * 2) { why = "bentuk state DeltaNet lapis " + std::to_string(l); return false; }
+                snap.dn_data[l].resize(size_t(d->numel()) * 4);
+                float* S = (float*)snap.dn_data[l].data();
+                for (int h = 0; h < lin_vh; ++h)
+                    for (int i = 0; i < lin_khd; ++i)
+                        for (int j = 0; j < lin_vhd; ++j)
+                            S[(size_t(h) * lin_vhd + j) * lin_khd + i] = val(d, (size_t(h) * lin_khd + i) * lin_vhd + j);
+                snap.conv_data[l].resize(size_t(K1) * C * 2);
+                uint16_t* cv = (uint16_t*)snap.conv_data[l].data();
+                for (int ch = 0; ch < C; ++ch)
+                    for (int r = 0; r < K1; ++r) cv[size_t(r) * C + ch] = f32_to_f16_bits(val(c, size_t(ch) * K1 + r));
+            } else {
+                const kisi::Tensor* kt = T("k" + L); const kisi::Tensor* vt = T("v" + L);
+                if (!kt || !vt || kt->shape[0] != uint64_t(pos) || kt->shape[1] != uint64_t(n_kv_heads) ||
+                    kt->shape[2] != uint64_t(head_dim) || vt->numel() != kt->numel()) { why = "bentuk KV lapis " + std::to_string(l); return false; }
+                const size_t pos_elems = size_t(pos) * head_dim;
+                snap.k_data[l].resize(size_t(n_kv_heads) * pos_elems * 2);
+                snap.v_data[l].resize(size_t(n_kv_heads) * pos_elems * 2);
+                uint16_t* kd = (uint16_t*)snap.k_data[l].data(); uint16_t* vd = (uint16_t*)snap.v_data[l].data();
+                for (int p = 0; p < pos; ++p)
+                    for (int h = 0; h < n_kv_heads; ++h)
+                        for (int e = 0; e < head_dim; ++e) {
+                            const size_t src = (size_t(p) * n_kv_heads + h) * head_dim + e;
+                            const size_t dst = size_t(h) * pos_elems + size_t(p) * head_dim + e;
+                            kd[dst] = f32_to_f16_bits(val(kt, src));
+                            vd[dst] = f32_to_f16_bits(val(vt, src));
+                        }
+            }
+        }
+        return true;
+    }
+
+    // KISI 4.3 §6, class 3 tolerance (normative): R = the engine's own logit range at that position.
+    static bool kisi_cek_class3(const std::vector<float>& z, const std::vector<int32_t>& ids, const std::vector<float>& cek,
+                                double* worst_frac = nullptr) {
+        float zmin = z[0], zmax = z[0]; size_t am = 0;
+        for (size_t v = 0; v < z.size(); ++v) { zmin = std::min(zmin, z[v]); zmax = std::max(zmax, z[v]); if (z[v] > z[am]) am = v; }
+        const double R = double(zmax) - double(zmin);
+        bool ok = R > 0;
+        double worst = 0;
+        for (int k = 0; k < 8; ++k) {
+            if (ids[size_t(k)] < 0 || size_t(ids[size_t(k)]) >= z.size()) return false;
+            const double d = std::fabs(double(z[size_t(ids[size_t(k)])]) - double(cek[size_t(k)]));
+            worst = std::max(worst, R > 0 ? d / R : 1e9);
+            if (d > 0.05 * R) ok = false;
+        }
+        for (int j = 0; j < 8; ++j)
+            for (int k = j + 1; k < 8; ++k)
+                if (z[size_t(ids[size_t(j)])] < z[size_t(ids[size_t(k)])] && double(cek[size_t(j)]) - double(cek[size_t(k)]) > 0.01 * R) ok = false;
+        bool top_ok = false;
+        for (int k = 0; k < 8; ++k)
+            if (size_t(ids[size_t(k)]) == am && double(cek[0]) - double(cek[size_t(k)]) <= 0.01 * R) top_ok = true;
+        if (worst_frac) *worst_frac = worst;
+        return ok && top_ok;
+    }
+
     // Format .tstate v2: "TSTATE02" | int32[8] {n_layers, dim, n_kv_heads, head_dim, pos, n_ids, top_k, vocab}
     //                   | uint64 model_fp | ids | per layer: uint64[2] ukuran + data.
     // Saat dimuat, SETIAP ukuran dicek terhadap buffer engine (versi lama mem-memcpy ukuran dari file →
@@ -4757,6 +4854,148 @@ int main(int argc, char** argv) {
             printf("{\"dump\":\"%s\",\"T\":%d,\"vocab\":%d,\"per_token_ms\":%.1f,\"per_token_tok_s\":%.1f,"
                    "\"prefill_ms\":%.1f,\"prefill_tok_s\":%.1f,\"last_pos_prefill_vs_token_max_diff\":%.4g,\"last_argmax_same\":%s}\n",
                    argv[i + 2], T, eng.vocab, tok_ms, T * 1000.0 / tok_ms, pf_ms, T * 1000.0 / pf_ms, dmax, am_tok == am_pf ? "true" : "false");
+            return 0;
+        }
+
+        // Bihaba: KISI 4.3 §6 embedded state, Level 3 (S03) test modes. Prompts are token ids; logits f32 LE.
+        //   --state-tf NAME IDS.i32 OUT.f32   load state, check that IDS starts with the state's ids, process
+        //                                     IDS[t − 1 …] one token at a time, write every row [rows, vocab].
+        //                                     IDS "-" = the state's own ids (one row: z for cek_state.py cek).
+        //   --state-gen NAME IDS.i32 N_USER N OUT.i32
+        //                                     load state, prefill IDS[t − 1 … t + N_USER − 1] as one batch, then N
+        //                                     greedy tokens (EOS does not stop), written as i32.
+        //   Row 0 is checked against cek (class 3, §6). On GAGAL the state is not used: the engine recomputes from
+        //   ids one token at a time and continues from there, as §6 requires.
+        //   --state-banding IDS.i32 T N_USER OUT_A.f32 OUT_A0.f32 OUT_E.f32  (patokan a and e, engine's own state)
+        //     A : prefill IDS[0 … T − 2] → snapshot → reset → restore → prefill IDS[T − 1 … T + N_USER − 1]
+        //     A0: the same without the snapshot round trip;  E: one prefill of IDS[0 … T + N_USER − 1]
+        //     each writes the last row's logits.
+        auto read_ids = [](const char* path, std::vector<int32_t>& out) -> bool {
+            FILE* fi = fopen(path, "rb"); if (!fi) { perror(path); return false; }
+            int32_t v; out.clear(); while (fread(&v, 4, 1, fi) == 1) out.push_back(v); fclose(fi); return true;
+        };
+        auto logits_row = [&](std::vector<float>& z) {
+            const uint16_t* lg = (const uint16_t*)[eng.b_logits contents];
+            z.resize(size_t(eng.vocab));
+            for (int k = 0; k < eng.vocab; ++k) z[size_t(k)] = f16_bits_to_f32(lg[k]);
+        };
+        auto argmax = [](const std::vector<float>& z) { size_t a = 0; for (size_t v = 1; v < z.size(); ++v) if (z[v] > z[a]) a = v; return int32_t(a); };
+        // Load state NAME; process ids[t − 1]; class-3 check of cek; on failure recompute from ids. Leaves the engine
+        // at position t with z = logits after ids[t − 1]. Returns false only on a hard error.
+        auto state_start = [&](const std::string& nm, std::vector<int32_t>& sids, std::vector<float>& z, bool& used) -> bool {
+            StateSnapshot snap; std::vector<int32_t> cid; std::vector<float> cv; std::string why;
+            const RepRowsParams rp{}; int32_t oid = 0;
+            used = false;
+            eng.reset_states();
+            const auto t0 = std::chrono::steady_clock::now();
+            if (eng.kisi_state_snapshot(nm, snap, sids, cid, cv, why)) {
+                eng.restore_snapshot(snap);
+                const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                eng.run_step_m(&sids[sids.size() - 1], 1, snap.pos, &oid, true, rp);
+                logits_row(z);
+                double worst = 0;
+                used = Qwen35Engine::kisi_cek_class3(z, cid, cv, &worst);
+                const bool paksa = getenv("BIHABA_STATE_PAKSA") && atoi(getenv("BIHABA_STATE_PAKSA")) == 1;   // uji jalur "state dipakai"
+                if (!used && paksa) fprintf(stderr, "▸ BIHABA_STATE_PAKSA=1: state tetap dipakai walau cek GAGAL (hanya untuk uji)\n");
+                if (paksa) { used = true; }
+                fprintf(stderr, "▸ state %s: t %zu, muat %.1f ms, cek kelas 3 %s (selisih terburuk %.4f R)%s\n", nm.c_str(), sids.size(),
+                        load_ms, used ? "LULUS" : "GAGAL", worst, used ? "" : " → state tidak dipakai, hitung ulang dari ids");
+            } else {
+                if (sids.empty()) { fprintf(stderr, "✗ state %s: %s\n", nm.c_str(), why.c_str()); return false; }
+                fprintf(stderr, "▸ state %s ditolak (%s) → hitung ulang dari ids\n", nm.c_str(), why.c_str());
+            }
+            if (!used) {
+                eng.reset_states();
+                for (size_t p = 0; p < sids.size(); ++p) eng.run_step_m(&sids[p], 1, int(p), &oid, true, rp);
+                logits_row(z);
+            }
+            return true;
+        };
+        for (int i = 2; i + 3 < argc; ++i) if (strcmp(argv[i], "--state-tf") == 0) {
+            std::vector<int32_t> sids, ids; std::vector<float> z; bool used = false;
+            if (!state_start(argv[i + 1], sids, z, used)) return 1;
+            if (strcmp(argv[i + 2], "-") == 0) ids = sids; else if (!read_ids(argv[i + 2], ids)) return 1;
+            if (ids.size() < sids.size() || !std::equal(sids.begin(), sids.end(), ids.begin())) { fprintf(stderr, "✗ ids state bukan awalan IDS\n"); return 1; }
+            if (int(ids.size()) + 8 > eng.max_seq) { fprintf(stderr, "✗ IDS terlalu panjang\n"); return 1; }
+            for (int32_t v : ids) if (v < 0 || v >= eng.vocab) { fprintf(stderr, "✗ id di luar vocab\n"); return 1; }
+            FILE* fo = fopen(argv[i + 3], "wb"); if (!fo) { perror(argv[i + 3]); return 1; }
+            fwrite(z.data(), 4, z.size(), fo);
+            const RepRowsParams rp{}; int32_t oid = 0;
+            for (size_t p = sids.size(); p < ids.size(); ++p) {
+                eng.run_step_m(&ids[p], 1, int(p), &oid, true, rp);
+                logits_row(z);
+                fwrite(z.data(), 4, z.size(), fo);
+            }
+            fclose(fo);
+            printf("{\"state_tf\":\"%s\",\"state_used\":%s,\"rows\":%zu,\"vocab\":%d}\n", argv[i + 1], used ? "true" : "false",
+                   ids.size() - sids.size() + 1, eng.vocab);
+            return 0;
+        }
+        for (int i = 2; i + 5 < argc; ++i) if (strcmp(argv[i], "--state-gen") == 0) {
+            std::vector<int32_t> sids, ids; std::vector<float> z; bool used = false;
+            if (!state_start(argv[i + 1], sids, z, used)) return 1;
+            if (!read_ids(argv[i + 2], ids)) return 1;
+            const int n_user = atoi(argv[i + 3]), ngen = atoi(argv[i + 4]);
+            const size_t t = sids.size();
+            if (ids.size() < t + size_t(n_user) || !std::equal(sids.begin(), sids.end(), ids.begin()) || n_user < 1 || ngen < 1 ||
+                int(t) + n_user + ngen + 8 > eng.max_seq) { fprintf(stderr, "✗ argumen --state-gen tidak cocok\n"); return 1; }
+            const RepRowsParams rp{}; int32_t oid = 0;
+            // ids[t − 1] is already processed (state_start); the user turn is one prefill batch.
+            eng.run_step_m(&ids[t], n_user, int(t), &oid, true, rp, nullptr, false, nullptr, nullptr, /*prefill=*/n_user > 1, /*head_last_only=*/true);
+            logits_row(z);
+            std::vector<int32_t> out;
+            int pos = int(t) + n_user;
+            for (int g = 0; g < ngen; ++g) {
+                int32_t tok = argmax(z);
+                out.push_back(tok);
+                if (g + 1 == ngen) break;
+                eng.run_step_m(&tok, 1, pos++, &oid, true, rp);
+                logits_row(z);
+            }
+            FILE* fo = fopen(argv[i + 5], "wb"); if (!fo) { perror(argv[i + 5]); return 1; }
+            fwrite(out.data(), 4, out.size(), fo); fclose(fo);
+            printf("{\"state_gen\":\"%s\",\"state_used\":%s,\"n_user\":%d,\"tokens\":%zu}\n", argv[i + 1], used ? "true" : "false", n_user, out.size());
+            return 0;
+        }
+        for (int i = 2; i + 6 < argc; ++i) if (strcmp(argv[i], "--state-banding") == 0) {
+            std::vector<int32_t> ids;
+            if (!read_ids(argv[i + 1], ids)) return 1;
+            const int t = atoi(argv[i + 2]), n_user = atoi(argv[i + 3]);
+            const int n_all = t + n_user;
+            if (t < 2 || n_user < 1 || int(ids.size()) < n_all || n_all > int(Qwen35Engine::MAX_P) || n_all + 8 > eng.max_seq) {
+                fprintf(stderr, "✗ argumen --state-banding tidak cocok (T + N_USER ≤ %d)\n", int(Qwen35Engine::MAX_P)); return 1;
+            }
+            for (int k = 0; k < n_all; ++k) if (ids[size_t(k)] < 0 || ids[size_t(k)] >= eng.vocab) { fprintf(stderr, "✗ id di luar vocab\n"); return 1; }
+            const RepRowsParams rp{}; int32_t oid = 0;
+            std::vector<float> z;
+            auto pf = [&](int from, int n) {
+                eng.run_step_m(&ids[size_t(from)], n, from, &oid, true, rp, nullptr, false, nullptr, nullptr, /*prefill=*/n > 1, /*head_last_only=*/true);
+            };
+            auto save = [&](const char* path) {
+                logits_row(z);
+                FILE* fo = fopen(path, "wb"); if (!fo) { perror(path); exit(1); }
+                fwrite(z.data(), 4, z.size(), fo); fclose(fo);
+            };
+            // A: the engine's own state (what bake stores), byte copy out and back in.
+            eng.reset_states();
+            pf(0, t - 1);
+            StateSnapshot snap;
+            std::vector<int32_t> pre(ids.begin(), ids.begin() + (t - 1));
+            eng.capture_snapshot(snap, pre, t - 1);
+            eng.reset_states();
+            eng.restore_snapshot(snap);
+            pf(t - 1, n_user + 1);
+            save(argv[i + 4]);
+            // A0: same batches, no snapshot round trip.
+            eng.reset_states();
+            pf(0, t - 1);
+            pf(t - 1, n_user + 1);
+            save(argv[i + 5]);
+            // E: one prefill of the whole prompt.
+            eng.reset_states();
+            pf(0, n_all);
+            save(argv[i + 6]);
+            printf("{\"state_banding\":true,\"t\":%d,\"n_user\":%d,\"A\":\"%s\",\"A0\":\"%s\",\"E\":\"%s\"}\n", t, n_user, argv[i + 4], argv[i + 5], argv[i + 6]);
             return 0;
         }
 

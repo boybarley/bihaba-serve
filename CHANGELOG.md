@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased (1.9.4.dev1)
+### Bihaba engine: KISI 4.3 embedded state, Level 3 test modes (package 5)
+- **`kisi_state_snapshot`** turns `state.<name>.*` into the engine's own snapshot:
+  - `delta` `[nv, dk, dv]` F32 is transposed to the engine's `[nv, dv, dk]`;
+  - `konv` `[C, conv_k − 1]` is reordered to `[conv_k − 1, C]` f16;
+  - k/v `[t − 1, kv_heads, head_dim]` go to the per-head f16 cache;
+  - the source dtypes F32, F16 and BF16 are converted on load.
+
+  Only a state whose reader verdict is `ok` (not S01/S02) is loaded.
+- **`cek` class 3 (§6) in the engine:** after the state is restored the engine processes `ids[t − 1]` itself and checks the top 8 against `cek`. If the check fails, the state is not used, and the engine recomputes from `ids`.
+- **Test modes** (token ids in, f32 logits or i32 tokens out, for the package's `cek_state.py`):
+  - `--state-tf NAME IDS.i32 OUT.f32`: teacher forcing from the state (`-` = the state's own ids, one row = z for `cek`);
+  - `--state-gen NAME IDS.i32 N_USER N OUT.i32`: the user turn as one prefill, then N greedy tokens;
+  - `--state-banding IDS.i32 T N_USER A.f32 A0.f32 E.f32`: the engine's own state with a snapshot round trip (A), the same batches without it (A0), and one prefill of the whole prompt (E), for criteria (a) and (e).
+- `BIHABA_STATE_PAKSA=1` keeps a state in use even when `cek` fails. It exists only to test the "state used" path with package 5's persona_a, whose `cek` was changed on purpose.
+- **`scripts/uji_paket5.sh PAKET_DIR`** runs steps 2–7 of package 5 against `build/bihaba-kisi` and the package's `cek_logit.py` / `cek_state.py`.
+- Server use of embedded states (registering them as read-only prefix checkpoints) follows after these tests pass.
+
 ## v1.9.3
 bihaba-serve now runs single-file KISI models. The `bihaba-kisi` engine runs Qwen3.5 dense and MoE-hybrid models from one `.kisi4` file, zero-copy, at the same decode speed as the `.safetensors` folder, and stays token-identical to the qwen35 engine. Its reader is the independent second reader of KISI 4.3.0 and passes conformance kit 4 on Linux and macOS. Three speed ideas for small models were measured against thresholds set beforehand and closed. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline.
 
