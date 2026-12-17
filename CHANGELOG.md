@@ -1,6 +1,22 @@
 # Changelog
 
 ## Unreleased (1.9.4.dev1)
+### Bihaba engine: writing embedded state, class 1, and TTFT measurement
+- **`--state-export IDS.i32 DIR`** has the engine compute a state for a prompt and write it in the layout of KISI 4.3 §6:
+  - the prefill runs on the server path (`prefill_range`, `prefill_chunk`);
+  - the snapshot is converted back to `delta` `[nv, dk, dv]` F32, `konv` `[C, conv_k − 1]` F16 and k/v `[t − 1, kv_heads, head_dim]` F16;
+  - `cek` is computed from `ids[t − 1]`;
+  - `state.json` records the engine identity and its precision.
+- **`scripts/tanam_state_kisi.py`** writes a `.kisi4` that carries the engine's own states:
+  1. the package converter (profile version 2) writes the base file;
+  2. each system prompt is tokenized with the model's chat template and checked to be a token prefix of a full chat prompt;
+  3. the engine exports the state;
+  4. the converter runs again with the `state.*` tensors and the card's `state` entry (engine, precision, `value_root`);
+  5. `value_root` must equal the base file's, and every state must be `ok`.
+- **Class 1:** a state whose card names this engine (`bihaba-kisi (bihaba-serve, Apple Metal)`) is checked bit for bit, so the top 8 ids and their f32 values must be identical. Any other state is checked in class 3.
+- **`--state-ttft NAME IDS.i32 N_USER [REPS]`** measures time to first token for one cold prefill of the whole prompt against state load + `ids[t − 1]` + `cek` + user-turn prefill. It also reports the load time against the prefill the state replaces, for criteria (c) and (d). Medians follow one warm-up, and the first token must be the same on both paths.
+- `scripts/persona_kisi_1000.json`: an Indonesian shop-assistant system prompt of about 1000 tokens, for criterion (c) on Qwen3.5-0.8B.
+
 ### Bihaba engine: KISI 4.3 embedded state, Level 3 test modes (package 5)
 - **`kisi_state_snapshot`** turns `state.<name>.*` into the engine's own snapshot:
   - `delta` `[nv, dk, dv]` F32 is transposed to the engine's `[nv, dv, dk]`;

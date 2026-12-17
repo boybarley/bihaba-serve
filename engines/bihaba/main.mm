@@ -2263,6 +2263,22 @@ struct Qwen35Engine {
         }
     }
 
+    // Identity and precision this engine writes into the card's "state" entry (KISI 4.3 §6). A state whose card
+    // names this engine is checked in class 1 (bit-identical cek); any other in class 3.
+    static constexpr const char* KISI_STATE_ENGINE = "bihaba-kisi (bihaba-serve, Apple Metal)";
+    static constexpr const char* KISI_STATE_PRECISION = "activations f16, kv f16, konv f16, delta f32, accumulate f32";
+    std::string kisi_state_engine_of(const std::string& nm) const {
+        if (!kf) return "";
+        const std::string& pj = kf->provenance_json();
+        kisi::JVal card;
+        kisi::JParser jp(reinterpret_cast<const uint8_t*>(pj.data()), pj.size());
+        if (pj.empty() || !jp.parse(card) || card.t != kisi::JVal::OBJ) return "";
+        const kisi::JVal* st = card.get("state");
+        const kisi::JVal* e = st && st->t == kisi::JVal::OBJ ? st->get(nm.c_str()) : nullptr;
+        const kisi::JVal* en = e && e->t == kisi::JVal::OBJ ? e->get("engine") : nullptr;
+        return en && en->t == kisi::JVal::STR ? en->s : "";
+    }
+
     // KISI 4.3 §6: embedded state "state.<name>.*" → StateSnapshot in the engine's own layout.
     //   delta [nv, dk, dv] F32 (S[h][i=k][j=v])  → dn_states  [nv][dv][dk] f32 (transposed)
     //   konv  [C, conv_k − 1] F32/F16/BF16 (last column newest) → conv_states [conv_k − 1][C] f16 (row conv_k − 2 newest)
@@ -4894,11 +4910,24 @@ int main(int argc, char** argv) {
                 eng.run_step_m(&sids[sids.size() - 1], 1, snap.pos, &oid, true, rp);
                 logits_row(z);
                 double worst = 0;
-                const bool cek_ok = Qwen35Engine::kisi_cek_class3(z, cid, cv, &worst);
+                const bool own = eng.kisi_state_engine_of(nm) == Qwen35Engine::KISI_STATE_ENGINE;
+                bool cek_ok;
+                if (own) {                                   // class 1: same engine, path and precision → bit-identical
+                    cek_ok = true;
+                    std::vector<int32_t> top(size_t(eng.vocab));
+                    for (int v = 0; v < eng.vocab; ++v) top[size_t(v)] = v;
+                    std::partial_sort(top.begin(), top.begin() + 8, top.end(), [&](int32_t a, int32_t b) {
+                        return z[size_t(a)] > z[size_t(b)] || (z[size_t(a)] == z[size_t(b)] && a < b); });
+                    for (int k = 0; k < 8; ++k)
+                        if (top[size_t(k)] != cid[size_t(k)] || memcmp(&z[size_t(cid[size_t(k)])], &cv[size_t(k)], 4) != 0) cek_ok = false;
+                    Qwen35Engine::kisi_cek_class3(z, cid, cv, &worst);
+                } else {
+                    cek_ok = Qwen35Engine::kisi_cek_class3(z, cid, cv, &worst);
+                }
                 const bool paksa = getenv("BIHABA_STATE_PAKSA") && atoi(getenv("BIHABA_STATE_PAKSA")) == 1;   // uji jalur "state dipakai"
                 used = cek_ok || paksa;
-                fprintf(stderr, "▸ state %s: t %zu, muat %.1f ms, cek kelas 3 %s (selisih terburuk %.4f R)%s\n", nm.c_str(), sids.size(),
-                        load_ms, cek_ok ? "LULUS" : "GAGAL", worst,
+                fprintf(stderr, "▸ state %s: t %zu, muat %.1f ms, cek kelas %d %s (selisih terburuk %.4f R)%s\n", nm.c_str(), sids.size(),
+                        load_ms, own ? 1 : 3, cek_ok ? "LULUS" : "GAGAL", worst,
                         cek_ok ? "" : paksa ? " → BIHABA_STATE_PAKSA=1: state tetap dipakai (hanya untuk uji)"
                                             : " → state tidak dipakai, hitung ulang dari ids");
             } else {
@@ -4912,6 +4941,144 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        // --state-export IDS.i32 OUTDIR: this engine computes a state for the prompt IDS (t tokens) and writes it in the
+        //   layout of KISI 4.3 §6 for scripts/tanam_state_kisi.py: prefill IDS[0 … t − 2] (server path, prefill_chunk),
+        //   snapshot, then IDS[t − 1] one token for cek. Files: <part>.bin (little-endian) + state.json.
+        for (int i = 2; i + 2 < argc; ++i) if (strcmp(argv[i], "--state-export") == 0) {
+            std::vector<int32_t> ids;
+            if (!read_ids(argv[i + 1], ids)) return 1;
+            const int t = int(ids.size());
+            if (t < 2 || t + 8 > eng.max_seq) { fprintf(stderr, "✗ panjang ids %d tidak didukung\n", t); return 1; }
+            for (int32_t v : ids) if (v < 0 || v >= eng.vocab) { fprintf(stderr, "✗ id di luar vocab\n"); return 1; }
+            if (eng.qsa || eng.q4) { fprintf(stderr, "✗ state tertanam belum didukung untuk arsitektur ini\n"); return 1; }
+            const std::string dir = argv[i + 2];
+            mkdir(dir.c_str(), 0700);
+            eng.reset_states();
+            int pos = 0; int32_t oid = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            eng.prefill_range(ids, 0, size_t(t - 1), pos, false, false, &oid, nullptr, nullptr);
+            StateSnapshot snap;
+            eng.capture_snapshot(snap, std::vector<int32_t>(ids.begin(), ids.end() - 1), t - 1);
+            const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const RepRowsParams rp{};
+            eng.run_step_m(&ids[size_t(t - 1)], 1, t - 1, &oid, true, rp);
+            std::vector<float> z; logits_row(z);
+            std::vector<int32_t> top(size_t(eng.vocab));
+            for (int v = 0; v < eng.vocab; ++v) top[size_t(v)] = v;
+            std::partial_sort(top.begin(), top.begin() + 8, top.end(), [&](int32_t a, int32_t b) {
+                return z[size_t(a)] > z[size_t(b)] || (z[size_t(a)] == z[size_t(b)] && a < b); });
+            auto wr = [&](const std::string& nm, const void* p, size_t n) {
+                FILE* fo = fopen((dir + "/" + nm + ".bin").c_str(), "wb");
+                if (!fo || fwrite(p, 1, n, fo) != n) { perror(nm.c_str()); exit(1); }
+                fclose(fo);
+            };
+            std::string parts;
+            auto add = [&](const std::string& nm, const char* dt, const std::vector<uint64_t>& sh) {
+                parts += std::string(parts.empty() ? "" : ",") + "{\"part\":\"" + nm + "\",\"dtype\":\"" + dt + "\",\"shape\":[";
+                for (size_t k = 0; k < sh.size(); ++k) parts += (k ? "," : "") + std::to_string(sh[k]);
+                parts += "]}";
+            };
+            const int K1 = eng.conv_k - 1, C = eng.qkv_lin_dim, pos1 = t - 1;
+            for (int l = 0; l < eng.n_layers; ++l) {
+                const std::string L = ".L" + std::to_string(l);
+                if (eng.layers[l].type == 0) {
+                    const float* S = (const float*)snap.dn_data[l].data();             // [nv][dv][dk]
+                    std::vector<float> d(size_t(eng.lin_vh) * eng.lin_khd * eng.lin_vhd);
+                    for (int h = 0; h < eng.lin_vh; ++h)
+                        for (int a = 0; a < eng.lin_khd; ++a)
+                            for (int b = 0; b < eng.lin_vhd; ++b)
+                                d[(size_t(h) * eng.lin_khd + a) * eng.lin_vhd + b] = S[(size_t(h) * eng.lin_vhd + b) * eng.lin_khd + a];
+                    wr("delta" + L, d.data(), d.size() * 4);
+                    add("delta" + L, "F32", {uint64_t(eng.lin_vh), uint64_t(eng.lin_khd), uint64_t(eng.lin_vhd)});
+                    const uint16_t* cvs = (const uint16_t*)snap.conv_data[l].data();   // [K1][C]
+                    std::vector<uint16_t> c(size_t(C) * K1);
+                    for (int ch = 0; ch < C; ++ch) for (int r = 0; r < K1; ++r) c[size_t(ch) * K1 + r] = cvs[size_t(r) * C + ch];
+                    wr("konv" + L, c.data(), c.size() * 2);
+                    add("konv" + L, "F16", {uint64_t(C), uint64_t(K1)});
+                } else {
+                    for (int kv = 0; kv < 2; ++kv) {
+                        const uint16_t* src = (const uint16_t*)(kv ? snap.v_data[l] : snap.k_data[l]).data();   // [h][pos][hd]
+                        std::vector<uint16_t> o(size_t(pos1) * eng.n_kv_heads * eng.head_dim);
+                        for (int p = 0; p < pos1; ++p) for (int h = 0; h < eng.n_kv_heads; ++h)
+                            memcpy(&o[(size_t(p) * eng.n_kv_heads + h) * eng.head_dim],
+                                   &src[(size_t(h) * pos1 + p) * eng.head_dim], size_t(eng.head_dim) * 2);
+                        const std::string nm = std::string(kv ? "v" : "k") + L;
+                        wr(nm, o.data(), o.size() * 2);
+                        add(nm, "F16", {uint64_t(pos1), uint64_t(eng.n_kv_heads), uint64_t(eng.head_dim)});
+                    }
+                }
+            }
+            std::string js = "{\"engine\":\"" + std::string(Qwen35Engine::KISI_STATE_ENGINE) + "\",\"precision\":\"" +
+                             Qwen35Engine::KISI_STATE_PRECISION + "\",\"t\":" + std::to_string(t) + ",\"ids\":[";
+            for (int k = 0; k < t; ++k) js += (k ? "," : "") + std::to_string(ids[size_t(k)]);
+            js += "],\"cek_ids\":[";
+            for (int k = 0; k < 8; ++k) js += (k ? "," : "") + std::to_string(top[size_t(k)]);
+            js += "],\"cek_f32_hex\":[";
+            for (int k = 0; k < 8; ++k) { uint32_t u; memcpy(&u, &z[size_t(top[size_t(k)])], 4); char b[16]; snprintf(b, sizeof b, "\"%08x\"", u); js += (k ? "," : "") + std::string(b); }
+            char tail[96]; snprintf(tail, sizeof tail, "],\"prefill_ms\":%.1f,\"parts\":[", pf_ms);
+            js += tail + parts + "]}\n";
+            FILE* fj = fopen((dir + "/state.json").c_str(), "wb");
+            if (!fj) { perror("state.json"); return 1; }
+            fwrite(js.data(), 1, js.size(), fj); fclose(fj);
+            printf("{\"state_export\":\"%s\",\"t\":%d,\"prefill_ms\":%.1f,\"bytes\":%zu}\n", dir.c_str(), t, pf_ms, snap.bytes());
+            return 0;
+        }
+        // --state-ttft NAME IDS.i32 N_USER [REPS]: time to first token, prompt = IDS[0 … t + N_USER − 1].
+        //   full  : one cold prefill of the whole prompt (server path, prefill_chunk) → first token
+        //   state : load state.NAME (convert + restore) + IDS[t − 1] + cek check + prefill of the user turn → first token
+        //   pf_sys: prefill of IDS[0 … t − 2], what the state replaces (criterion d: load ≤ 10 % of it)
+        //   Medians of REPS (default 5) after one warm-up; both paths must give the same first token.
+        for (int i = 2; i + 3 < argc; ++i) if (strcmp(argv[i], "--state-ttft") == 0) {
+            std::vector<int32_t> ids;
+            if (!read_ids(argv[i + 2], ids)) return 1;
+            const std::string nm = argv[i + 1];
+            const int n_user = atoi(argv[i + 3]);
+            const int reps = (i + 4 < argc && argv[i + 4][0] != '-') ? std::max(1, atoi(argv[i + 4])) : 5;
+            const kisi::Tensor* ti = eng.kf ? eng.kf->find("state." + nm + ".ids") : nullptr;
+            if (!ti) { fprintf(stderr, "✗ berkas tanpa state.%s\n", nm.c_str()); return 1; }
+            const int t = int(ti->shape[0]);
+            if (int(ids.size()) < t + n_user || memcmp(ids.data(), ti->data, size_t(t) * 4) != 0 || n_user < 1) {
+                fprintf(stderr, "✗ IDS harus diawali ids state dan memuat giliran user\n"); return 1;
+            }
+            const RepRowsParams rp{};
+            using clk = std::chrono::steady_clock;
+            auto ms_since = [](clk::time_point a) { return std::chrono::duration<double, std::milli>(clk::now() - a).count(); };
+            std::vector<double> full, st, load, pfs; int32_t tok_full = -1, tok_state = -1;
+            for (int r = 0; r <= reps; ++r) {
+                eng.reset_states();
+                int pos = 0; int32_t oid = 0;
+                auto a = clk::now();
+                eng.prefill_range(ids, 0, size_t(t + n_user), pos, true, false, &oid, nullptr, nullptr);
+                const double f = ms_since(a); tok_full = oid;
+                eng.reset_states(); pos = 0;
+                a = clk::now();
+                eng.prefill_range(ids, 0, size_t(t - 1), pos, false, false, &oid, nullptr, nullptr);
+                const double p = ms_since(a);
+                eng.reset_states();
+                a = clk::now();
+                StateSnapshot snap; std::vector<int32_t> sids, cid; std::vector<float> cv, z; std::string why;
+                if (!eng.kisi_state_snapshot(nm, snap, sids, cid, cv, why)) { fprintf(stderr, "✗ %s\n", why.c_str()); return 1; }
+                eng.restore_snapshot(snap);
+                const double ld = ms_since(a);
+                eng.run_step_m(&ids[size_t(t - 1)], 1, t - 1, &oid, true, rp);
+                logits_row(z);
+                double worst = 0;
+                const bool ok = Qwen35Engine::kisi_cek_class3(z, cid, cv, &worst);
+                pos = t;
+                eng.cached_ids.assign(ids.begin(), ids.begin() + t);
+                eng.prefill_range(ids, size_t(t), size_t(t + n_user), pos, true, false, &oid, nullptr, nullptr);
+                const double s2 = ms_since(a); tok_state = oid;
+                if (!ok) { fprintf(stderr, "✗ cek state gagal\n"); return 1; }
+                if (r == 0) continue;                     // warm-up
+                full.push_back(f); st.push_back(s2); load.push_back(ld); pfs.push_back(p);
+            }
+            auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+            const double F = med(full), S = med(st), L = med(load), P = med(pfs);
+            printf("{\"state_ttft\":\"%s\",\"t\":%d,\"n_user\":%d,\"reps\":%d,\"prefill_chunk\":%d,\"ttft_full_ms\":%.2f,\"ttft_state_ms\":%.2f,"
+                   "\"speedup\":%.2f,\"load_ms\":%.2f,\"prefill_sys_ms\":%.2f,\"load_over_prefill\":%.4f,\"same_first_token\":%s}\n",
+                   nm.c_str(), t, n_user, reps, eng.prefill_chunk, F, S, F / S, L, P, L / P, tok_full == tok_state ? "true" : "false");
+            return 0;
+        }
         for (int i = 2; i + 3 < argc; ++i) if (strcmp(argv[i], "--state-tf") == 0) {
             std::vector<int32_t> sids, ids; std::vector<float> z; bool used = false;
             if (!state_start(argv[i + 1], sids, z, used)) return 1;
