@@ -475,6 +475,10 @@ Apache License 2.0.
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.9.5:** a `.kisi4` is a true single file.
+  - The server takes the tokenizer, chat template and end-of-turn tokens from the files embedded in the `.kisi4` when its folder has none; answers are token-identical to the same file next to its tokenizer.
+  - Zero-copy load, now reported for every model: 0 tensors copied for a `.kisi4` against 187 for the same model as `.safetensors`.
+  - Works with bihaba-convert 0.3.0, which can embed system-prompt states (`--state`) and a self-test (`--selftest`) and run the file in `bihaba-kisi` (`--uji-engine`).
 - **v1.9.4:** a KISI file can carry a ready system prompt.
   - Embedded prompt state (KISI 4.3 §6) is checked once at load and used automatically as a prefix, so there is no new API.
   - On Qwen3.5-0.8B with an 868-token system prompt, the first request takes 49 ms instead of 288 ms (5.9×). State + user turn is bit-identical to a full prefill.

@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased (1.9.5.dev1)
+## v1.9.5
+A `.kisi4` is now a true single file: the server loads it alone in its folder, with the tokenizer, chat template and end-of-turn tokens taken from the file itself. Every number below was measured on an Apple M1 Max (64 GB) with Qwen3.5-0.8B 4-bit, using a file written by bihaba-convert 0.3.0 with an embedded state and self-test. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline, and `scripts/cek_fork_bihaba.py` shows the Bihaba engine identical to qwen35.
+
+| Measured on Apple M1 Max (64 GB), Qwen3.5-0.8B 4-bit | Result |
+|---|---|
+| `.kisi4` alone vs the same file next to `tokenizer.json`, greedy, 3 prompts | **token-identical** (64/64, 12/12, 64/64) |
+| Tensors copied for alignment at load: `.kisi4` vs the same model as `.safetensors` | **0 vs 187** |
+| Peak RAM of `bihaba-kisi`, 8 generated tokens: `.kisi4` vs `.safetensors` | **69–110 MB vs 828 MB** |
+| First request through the server, embedded state (868-token system prompt) vs none | **28 ms vs 290 ms (10.3×)** |
+| Engine time to first token, state vs full prefill / state load | 33.8 vs 261.5 ms (**7.73×**) / 5.8 ms (**2.2 %**) |
+| Embedded self-test (KISI section 19), `bihaba-kisi --selftest` | **pass**, 128/128 logits within tolerance |
+
 - **A `.kisi4` is now a true single file for the server.** When the model folder has no `tokenizer.json`, the server takes the tokenizer and chat template from the files embedded in the `.kisi4` (KISI section 18). They are extracted once to `~/.cache/bihaba-serve/kisi/<key>/` (folder 0700, files 0600), where the key is a hash of the embedded names and their SHA-256, so a changed file gets a new folder. A `tokenizer.json` next to the file still wins. The engine prints which source it used. The engine also takes its end-of-turn tokens from the embedded `generation_config.json` and `tokenizer.json` when the folder has none, so a lone `.kisi4` stops at `<|im_end|>` exactly like the same file next to its tokenizer.
 - The engine prints one load line for every model, `▸ muat: N tensor langsung dari berkas (tanpa salinan), M disalin untuk perataan`, so zero-copy loading can be compared between KISI and safetensors.
 - README: the KISI paragraph links to the published format repository, [boybarley/kisi-format](https://github.com/boybarley/kisi-format), with its Zenodo DOI (specification 4.3.2).
