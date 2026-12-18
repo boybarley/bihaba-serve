@@ -3762,7 +3762,12 @@ struct Qwen35Engine {
         //   (A_l = masukan HC attention sesudah PLE, B_l = masukan HC MoE) → scripts/cek_qwen4_lapis.py
         static FILE* q4_dump = nullptr;
         static bool q4_dump_done = false;
-        const bool dump_now = q4 && prefill && !q4_dump_done && getenv("BIHABA_Q4_DUMP");
+        //   BIHABA_Q4_DUMP_STEP=k: instead the k-th decode step (M = 1, counted from 1), for divergence that starts in decode
+        static int q4_dump_dec = 0;
+        static const char* q4_dump_step = getenv("BIHABA_Q4_DUMP_STEP");
+        if (q4 && !prefill && M == 1 && q4_dump_step) ++q4_dump_dec;
+        const bool dump_now = q4 && !q4_dump_done && getenv("BIHABA_Q4_DUMP") &&
+                              (q4_dump_step ? (!prefill && M == 1 && q4_dump_dec == atoi(q4_dump_step)) : prefill);
         if (dump_now) q4_dump = fopen(getenv("BIHABA_Q4_DUMP"), "wb");
         auto dump_point = [&]() {
             if (!dump_now || !q4_dump) return;
