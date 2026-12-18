@@ -3798,6 +3798,15 @@ struct Qwen35Engine {
             (layers[l].type == 0 ? t_dn : t_fa) += ta;
             enc_layer_ffn(e, M, l);
             dump_point();
+            if (dump_now && q4_dump && getenv("BIHABA_Q4_DUMP_MOE")) {   // diagnosis: MoE internals of the last row, per layer
+                const size_t m = size_t(M - 1);
+                fwrite((const float*)[b_router_f contents] + m * size_t(num_experts), sizeof(float), size_t(num_experts), q4_dump);
+                fwrite((const int32_t*)[b_top_ids contents] + m * size_t(top_k), sizeof(int32_t), size_t(top_k), q4_dump);
+                fwrite((const float*)[b_top_w contents] + m * size_t(top_k), sizeof(float), size_t(top_k), q4_dump);
+                fwrite((const float*)[b_sh_g contents] + m, sizeof(float), 1, q4_dump);
+                fwrite((const uint16_t*)[b_sh_out contents] + m * size_t(dim), 2, size_t(dim), q4_dump);
+                fwrite((const uint16_t*)[b_xn contents] + m * size_t(dim), 2, size_t(dim), q4_dump);
+            }
             const double tf = tick(); t_ffn += tf;
             if (tf > t_ffn_max) { t_ffn_max = tf; l_ffn_max = l; }
         }
