@@ -2381,7 +2381,7 @@ struct Qwen35Engine {
         if (!kisi_mode || !kf) return "";
         {
             struct stat st{};
-            if (::stat((base_dir + "/tokenizer.json").c_str(), &st) == 0) return "";      // the folder wins
+            if (::stat((model_dir + "/tokenizer.json").c_str(), &st) == 0) return "";      // the folder wins
         }
         const auto& fs = kf->embedded_files();
         bool has_tok = false;
