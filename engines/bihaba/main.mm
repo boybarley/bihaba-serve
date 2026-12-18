@@ -1087,18 +1087,24 @@ struct Qwen35Engine {
                     c[@"indexer_n_heads"] = @(X.ix_heads); c[@"indexer_kv_heads"] = @(X.ix_kv_heads);
                     c[@"indexer_head_dim"] = @(X.ix_head_dim); c[@"indexer_budget"] = @(X.ix_budget);
                     c[@"indexer_compress_ratio"] = @(X.ix_compress);
-                    if (X.output_gate) c[@"output_gate_type"] = @"sigmoid";
+                    c[@"output_gate_type"] = X.output_gate ? @"sigmoid" : @"silu";   // 4.3.3: 0 = SiLU gate, not "no gate"
                     NSMutableArray* pl = [NSMutableArray new];
                     for (uint32_t b = 0; b < P.n_layers; ++b) if ((X.ple_layers[b / 8] >> (b % 8)) & 1) [pl addObject:@(b + 1)];
                     c[@"ple_layer_ids"] = pl;                       // 1-based, as in config.json
                     if (P.eos_id != 0xFFFFFFFFu) c[@"ngram_eos_token_id"] = @(P.eos_id);   // n-gram history uses the text eos
-                    // Not in the profile: the n-gram hash seed. Taken from the embedded config.json (SHA-256 checked), as
-                    // RoPE scaling is for profile v1; absent there too → the engine default (1234), same as a folder.
+                    // KISI 4.3.3: the n-gram hash seed is fixed at 1234 for family 3 (it is not in value_root). An embedded
+                    // config.json that names another seed describes a different model: rejected, not silently changed.
+                    c[@"seed"] = @1234;
                     if (const kisi::EmbeddedFile* ef = kf->file("config.json")) {
                         NSData* d = [NSData dataWithBytesNoCopy:(void*)kf->file_data(*ef) length:NSUInteger(ef->bytes) freeWhenDone:NO];
                         id ec = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
                         NSDictionary* et = [ec isKindOfClass:[NSDictionary class]] ? (ec[@"text_config"] ?: ec) : nil;
-                        if ([et isKindOfClass:[NSDictionary class]] && et[@"seed"]) c[@"seed"] = et[@"seed"];
+                        id sd = [et isKindOfClass:[NSDictionary class]] ? et[@"seed"] : nil;
+                        if (sd && (![sd isKindOfClass:[NSNumber class]] || [sd unsignedLongLongValue] != 1234ULL)) {
+                            fprintf(stderr, "✗ KISI: seed n-gram %s di config.json tertanam, family 3 menetapkan 1234\n",
+                                    [[sd description] UTF8String]);
+                            return false;
+                        }
                     }
                 }
             }
