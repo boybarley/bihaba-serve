@@ -1015,10 +1015,11 @@ struct Qwen35Engine {
                 fprintf(stderr, "✗ KISI valid, tetapi belum didukung engine Bihaba: profil family %u (didukung: 1 Qwen3.5 hibrida, 3 MoE hibrida)\n", P.family);
                 return false;
             }
-            if (P.family == 3) {   // family 3 = Qwen3.5 MoE hibrida; ekstensi Qwen4 (hc, PLE, n-gram, indexer, output gate) belum lewat KISI
+            if (P.family == 3) {   // family 3 = MoE hibrida: Qwen3.5-MoE, atau Qwen4 (hc + PLE/n-gram + indexer + output gate)
                 const kisi::Profile3& X = P.x3;
-                if (X.hc_count || X.ple_dim || X.ngram_size || X.ix_heads || X.output_gate) {
-                    fprintf(stderr, "✗ KISI valid, tetapi ekstensi family 3 (hc/PLE/n-gram/indexer/output_gate) belum didukung lewat KISI\n");
+                const bool any_ext = X.hc_count || X.ple_dim || X.ngram_size || X.ix_heads || X.output_gate;
+                if (any_ext && !(X.hc_count && X.ple_dim && X.ngram_size && X.heads_per_ngram)) {
+                    fprintf(stderr, "✗ KISI valid, tetapi ekstensi family 3 tanpa set Qwen4 lengkap (hc, PLE, n-gram) belum didukung engine Bihaba\n");
                     return false;
                 }
                 if (!X.norm_topk || !X.shared_ffn) {
