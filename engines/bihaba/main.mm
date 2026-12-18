@@ -1040,6 +1040,9 @@ struct Qwen35Engine {
         auto read_json = [&](const std::string& rel) -> NSDictionary* {
             NSString* p = [NSString stringWithUTF8String:(base_dir + "/" + rel).c_str()];
             NSData* d = [NSData dataWithContentsOfFile:p];
+            if (!d && kisi_mode && kf)        // single-file KISI: the same file embedded in the .kisi4 (section 18)
+                for (const auto& f : kf->embedded_files())
+                    if (f.name == rel) { d = [NSData dataWithBytes:kf->file_data(f) length:NSUInteger(f.bytes)]; break; }
             if (!d) return nil;
             return [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
         };

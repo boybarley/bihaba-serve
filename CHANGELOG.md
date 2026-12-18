@@ -1,7 +1,7 @@
 # Changelog
 
 ## Unreleased (1.9.5.dev1)
-- **A `.kisi4` is now a true single file for the server.** When the model folder has no `tokenizer.json`, the server takes the tokenizer and chat template from the files embedded in the `.kisi4` (KISI section 18). They are extracted once to `~/.cache/bihaba-serve/kisi/<key>/` (folder 0700, files 0600), where the key is a hash of the embedded names and their SHA-256, so a changed file gets a new folder. A `tokenizer.json` next to the file still wins. The engine prints which source it used.
+- **A `.kisi4` is now a true single file for the server.** When the model folder has no `tokenizer.json`, the server takes the tokenizer and chat template from the files embedded in the `.kisi4` (KISI section 18). They are extracted once to `~/.cache/bihaba-serve/kisi/<key>/` (folder 0700, files 0600), where the key is a hash of the embedded names and their SHA-256, so a changed file gets a new folder. A `tokenizer.json` next to the file still wins. The engine prints which source it used. The engine also takes its end-of-turn tokens from the embedded `generation_config.json` and `tokenizer.json` when the folder has none, so a lone `.kisi4` stops at `<|im_end|>` exactly like the same file next to its tokenizer.
 - The engine prints one load line for every model, `▸ muat: N tensor langsung dari berkas (tanpa salinan), M disalin untuk perataan`, so zero-copy loading can be compared between KISI and safetensors.
 - README: the KISI paragraph links to the published format repository, [boybarley/kisi-format](https://github.com/boybarley/kisi-format), with its Zenodo DOI (specification 4.3.2).
 
