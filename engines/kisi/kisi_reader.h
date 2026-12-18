@@ -359,7 +359,10 @@ private:
         if (!need(file_size == size_, "H05", "file_size does not match the real size")) return false;
         if (!need(n_layers_ >= 1 && n_layers_ <= 256, "H06", "n_layers out of range")) return false;
         if (!need(dim_ >= 32 && dim_ <= 16384 && dim_ % 32 == 0, "H06", "dim invalid")) return false;
-        if (!need(heads_ >= 1 && dim_ % heads_ == 0, "H06", "heads does not divide dim")) return false;
+        // spec 4.3.4 section 12: read as minor 3, heads need not divide dim (head_dim is in the profile; Qwen3.5-27B has
+        // dim 5120 and 24 heads of 256); minor 0 … 2 keep the 4.2 rule
+        if (!need(heads_ >= 1 && (dim_ % heads_ == 0 || (reader_minor_ >= 3 && minor_ >= 3)), "H06",
+                  "heads does not divide dim")) return false;
         if (!need(num_experts_ <= 1024 && top_k_ <= num_experts_, "H06", "experts/top_k invalid")) return false;
         if (!need(vocab_ >= 1 && vocab_ <= (1u << 20), "H06", "vocab out of range")) return false;
         if (!need(n_tensors_ <= 65536, "H06", "n_tensors too large")) return false;
