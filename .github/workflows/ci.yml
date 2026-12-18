@@ -9,7 +9,10 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
       - name: Build engine
         run: make
       - name: Kompilasi shader (newLibraryWithSource)
@@ -22,5 +25,5 @@ jobs:
           exit $rc
       - name: Tes offline + lint Metal
         run: |
-          python3 -m pip install --quiet numpy || true
+          python3 -m pip install --quiet numpy jinja2
           python3 -m unittest tests.test_offline -v
