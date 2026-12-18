@@ -13,6 +13,8 @@ Qwen4 MoE now runs from a single KISI file. The engine `bihaba-kisi` reads profi
 
 With default settings 8 of the 9 runs are identical: five router tensors of the folder are not on a 16-byte boundary, so the folder takes an older matrix-vector kernel for them, while the `.kisi4` (every tensor on a 64-byte boundary) takes the newer one. With the same kernels on both paths every token matches.
 
+Archived on Zenodo: https://doi.org/10.5281/zenodo.25386071
+
 - **Qwen4 MoE from a KISI file.** A family 3 profile with the Qwen4 extensions (hyper-connections, PLE with n-gram tables, indexer, output gate) loads from a `.kisi4`:
   - the hyper-parameters come from the profile extension, with the meanings of kisi-format 4.3.3 section 11.1; `ple_layers` bit *i* is layer id *i* + 1, `output_gate` 0 is a SiLU gate and 1 a sigmoid gate;
   - the n-gram hash seed is fixed at 1234 (section 11.2); an embedded `config.json` naming another seed is rejected, and no value that section fixes is taken from it;

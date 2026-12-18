@@ -12,7 +12,7 @@
   <a href="https://huggingface.co/Bihaba"><img src="https://img.shields.io/badge/models-Hugging_Face-111111?style=flat-square" alt="Hugging Face"></a>
   <a href="https://bihaba.id/"><img src="https://img.shields.io/badge/ecosystem-bihaba.id-111111?style=flat-square" alt="bihaba.id"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-111111?style=flat-square" alt="License"></a>
-  <a href="https://doi.org/10.5281/zenodo.25369280"><img src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25369280-111111?style=flat-square" alt="DOI 10.5281/zenodo.25369280"></a>
+  <a href="https://doi.org/10.5281/zenodo.25386071"><img src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25386071-111111?style=flat-square" alt="DOI 10.5281/zenodo.25386071"></a>
 </p>
 
 </div>
@@ -316,7 +316,7 @@ Vision: Qwen3.5 and Qwen4 models that ship a `vision_config` and vision tower we
 
 Speech-to-text: Qwen3-ASR (`qwen3_asr`) in the transformer engine, tested with the official BF16 `Qwen/Qwen3-ASR-1.7B` checkpoint (the mlx-community 8-bit one repeats itself on long Indonesian audio). It needs a `tokenizer.json`; the server prints the one-line command to create it if it is missing.
 
-KISI model files (`.kisi4`): the `bihaba-kisi` engine (`engines/bihaba/`, a fork of the qwen35 engine that is checked to stay identical to it) runs Qwen3.5 dense and MoE-hybrid models and Qwen4 MoE from a single KISI file, zero-copy, at the same decode speed as the `.safetensors` folder. The file carries the weights, tokenizer, chat template, RoPE scaling, EOS list and a self-test, and while the model loads the engine checks the file's structure, metadata hash, root hash and signature in the background; `kisi_cek verify` also hashes every tensor against its SHA-256. The reader (`engines/kisi/`, `kisi_cek check|verify|dump`) implements KISI 4.3 Level 2 for minors 0–3 and passes conformance kit 4 (97 vectors) on Linux and macOS. The format itself (specification, reference reader, conformance kits and example models) is published separately at [boybarley/kisi-format](https://github.com/boybarley/kisi-format) ([doi:10.5281/zenodo.25334537](https://doi.org/10.5281/zenodo.25334537)). `make kisi` builds the engine; the server lists every `.kisi4` in the models folder as its own model.
+KISI model files (`.kisi4`): the `bihaba-kisi` engine (`engines/bihaba/`, a fork of the qwen35 engine that is checked to stay identical to it) runs Qwen3.5 dense and MoE-hybrid models and Qwen4 MoE from a single KISI file, zero-copy, at the same decode speed as the `.safetensors` folder. The file carries the weights, tokenizer, chat template, RoPE scaling, EOS list and a self-test, and while the model loads the engine checks the file's structure, metadata hash, root hash and signature in the background; `kisi_cek verify` also hashes every tensor against its SHA-256. The reader (`engines/kisi/`, `kisi_cek check|verify|dump`) implements KISI 4.3 Level 2 for minors 0–3 and passes conformance kit 4 (97 vectors) on Linux and macOS. The format itself (specification, reference reader, conformance kits and example models) is published separately at [boybarley/kisi-format](https://github.com/boybarley/kisi-format) (specification 4.3.3, [doi:10.5281/zenodo.25385822](https://doi.org/10.5281/zenodo.25385822)). `make kisi` builds the engine; the server lists every `.kisi4` in the models folder as its own model.
 
 Not supported yet: GGUF containers, native text-to-speech models (the macOS system voices work through `--tts-model system`), image generation.
 
@@ -535,7 +535,7 @@ If you use bihaba-serve in research or a product, please cite it. GitHub's "Cite
 [`CITATION.cff`](CITATION.cff); the archived release is on Zenodo.
 
 > Boy Barley (2026). *bihaba-serve: native Apple Metal LLM inference engine and OpenAI-compatible server for Apple
-> Silicon* (v1.9.5). Zenodo. https://doi.org/10.5281/zenodo.25369280
+> Silicon* (v1.9.6). Zenodo. https://doi.org/10.5281/zenodo.25386071
 
 ## Credits
 
