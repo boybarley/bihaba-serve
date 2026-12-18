@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+- **27B models from a KISI file.** The KISI reader follows kisi-format 4.3.4: in a file read as minor 3, `heads` need not divide `dim` (rule H06, section 12), so Qwen3.5-27B and its fine-tunes (`dim` 5120, 24 heads of 256) load from a `.kisi4`. Minor 0–2 keep the 4.2 rule; conformance kit 4 (99 vectors) and kit 3 pass. Qwen3.8-27B 4-bit, written by kisi-convert 0.4.1: tokens identical to the MLX folder in 9/9 runs, decode +1.0 %.
+- CI: the runner installs `jinja2`, so the two chat template tests run there too (all 146 offline tests pass); `actions/checkout` v5.
+
 ## v1.9.6
 Qwen4 MoE now runs from a single KISI file. The engine `bihaba-kisi` reads profile family 3 as frozen by kisi-format 4.3.3 (section 11), and the file is written by kisi-convert 0.4.0 from the MLX checkpoint, vision tower included. Every number below was measured on an Apple M1 Max (64 GB) with Qwen4-35B-A3B 4-bit. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline, and `scripts/cek_fork_bihaba.py` shows the Bihaba engine identical to qwen35.
 
