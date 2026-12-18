@@ -1527,7 +1527,9 @@ struct Qwen35Engine {
                 if (K_expect % 4) { fprintf(stderr, "✗ KISI %s: K harus kelipatan 4\n", st_pfx.c_str()); exit(1); }
                 BufSlice sw = bind_zero_copy(r, 8);
                 q.w_buf = sw.buf; q.w = sw.off; q.s_buf = sw.buf; q.b_buf = sw.buf;
-                q.bits = 17; q.gs = 0; q.gs_shift = 31;
+                // Qwen4: the only BF16 matrix is the MoE router, which the safetensors path runs as bits 16 (its own
+                // kernel). Same here, so a .kisi4 computes exactly what its MLX folder computes.
+                q.bits = q4 ? 16 : 17; q.gs = 0; q.gs_shift = 31;
                 return q;
             }
             if (r.dtype == "Q8_0") {
