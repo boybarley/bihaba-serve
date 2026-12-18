@@ -1432,16 +1432,17 @@ struct Qwen35Engine {
         uint64_t fn_off_sm  = q4 ? 0 : load_small_f16(pfx + "model.norm.weight");   // Qwen4: mixer menggantikan norm akhir
 
         // Zero-copy slice binding with automatic alignment guard (8-byte for weight, 2-byte for scales/biases)
-        int misaligned_copies = 0;
+        int misaligned_copies = 0, zero_copy_binds = 0;
         auto bind_zero_copy = [&](const RawRef& r, size_t req_align) -> BufSlice {
             const MappedFile& mfz = mapped_files[r.shard];
             if (!mfz.segs.empty()) {   // Qwen4: segmen yang memuat tensor ini (alamat segmen selaras halaman)
                 for (const auto& sg : mfz.segs)
                     if (r.off >= sg.off && r.off + r.len <= sg.off + sg.len) {
-                        if ((r.off % req_align) == 0) return {sg.buf, r.off - sg.off};
+                        if ((r.off % req_align) == 0) { ++zero_copy_binds; return {sg.buf, r.off - sg.off}; }
                         break;
                     }
             } else if ((r.off % req_align) == 0) {
+                ++zero_copy_binds;
                 return {mapped_files[r.shard].mtl_buf, r.off};
             }
             misaligned_copies++;
@@ -1733,6 +1734,9 @@ struct Qwen35Engine {
         fallback_bufs.push_back(small_buf);
         for (auto& sr : small_refs) { sr.dst->buf = small_buf; sr.dst->off = sr.off; }
 
+        // Satu baris yang bisa dibandingkan antar format: berapa tensor dipakai langsung dari peta berkas, berapa disalin.
+        fprintf(stderr, "▸ muat: %d tensor langsung dari berkas (tanpa salinan), %d disalin untuk perataan\n",
+                zero_copy_binds, misaligned_copies);
         if (misaligned_copies > 0) {
             fprintf(stderr, "  [note] %d tensors copied for alignment (shard data_off%%4: ", misaligned_copies);
             for (size_t si = 0; si < mapped_files.size(); ++si) {
@@ -2368,6 +2372,64 @@ struct Qwen35Engine {
     // Server: every embedded state of the file that passes S01/S02 and its cek (class 1 for this engine's own states,
     // class 3 otherwise) becomes a pinned prefix checkpoint at position t, so a prompt that starts with its ids skips
     // that prefill. Checked once at load: restore, process ids[t − 1], compare with cek, snapshot. Returns the count.
+    // Single-file KISI: when the file's folder has no tokenizer.json, the files embedded in the .kisi4 (tokenizer,
+    // chat template, configs; already checked against their SHA-256 by the reader, C02/C03) are written once to
+    // ~/.cache/bihaba-serve/kisi/<key>/ and that folder becomes model_dir, so the server needs nothing next to the
+    // file. <key> = SHA-256 over the embedded names and digests: another file with the same embedded files shares it.
+    // Folder 0700, files 0600, written to a temporary name and renamed, so a crash never leaves a half folder.
+    std::string kisi_files_dir(std::string& why) {
+        if (!kisi_mode || !kf) return "";
+        {
+            struct stat st{};
+            if (::stat((base_dir + "/tokenizer.json").c_str(), &st) == 0) return "";      // the folder wins
+        }
+        const auto& fs = kf->embedded_files();
+        bool has_tok = false;
+        for (const auto& f : fs) if (f.name == "tokenizer.json") has_tok = true;
+        if (!has_tok) { why = "berkas tidak menanam tokenizer.json"; return ""; }
+        kisi::Sha256 h;
+        for (const auto& f : fs) {
+            if (f.name.empty() || f.name.find('/') != std::string::npos || f.name[0] == '.') { why = "nama berkas tertanam tidak aman: " + f.name; return ""; }
+            h.update(reinterpret_cast<const uint8_t*>(f.name.data()), f.name.size());
+            h.update(f.sha256, 32);
+        }
+        uint8_t d[32]; h.final(d);
+        static const char* hx = "0123456789abcdef";
+        std::string key; for (int i = 0; i < 16; ++i) { key += hx[d[i] >> 4]; key += hx[d[i] & 15]; }
+        const char* home = getenv("HOME");
+        if (!home || !*home) { why = "HOME tidak ada"; return ""; }
+        std::string root = std::string(home) + "/.cache";
+        mkdir(root.c_str(), 0700);
+        root += "/bihaba-serve"; mkdir(root.c_str(), 0700);
+        root += "/kisi"; mkdir(root.c_str(), 0700);
+        const std::string dir = root + "/" + key;
+        struct stat st{};
+        if (::stat((dir + "/tokenizer.json").c_str(), &st) == 0) return dir;                // already extracted
+        char tmpl[1024]; snprintf(tmpl, sizeof tmpl, "%s/.tmp-%s-XXXXXX", root.c_str(), key.c_str());
+        if (!mkdtemp(tmpl)) { why = "tidak bisa membuat folder sementara di " + root; return ""; }
+        const std::string tmp = tmpl;
+        for (const auto& f : fs) {
+            const std::string fp = tmp + "/" + f.name;
+            const int fd = ::open(fp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd < 0) { why = "gagal menulis " + fp; return ""; }
+            const uint8_t* src = kf->file_data(f);
+            uint64_t done = 0;
+            while (done < f.bytes) {
+                const ssize_t w = ::write(fd, src + done, size_t(std::min<uint64_t>(f.bytes - done, 1u << 20)));
+                if (w <= 0) { ::close(fd); why = "gagal menulis " + fp; return ""; }
+                done += uint64_t(w);
+            }
+            ::close(fd);
+        }
+        if (::rename(tmp.c_str(), dir.c_str()) != 0) {
+            // another process won the race: use its folder if complete, drop ours
+            for (const auto& f : fs) ::unlink((tmp + "/" + f.name).c_str());
+            ::rmdir(tmp.c_str());
+            if (::stat((dir + "/tokenizer.json").c_str(), &st) != 0) { why = "gagal memindah " + tmp; return ""; }
+        }
+        return dir;
+    }
+
     int kisi_states_register() {
         if (!kisi_mode || !kf || qsa || q4 || ckpt_budget == 0) return 0;
         int n = 0;
@@ -5805,6 +5867,12 @@ int main(int argc, char** argv) {
             if (g_rset.start(eng.dev, rb))
                 fprintf(stderr, "▸ residency: %d buffer, %.1f GB dijaga ter-wire GPU hingga %.0f s setelah request terakhir\n",
                         g_rset.n, g_rset.bytes / 1e9, g_rset.keep_s);
+            if (eng.kisi_mode) {
+                std::string why;
+                const std::string fd = eng.kisi_files_dir(why);
+                if (!fd.empty()) { eng.model_dir = fd; fprintf(stderr, "▸ KISI: tokenizer dan templat dari berkas tertanam (%s)\n", fd.c_str()); }
+                else if (!why.empty()) fprintf(stderr, "▸ KISI: berkas tertanam tidak dipakai: %s\n", why.c_str());
+            }
             const int kisi_states = eng.kisi_states_register();
             (void)kisi_states;
             printf("{\"ready\":true,\"cancel\":true,\"yield\":true,\"lockstep\":true,\"version\":\"v15\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":%d,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d}\n",
