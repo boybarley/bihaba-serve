@@ -1,11 +1,26 @@
 # Changelog
 
-## Unreleased (1.9.6.dev1)
-- **Qwen4 MoE as a KISI file (engine `bihaba-kisi`).** A family 3 profile with the Qwen4 extensions (hyper-connections, PLE with n-gram tables, indexer, output gate) now loads from a `.kisi4`:
-  - the hyper-parameters come from the profile extension (spec 11); the n-gram hash seed, which has no profile field, from the embedded `config.json`, and the engine default when absent, as for a folder;
-  - the Qwen4 tensors keep their MLX names (spec appendix A.3): `L<i>.attn_hyper_connection.*`, `L<i>.mlp_hyper_connection.*`, `L<i>.ple.*`, `L<i>.self_attn.indexer.*` and `hyper_connection_mixer.*`;
-  - the n-gram tables stay outside the GPU segments, as for safetensors.
-- `scripts/cek_kisi_identik.py` checks that a `.kisi4` gives the same tokens as its MLX folder in every mode, within ±3 % decode speed.
+## v1.9.6
+Qwen4 MoE now runs from a single KISI file. The engine `bihaba-kisi` reads profile family 3 as frozen by kisi-format 4.3.3 (section 11), and the file is written by kisi-convert 0.4.0 from the MLX checkpoint, vision tower included. Every number below was measured on an Apple M1 Max (64 GB) with Qwen4-35B-A3B 4-bit. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline, and `scripts/cek_fork_bihaba.py` shows the Bihaba engine identical to qwen35.
+
+| Measured on Apple M1 Max (64 GB), Qwen4-35B-A3B 4-bit | Result |
+|---|---|
+| Conversion by kisi-convert 0.4.0 (kisi-format 4.3.3 rules W03, W04) | **pass**, 2604 tensors byte-identical to the MLX folder, vision included, 30.0 GB |
+| Tokens, `.kisi4` vs the MLX folder, 3 prompts × 3 modes, same kernels on both paths | **9/9 identical** |
+| Decode speed, `.kisi4` vs folder (median) | 72.5 vs 72.9 tok/s (**−0.5 %**) |
+| Cold start (`sudo purge` before each load), load time | 5053 vs 5075 ms (**+0 %**) |
+| Tensors copied for alignment at load: `.kisi4` vs folder | **0 vs 5** |
+
+With default settings 8 of the 9 runs are identical: five router tensors of the folder are not on a 16-byte boundary, so the folder takes an older matrix-vector kernel for them, while the `.kisi4` (every tensor on a 64-byte boundary) takes the newer one. With the same kernels on both paths every token matches.
+
+- **Qwen4 MoE from a KISI file.** A family 3 profile with the Qwen4 extensions (hyper-connections, PLE with n-gram tables, indexer, output gate) loads from a `.kisi4`:
+  - the hyper-parameters come from the profile extension, with the meanings of kisi-format 4.3.3 section 11.1; `ple_layers` bit *i* is layer id *i* + 1, `output_gate` 0 is a SiLU gate and 1 a sigmoid gate;
+  - the n-gram hash seed is fixed at 1234 (section 11.2); an embedded `config.json` naming another seed is rejected, and no value that section fixes is taken from it;
+  - the tensor names are those of section 11.3, the MLX module paths: `L<i>.attn_hyper_connection.*`, `L<i>.mlp_hyper_connection.*`, `L<i>.ple.*`, `L<i>.self_attn.indexer.*` and `hyper_connection_mixer.*`;
+  - the router runs on the same kernel as from the MLX folder; the n-gram tables stay outside the GPU segments, as for safetensors;
+  - a profile with only part of the Qwen4 extension set is rejected.
+- `scripts/cek_kisi_identik.py` checks that a `.kisi4` gives the same tokens as its MLX folder in every mode (greedy with and without speculation, seeded sampling), within ±3 % decode speed. Each model runs as one warm block, so two large models alternating on one machine do not measure page-cache refills.
+- Diagnostics for Qwen4: `BIHABA_Q4_DUMP_STEP=k` dumps the residual streams at decode step *k*, and `BIHABA_Q4_DUMP_MOE` adds router logits, top-k experts and weights, the shared expert gate and output, and the MoE input per layer.
 
 ## v1.9.5
 A `.kisi4` is now a true single file: the server loads it alone in its folder, with the tokenizer, chat template and end-of-turn tokens taken from the file itself. Every number below was measured on an Apple M1 Max (64 GB) with Qwen3.5-0.8B 4-bit, using a file written by bihaba-convert 0.3.0 with an embedded state and self-test. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline, and `scripts/cek_fork_bihaba.py` shows the Bihaba engine identical to qwen35.
