@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (1.9.6.dev1)
+- **Qwen4 MoE as a KISI file (engine `bihaba-kisi`).** A family 3 profile with the Qwen4 extensions (hyper-connections, PLE with n-gram tables, indexer, output gate) now loads from a `.kisi4`:
+  - the hyper-parameters come from the profile extension (spec 11); the n-gram hash seed, which has no profile field, from the embedded `config.json`, and the engine default when absent, as for a folder;
+  - the Qwen4 tensors keep their MLX names (spec appendix A.3): `L<i>.attn_hyper_connection.*`, `L<i>.mlp_hyper_connection.*`, `L<i>.ple.*`, `L<i>.self_attn.indexer.*` and `hyper_connection_mixer.*`;
+  - the n-gram tables stay outside the GPU segments, as for safetensors.
+- `scripts/cek_kisi_identik.py` checks that a `.kisi4` gives the same tokens as its MLX folder in every mode, within ±3 % decode speed.
+
 ## v1.9.5
 A `.kisi4` is now a true single file: the server loads it alone in its folder, with the tokenizer, chat template and end-of-turn tokens taken from the file itself. Every number below was measured on an Apple M1 Max (64 GB) with Qwen3.5-0.8B 4-bit, using a file written by bihaba-convert 0.3.0 with an embedded state and self-test. All classes of `scripts/uji_semua.py` pass with answers identical to the baseline, and `scripts/cek_fork_bihaba.py` shows the Bihaba engine identical to qwen35.
 

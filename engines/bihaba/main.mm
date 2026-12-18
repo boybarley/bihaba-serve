@@ -964,6 +964,7 @@ struct Qwen35Engine {
         // QPACK companions are found through tensor_ext (scales/biases indices), not by name
         if (k == "lm_head.weight") return "kepala";
         if (k == "model.norm.weight") return "norm_akhir";
+        if (k.compare(0, 29, "model.hyper_connection_mixer.") == 0) return strip_weight(k.substr(6));   // Qwen4, layer −1
         static const char* P = "model.layers.";
         if (k.compare(0, 13, P) != 0) return "";
         const size_t d = k.find('.', 13);
@@ -980,7 +981,13 @@ struct Qwen35Engine {
         for (const auto& m : M) if (r == m.first) return li + m.second;
         // family 3: MoE tensors keep the MLX suffix (L<i>.mlp.switch_mlp.gate_proj, L<i>.mlp.gate, L<i>.mlp.shared_expert…)
         if (r.compare(0, 4, "mlp.") == 0 && r.size() > 11 && r.compare(r.size() - 7, 7, ".weight") == 0) return li + r.substr(0, r.size() - 7);
+        // family 3, Qwen4 modules: the MLX name without ".weight"; QPACK companions keep ".scales"/".biases"
+        for (const char* q4p : {"attn_hyper_connection.", "mlp_hyper_connection.", "ple.", "self_attn.indexer."})
+            if (r.compare(0, strlen(q4p), q4p) == 0) return li + strip_weight(r);
         return "";
+    }
+    static std::string strip_weight(const std::string& r) {
+        return (r.size() > 7 && r.compare(r.size() - 7, 7, ".weight") == 0) ? r.substr(0, r.size() - 7) : r;
     }
     // Norms stored as raw HF values (profile norm_plus_one = 1) scale by (1 + w); MLX checkpoints have the +1 baked in,
     // so the loader adds it for exactly the norms mlx-lm shifts. Not the DeltaNet gated norm (linear_attn.norm).
@@ -1070,6 +1077,29 @@ struct Qwen35Engine {
                 c[@"num_experts"] = @(P.x3.num_experts); c[@"num_experts_per_tok"] = @(P.x3.top_k);
                 c[@"moe_intermediate_size"] = @(P.x3.moe_ffn); c[@"shared_expert_intermediate_size"] = @(P.x3.shared_ffn);
                 c[@"norm_topk_prob"] = @YES;
+                const kisi::Profile3& X = P.x3;
+                if (X.hc_count > 0) {   // Qwen4: hyper-connections, PLE/n-gram, indexer, output gate (spec 11, family 3)
+                    c[@"model_type"] = @"qwen4_moe_text";
+                    c[@"hc_count"] = @(X.hc_count); c[@"hc_lowrank"] = @(X.hc_lowrank);
+                    c[@"ple_embed_dim"] = @(X.ple_dim); c[@"ple_conv_kernel_size"] = @(X.ple_conv_k);
+                    c[@"ngram_size"] = @(X.ngram_size); c[@"heads_per_ngram"] = @(X.heads_per_ngram);
+                    c[@"indexer_n_heads"] = @(X.ix_heads); c[@"indexer_kv_heads"] = @(X.ix_kv_heads);
+                    c[@"indexer_head_dim"] = @(X.ix_head_dim); c[@"indexer_budget"] = @(X.ix_budget);
+                    c[@"indexer_compress_ratio"] = @(X.ix_compress);
+                    if (X.output_gate) c[@"output_gate_type"] = @"sigmoid";
+                    NSMutableArray* pl = [NSMutableArray new];
+                    for (uint32_t b = 0; b < P.n_layers; ++b) if ((X.ple_layers[b / 8] >> (b % 8)) & 1) [pl addObject:@(b + 1)];
+                    c[@"ple_layer_ids"] = pl;                       // 1-based, as in config.json
+                    if (P.eos_id != 0xFFFFFFFFu) c[@"ngram_eos_token_id"] = @(P.eos_id);   // n-gram history uses the text eos
+                    // Not in the profile: the n-gram hash seed. Taken from the embedded config.json (SHA-256 checked), as
+                    // RoPE scaling is for profile v1; absent there too → the engine default (1234), same as a folder.
+                    if (const kisi::EmbeddedFile* ef = kf->file("config.json")) {
+                        NSData* d = [NSData dataWithBytesNoCopy:(void*)kf->file_data(*ef) length:NSUInteger(ef->bytes) freeWhenDone:NO];
+                        id ec = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+                        NSDictionary* et = [ec isKindOfClass:[NSDictionary class]] ? (ec[@"text_config"] ?: ec) : nil;
+                        if ([et isKindOfClass:[NSDictionary class]] && et[@"seed"]) c[@"seed"] = et[@"seed"];
+                    }
+                }
             }
             c[@"rope_parameters"] = @{@"rope_theta": @(P.rope_theta), @"rope_type": @"default",
                                       @"partial_rotary_factor": @(double(P.rot_dim) / double(P.head_dim)), @"mrope_section": @[@11, @11, @10]};
@@ -1166,7 +1196,7 @@ struct Qwen35Engine {
             ng_hp = tc[@"heads_per_ngram"] ? [tc[@"heads_per_ngram"] intValue] : 8;
             ple_dim = tc[@"ple_embed_dim"] ? [tc[@"ple_embed_dim"] intValue] : 2048;
             ple_ck  = tc[@"ple_conv_kernel_size"] ? [tc[@"ple_conv_kernel_size"] intValue] : 4;
-            id te = tc[@"eos_token_id"];
+            id te = tc[@"ngram_eos_token_id"] ?: tc[@"eos_token_id"];   // KISI: the profile's text eos (list order may differ)
             ng_eos = [te isKindOfClass:[NSArray class]] ? [((NSArray*)te)[0] intValue] : (te ? [te intValue] : 248044);
             NSArray* pl = tc[@"ple_layer_ids"];
             if (pl.count > 1) { fprintf(stderr, "✗ Qwen4: lebih dari satu layer PLE belum didukung\n"); return false; }
@@ -1285,8 +1315,32 @@ struct Qwen35Engine {
             mf.fsize = size_t(kf->size());
             const size_t pg = size_t(getpagesize());
             mf.map_len = (mf.fsize + pg - 1) / pg * pg;
-            mf.mtl_buf = [dev newBufferWithBytesNoCopy:mf.mapped length:mf.map_len options:MTLResourceStorageModeShared deallocator:nil];
-            if (!mf.mtl_buf) { fprintf(stderr, "✗ KISI: newBufferWithBytesNoCopy gagal\n"); return false; }
+            if (q4) {   // Qwen4: as for safetensors, the n-gram tables (CPU only, ±10 GB) stay outside the GPU segments
+                std::vector<std::pair<uint64_t, uint64_t>> cpu;
+                for (const kisi::Tensor& t : kf->tensors_list())
+                    if (t.name.find(".ngram_embedding.") != std::string::npos) cpu.push_back({t.offset, t.offset + t.bytes});
+                std::sort(cpu.begin(), cpu.end());
+                uint64_t cur = 0;
+                auto add_seg = [&](uint64_t a, uint64_t b) {
+                    a &= ~uint64_t(pg - 1); b = std::min<uint64_t>((b + pg - 1) & ~uint64_t(pg - 1), mf.map_len);
+                    if (b <= a) return;
+                    MappedFile::Seg sg; sg.off = a; sg.len = b - a;
+                    sg.buf = [dev newBufferWithBytesNoCopy:(uint8_t*)mf.mapped + a length:sg.len
+                                                   options:MTLResourceStorageModeShared deallocator:nil];
+                    if (!sg.buf) { fprintf(stderr, "✗ KISI: newBufferWithBytesNoCopy (segmen) gagal\n"); exit(1); }
+                    mf.segs.push_back(sg);
+                };
+                for (auto& r : cpu) {
+                    if (r.first > cur) add_seg(cur, r.first);
+                    cur = std::max(cur, r.second);
+                    const uint64_t a = r.first & ~uint64_t(pg - 1);
+                    madvise((uint8_t*)mf.mapped + a, size_t(r.second - a), MADV_WILLNEED);   // CPU reads random rows
+                }
+                if (cur < mf.fsize) add_seg(cur, mf.fsize);
+            } else {
+                mf.mtl_buf = [dev newBufferWithBytesNoCopy:mf.mapped length:mf.map_len options:MTLResourceStorageModeShared deallocator:nil];
+                if (!mf.mtl_buf) { fprintf(stderr, "✗ KISI: newBufferWithBytesNoCopy gagal\n"); return false; }
+            }
             total_mapped_bytes += mf.fsize;
             mapped_files.push_back(mf);
         } else if (idx && idx[@"weight_map"]) {
@@ -1669,7 +1723,12 @@ struct Qwen35Engine {
                     for (int hh = 0; hh < nh; ++hh) {
                         const std::string tp = pp + ".ple_embedding.ngram_embedding." + std::to_string(hh);
                         RawRef rw = find_tensor(tp + ".weight"), rs = find_tensor(tp + ".scales"), rb = find_tensor(tp + ".biases");
-                        if (int(rw.shape[1]) * 32 / ng_hd != 4 || int(rs.shape[1]) * 64 != ng_hd) {
+                        int packed_cols = int(rw.shape[1]);
+                        if (kisi_mode && rw.dtype == "QPACK") {
+                            const kisi::Tensor* kt = kf->find(hf2kisi(tp + ".weight"));
+                            packed_cols = (kt && kt->qbits == 4 && kt->qgroup == 64) ? int(rw.shape[1]) * 4 / 32 : -1;
+                        }
+                        if (packed_cols * 32 / ng_hd != 4 || int(rs.shape[1]) * 64 != ng_hd) {
                             fprintf(stderr, "✗ Qwen4: tabel n-gram %d harus 4-bit grup 64 (dim %d)\n", hh, ng_hd); exit(1);
                         }
                         NgTab t;
