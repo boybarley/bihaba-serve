@@ -121,6 +121,8 @@ struct Visit {
     id<MTLBuffer> st[4];       // conv states f32 [W-1, C]: k, v, attn, mlp
 };
 
+// BIHABA_INK_LAMA=ares,ctl,moe: pakai kernel versi lama untuk bagian itu (mencari kernel yang mengubah angka)
+static std::set<std::string> g_old;
 struct Engine {
     id<MTLDevice> dev;
     id<MTLCommandQueue> q;
@@ -333,7 +335,7 @@ struct Enc {
     void residual(id<MTLBuffer> states, uint32_t R, id<MTLBuffer> query, size_t qo, uint32_t Q, id<MTLBuffer> out,
                   bool normalize) {
         ResP p{e.D, R, Q, normalize ? 1u : 0u};
-        pipe("ares1"); buf(states, 0); buf(query, 1, qo * 4); buf(out, 2); bytes(p, 3); tgs(1, 256);
+        pipe(g_old.count("ares") ? "attn_residual" : "ares1"); buf(states, 0); buf(query, 1, qo * 4); buf(out, 2); bytes(p, 3); tgs(1, 256);
     }
     void controller(id<MTLBuffer> x, size_t xo, id<MTLBuffer> m, size_t mo, id<MTLBuffer> __strong const* w, id<MTLBuffer> out,
                     size_t oo) {
@@ -405,7 +407,10 @@ static void forward(Engine& e, int token, uint32_t pos, bool dump) {
             id<MTLBuffer> pb = e.mixed;
             const bool three = msg || !l.sliding;
             if (msg) {
-                E.controller3(e.mixed, src, e.msgs, l, e.parts);
+                if (g_old.count("ctl"))
+                    for (int j = 0; j < 3; ++j) E.controller(e.mixed, src[j], e.msgs, (size_t)j * D, l.ctl[j], e.parts, (size_t)j * D);
+                else
+                    E.controller3(e.mixed, src, e.msgs, l, e.parts);
                 pb = e.parts;
                 for (int j = 0; j < 3; ++j) src[j] = (size_t)j * D;
             }
@@ -460,13 +465,13 @@ static void forward(Engine& e, int token, uint32_t pos, bool dump) {
             E.pipe("route_topk"); E.buf(e.score, 0); E.buf(l.gate_bias, 1); E.buf(e.idx, 2); E.buf(e.wts, 3);
             E.bytes(rp, 4); E.tgs(1, 256);
             MoeP mp{e.FF, D, e.TOPK, l.eg.fmt, e.gcap, e.ucap};
-            E.pipe("moe_gate_up3");
+            E.pipe(g_old.count("moe") ? "moe_gate_up" : "moe_gate_up3");
             E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
             E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
             E.buf(e.hn, 10); E.buf(e.idx, 11); E.buf(e.act, 12); E.bytes(mp, 13);
             E.tgs((e.FF * e.TOPK + 7) / 8, 256);
             MoeP dp{D, e.FF, e.TOPK, l.ed.fmt, e.gcap, e.ucap};
-            E.pipe("moe_down2");
+            E.pipe(g_old.count("moe") ? "moe_down" : "moe_down2");
             E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
             E.buf(e.act, 5); E.buf(e.idx, 6); E.buf(e.wts, 7); E.buf(e.mo, 8); E.bytes(dp, 9);
             E.tgs((D + 7) / 8, 256);
@@ -541,6 +546,11 @@ int main(int argc, char** argv) {
         }
         if (ids.empty()) die("tidak ada token masukan (--ids)");
         if (const char* dv = getenv("BIHABA_INK_DUMP_VISIT")) e.dump_visit = atoi(dv);
+        if (const char* ol = getenv("BIHABA_INK_LAMA")) {
+            std::string s = ol; size_t a = 0;
+            while (a <= s.size()) { size_t b = s.find(',', a); if (b == std::string::npos) b = s.size();
+                if (b > a) g_old.insert(s.substr(a, b - a)); a = b + 1; }
+        }
         if (const char* sk = getenv("BIHABA_INK_SKIP")) {
             std::string s = sk; size_t a = 0;
             while (a <= s.size()) { size_t b = s.find(',', a); if (b == std::string::npos) b = s.size();

@@ -17,6 +17,7 @@ Butuh numpy (pakai ~/ink-env/bin/python).
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -94,6 +95,8 @@ def main() -> int:
     env = {"BIHABA_SHADER_DIR": str(REPO / "build"), "PATH": "/usr/bin:/bin"}
     if dalam is not None:
         env["BIHABA_INK_DUMP_VISIT"] = str(dalam)
+    if os.environ.get("BIHABA_INK_LAMA"):
+        env["BIHABA_INK_LAMA"] = os.environ["BIHABA_INK_LAMA"]
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     print(r.stderr.strip())
     if r.returncode != 0:
@@ -110,7 +113,7 @@ def main() -> int:
         eng = np.fromfile(dump, np.float32).reshape(T, nv, D).transpose(1, 0, 2)
         print(f"▸ keadaan per kunjungan ({T} posisi): kosinus minimum per kunjungan, selisih relatif maks")
         first_bad = None
-        aw_min, aw_v = 1.0, -1
+        aw_min, aw_v, aw_list = 1.0, -1, []
         for v in range(nv):
             e, rf = eng[v].astype(np.float64), ref[v].astype(np.float64)
             cos = (e * rf).sum(-1) / (np.linalg.norm(e, axis=-1) * np.linalg.norm(rf, axis=-1) + 1e-30)
@@ -118,6 +121,7 @@ def main() -> int:
             worst = int(cos.argmin())
             if awalan:
                 c = float(cos[:awalan].min())
+                aw_list.append((c, int(cos[:awalan].argmin())))
                 if c < aw_min:
                     aw_min, aw_v = c, v
             tanda = "" if cos.min() > 0.999 else "  <-- menyimpang"
@@ -127,6 +131,9 @@ def main() -> int:
                 print(f"  kunjungan {v:2d}: kos min {cos.min():.6f} (posisi {worst}), rel maks {rel.max():.3g}{tanda}")
         if awalan:
             # ambang ditetapkan sebelum diukur: >= 0.9999 lulus, < 0.999 kernel salah, di antaranya ragu
+            print("▸ posisi 0-%d per kunjungan (kos min/posisi):" % (awalan - 1))
+            for i in range(0, nv, 7):
+                print("   " + "  ".join(f"{v:2d}:{c:.5f}/{t}" for v, (c, t) in enumerate(aw_list) if i <= v < i + 7))
             hasil = "lulus" if aw_min >= 0.9999 else ("SALAH" if aw_min < 0.999 else "RAGU")
             print(f"▸ posisi 0-{awalan - 1}, semua {nv} kunjungan: kos min {aw_min:.6f} (kunjungan {aw_v}) -> {hasil}")
             ok = aw_min >= 0.9999
