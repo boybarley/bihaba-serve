@@ -8,6 +8,8 @@ Both run on build/bihaba-kisi with --vision-gen (greedy, no speculation). The pr
 ~/bihaba-acuan/vision/<NAMA>/ref.json (input_ids with the image pad tokens, made by scripts/acuan_vision.py; default:
 the folder name) and the image is ~/bihaba-acuan/vision/uji.png. Pass when every generated token matches.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
