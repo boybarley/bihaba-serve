@@ -5,6 +5,7 @@
   python3 scripts/prof_inkling.py ~/models/Inkling-2-Mini-MLX-4bit --prefill 128
 
 --prefill N: prompt N token (prompt prosa acuan diulang), dengan pemanasan GPU dulu; diukur waktu prompt.
+Melewati kernel router atau moe_group2 ikut mengubah kerja MoE (pilihan expert), jadi angka itu kasar.
 
 Keluaran salah selama kernel dilewati; yang diukur hanya waktu per token. Selisih ms/token terhadap jalan penuh
 memperkirakan biaya kernel itu (termasuk biaya dispatch-nya).
@@ -20,9 +21,9 @@ KERNELS = ["qmv8", "mv_bf16", "rmsnorm", "ares1", "ctl_pair3", "ctl_down3", "ctl
            "ctl_out_sg", "sconv", "dconv", "prep_heads", "attend", "gate_mul", "route_scores", "route_topk",
            "moe_gate_up3", "moe_down2", "copyv", "softcap_argmax1"]
 
-KERNELS_PREFILL = ["qmm8s", "qmm8", "moe_group", "moe_gate_upg", "moe_downg", "moe_sumk", "mv_bf16b", "rmsnorm", "ares1b", "ctl_pairb", "ctl_downb", "ctl_outb", "sconvb", "dconvb",
-                   "prep_headsb", "attendb", "gate_mul", "route_scoresb", "route_topkb", "moe_gate_upb", "moe_downb",
-                   "copyv", "embed8b", "qmv8", "softcap_argmax1"]
+KERNELS_PREFILL = ["qmm8s", "moe_group2", "moe_gate_ups", "moe_downs", "moe_sumk", "sconvp", "dconvp", "conv_state",
+                   "mv_bf16b", "rmsnorm", "ares1b", "ctl_pairb", "ctl_downb", "ctl_outb", "prep_headsb", "attendb",
+                   "gate_mul", "route_scoresb", "route_topkb", "copyv", "embed8b", "qmv8", "softcap_argmax1"]
 
 
 def run_prefill(model, ids, skip):

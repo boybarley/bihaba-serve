@@ -395,8 +395,17 @@ struct Enc {
     }
     void sconvb(id<MTLBuffer> st, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> res, id<MTLBuffer> out, uint32_t C,
                 bool round, uint32_t T) {
-        pipe("sconvb"); buf(st, 0); buf(w, 1); buf(x, 2); buf(res ? res : x, 3); buf(out, 4);
-        ConvBP p{C, e.CONV, sqrtf(float(e.CONV + 1)), res ? 1u : 0u, round ? 1u : 0u, T}; bytes(p, 5); threads(C);
+        ConvBP p{C, e.CONV, sqrtf(float(e.CONV + 1)), res ? 1u : 0u, round ? 1u : 0u, T};
+        if (g_old.count("conv")) {
+            pipe("sconvb"); buf(st, 0); buf(w, 1); buf(x, 2); buf(res ? res : x, 3); buf(out, 4); bytes(p, 5); threads(C);
+            return;
+        }
+        pipe("sconvp"); buf(st, 0); buf(w, 1); buf(x, 2); buf(res ? res : x, 3); buf(out, 4); bytes(p, 5); threads(C * T);
+        convstate(st, x, C, T);
+    }
+    void convstate(id<MTLBuffer> st, id<MTLBuffer> x, uint32_t C, uint32_t T) {
+        ConvBP p{C, e.CONV, 1.0f, 0u, 0u, T};
+        pipe("conv_state"); buf(st, 0); buf(x, 1); bytes(p, 2); threads(C);
     }
     void copy(id<MTLBuffer> src, size_t so, id<MTLBuffer> dst, size_t dof, uint32_t n) {
         pipe("copyv"); buf(src, 0, so * 4); buf(dst, 1, dof * 4); bytes(n, 2); threads(n);
@@ -663,10 +672,13 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
                 E.mvb(l.kdyn, e.KV * e.CONV, D, b.xn, xk, b.dynk, true, T);
                 E.mvb(l.vdyn, e.KV * e.CONV, D, b.xn, xv, b.dynv, true, T);
                 DConvBP dp{KVD, e.CONV, e.HD, sqrtf(float(2 * e.CONV + 1)), T, e.KV * e.CONV};
-                E.pipe("dconvb"); E.buf(v.st[0], 0); E.buf(l.kstatic, 1); E.buf(b.dynk, 2); E.buf(b.k, 3); E.buf(b.kk, 4);
-                E.bytes(dp, 5); E.threads(KVD);
-                E.pipe("dconvb"); E.buf(v.st[1], 0); E.buf(l.vstatic, 1); E.buf(b.dynv, 2); E.buf(b.v, 3); E.buf(b.vv, 4);
-                E.bytes(dp, 5); E.threads(KVD);
+                const bool oc = g_old.count("conv") > 0;
+                const uint32_t nth = oc ? KVD : KVD * T;
+                E.pipe(oc ? "dconvb" : "dconvp"); E.buf(v.st[0], 0); E.buf(l.kstatic, 1); E.buf(b.dynk, 2); E.buf(b.k, 3);
+                E.buf(b.kk, 4); E.bytes(dp, 5); E.threads(nth);
+                E.pipe(oc ? "dconvb" : "dconvp"); E.buf(v.st[1], 0); E.buf(l.vstatic, 1); E.buf(b.dynv, 2); E.buf(b.v, 3);
+                E.buf(b.vv, 4); E.bytes(dp, 5); E.threads(nth);
+                if (!oc) { E.convstate(v.st[0], b.k, KVD, T); E.convstate(v.st[1], b.v, KVD, T); }
             }
             PrepBP pp{e.H, e.KV, e.clip, e.rel_clip, e.eps, l.sliding ? 0u : 1u, e.log_alpha, e.log_floor, pos0, v.cap};
             E.pipe("prep_headsb"); E.buf(b.q, 0); E.buf(b.kk, 1); E.buf(b.vv, 2); E.buf(b.r, 3); E.buf(l.q_scale, 4);
@@ -709,16 +721,18 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
                 E.tgs2((D + 7) / 8, T, 256);
             } else {   // grouped by expert
                 GrpP gp{e.E, T, e.TOPK};
-                E.pipe("moe_group"); E.buf(b.idx, 0); E.buf(b.off, 1); E.buf(b.list, 2); E.bytes(gp, 3); E.threads(1);
-                E.pipe("moe_gate_upg");
+                const bool og = g_old.count("moeg") > 0;
+                E.pipe(og ? "moe_group" : "moe_group2"); E.buf(b.idx, 0); E.buf(b.off, 1); E.buf(b.list, 2); E.bytes(gp, 3);
+                if (og) E.threads(1); else E.tgs(1, 1024);
+                E.pipe(og ? "moe_gate_upg" : "moe_gate_ups");
                 E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
                 E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
                 E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
-                E.tgs2((e.FF + 7) / 8, e.E, 256);
-                E.pipe("moe_downg");
+                if (og) E.tgs2((e.FF + 7) / 8, e.E, 256); else E.tgs2((e.FF + 31) / 32, e.E, 128);
+                E.pipe(og ? "moe_downg" : "moe_downs");
                 E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
                 E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
-                E.tgs2((D + 7) / 8, e.E, 256);
+                if (og) E.tgs2((D + 7) / 8, e.E, 256); else E.tgs2((D + 31) / 32, e.E, 128);
                 SumKP sp{D, e.TOPK, T};
                 E.pipe("moe_sumk"); E.buf(b.dk, 0); E.buf(b.mo, 1); E.bytes(sp, 2); E.threads(T * D);
             }

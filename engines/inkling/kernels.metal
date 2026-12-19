@@ -1834,3 +1834,218 @@ kernel void qmm8s(device const uint* W [[buffer(0)]], device const ushort* S [[b
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------- prefill (3)
+// Expert grouping with one threadgroup (atomics); order inside an expert does not change any result below.
+kernel void moe_group2(device const int* idx [[buffer(0)]], device int* off [[buffer(1)]], device int* list [[buffer(2)]],
+                       constant GrpP& p [[buffer(3)]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_int cnt[256];
+    threadgroup int base[257];
+    if (t < p.E) atomic_store_explicit(&cnt[t], 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint A = p.T * p.topk;
+    for (uint a = t; a < A; a += 1024)
+        atomic_fetch_add_explicit(&cnt[idx[(a / p.topk) * 16 + a % p.topk]], 1, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        base[0] = 0;
+        for (uint e = 0; e < p.E; ++e) base[e + 1] = base[e] + atomic_load_explicit(&cnt[e], memory_order_relaxed);
+        for (uint e = 0; e <= p.E; ++e) off[e] = base[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < p.E) atomic_store_explicit(&cnt[t], base[t], memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint a = t; a < A; a += 1024) {
+        const int e = idx[(a / p.topk) * 16 + a % p.topk];
+        list[atomic_fetch_add_explicit(&cnt[e], 1, memory_order_relaxed)] = int(a);
+    }
+}
+
+// Expert weights of one row, 8 values at k0 + lc (one u32 word of 4-bit), dequantized to f32. NVFP4 values carry
+// the e4m3 block scale; the per-expert global scale is applied to the sums.
+inline void deq8(uint fmt, device const uint* Wt, device const uchar* S8, device const ushort* S, device const ushort* B,
+                 ulong row, uint K, uint k, threadgroup float* dst) {
+    const uint q = Wt[row * (K / 8) + k / 8];
+    if (fmt == 1) {
+        const float sc = e4m3(S8[row * (K / 16) + k / 16]) * 16384.0f;
+        for (uint j = 0; j < 8; ++j) dst[j] = fp4s(q >> (4 * j)) * sc;
+    } else {
+        const float sc = bf(S[row * (K / 64) + k / 64]), bi = bf(B[row * (K / 64) + k / 64]);
+        for (uint j = 0; j < 8; ++j) dst[j] = sc * float((q >> (4 * j)) & 0xf) + bi;
+    }
+}
+
+// gate/up per expert with simdgroup matrices: tile 32 assignments x 32 rows, K steps of 32. grid (N/32, E).
+kernel void moe_gate_ups(device const uint* GW [[buffer(0)]], device const uchar* GS8 [[buffer(1)]],
+                         device const ushort* GS [[buffer(2)]], device const ushort* GB [[buffer(3)]],
+                         device const float* GG [[buffer(4)]],
+                         device const uint* UW [[buffer(5)]], device const uchar* US8 [[buffer(6)]],
+                         device const ushort* US [[buffer(7)]], device const ushort* UB [[buffer(8)]],
+                         device const float* UG [[buffer(9)]],
+                         device const float* X [[buffer(10)]], device const int* off [[buffer(11)]],
+                         device const int* list [[buffer(12)]], device float* act [[buffer(13)]],
+                         constant MoeP& p [[buffer(14)]], uint2 tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float Xs[32 * 32], Wg[32 * 32], Wu[32 * 32];
+    threadgroup int ra[32];
+    const uint e = tg.y, n0 = tg.x * 32;
+    const int a0 = off[e], cnt = off[e + 1] - a0;
+    if (cnt == 0) return;
+    const uint sm = sg / 2, sn = sg % 2, lr = tid / 4, lc = (tid % 4) * 8;
+    const ulong row = (ulong)e * p.N + n0 + lr;
+    const bool rok = n0 + lr < p.N;
+    for (int c0 = 0; c0 < cnt; c0 += 32) {
+        if (tid < 32) ra[tid] = c0 + int(tid) < cnt ? list[a0 + c0 + tid] : -1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 cg[2][2], cu[2][2];
+        for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) { cg[i][j] = simdgroup_float8x8(0.0f); cu[i][j] = simdgroup_float8x8(0.0f); }
+        const int my = ra[lr];
+        device const float* xr = X + (ulong)(my < 0 ? 0 : uint(my) / p.topk) * p.K;
+        for (uint k0 = 0; k0 < p.K; k0 += 32) {
+            for (uint j = 0; j < 8; ++j) Xs[lr * 32 + lc + j] = my < 0 ? 0.0f : xr[k0 + lc + j];
+            if (rok) {
+                deq8(p.fmt, GW, GS8, GS, GB, row, p.K, k0 + lc, Wg + lr * 32 + lc);
+                deq8(p.fmt, UW, US8, US, UB, row, p.K, k0 + lc, Wu + lr * 32 + lc);
+            } else {
+                for (uint j = 0; j < 8; ++j) { Wg[lr * 32 + lc + j] = 0.0f; Wu[lr * 32 + lc + j] = 0.0f; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0; kk < 32; kk += 8) {
+                simdgroup_float8x8 a[2], bg[2], bu[2];
+                for (uint i = 0; i < 2; ++i) simdgroup_load(a[i], Xs + (sm * 16 + i * 8) * 32 + kk, 32);
+                for (uint j = 0; j < 2; ++j) {
+                    simdgroup_load(bg[j], Wg + (sn * 16 + j * 8) * 32 + kk, 32, ulong2(0, 0), true);
+                    simdgroup_load(bu[j], Wu + (sn * 16 + j * 8) * 32 + kk, 32, ulong2(0, 0), true);
+                }
+                for (uint i = 0; i < 2; ++i)
+                    for (uint j = 0; j < 2; ++j) {
+                        simdgroup_multiply_accumulate(cg[i][j], a[i], bg[j], cg[i][j]);
+                        simdgroup_multiply_accumulate(cu[i][j], a[i], bu[j], cu[i][j]);
+                    }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint i = 0; i < 2; ++i)
+            for (uint j = 0; j < 2; ++j) {
+                simdgroup_store(cg[i][j], Wg + (sm * 16 + i * 8) * 32 + sn * 16 + j * 8, 32);
+                simdgroup_store(cu[i][j], Wu + (sm * 16 + i * 8) * 32 + sn * 16 + j * 8, 32);
+            }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (my >= 0) {
+            for (uint j = 0; j < 8; ++j) {
+                const uint n = n0 + lc + j;
+                if (n >= p.N) break;
+                float g = Wg[lr * 32 + lc + j], u = Wu[lr * 32 + lc + j];
+                if (p.fmt == 1) { g *= GG[e]; u *= UG[e]; }
+                g = rbf(g); u = rbf(u);
+                const float v = metal::precise::tanh(g / p.gcap) * p.gcap * (1.0f / (1.0f + metal::precise::exp(-g)))
+                              * metal::precise::tanh(u / p.ucap) * p.ucap;
+                act[(ulong)my * p.N + n] = rbf(v);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+// down per expert with simdgroup matrices: rows of act per assignment -> dk[a][n] = bf16(dot * g) * w
+kernel void moe_downs(device const uint* DW [[buffer(0)]], device const uchar* DS8 [[buffer(1)]],
+                      device const ushort* DS [[buffer(2)]], device const ushort* DB [[buffer(3)]],
+                      device const float* DG [[buffer(4)]], device const float* act [[buffer(5)]],
+                      device const int* off [[buffer(6)]], device const int* list [[buffer(7)]],
+                      device const float* wts [[buffer(8)]], device float* dk [[buffer(9)]],
+                      constant MoeP& p [[buffer(10)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float Xs[32 * 32], Ws[32 * 32];
+    threadgroup int ra[32];
+    const uint e = tg.y, n0 = tg.x * 32;
+    const int a0 = off[e], cnt = off[e + 1] - a0;
+    if (cnt == 0) return;
+    const uint sm = sg / 2, sn = sg % 2, lr = tid / 4, lc = (tid % 4) * 8;
+    const ulong row = (ulong)e * p.N + n0 + lr;
+    const bool rok = n0 + lr < p.N;
+    for (int c0 = 0; c0 < cnt; c0 += 32) {
+        if (tid < 32) ra[tid] = c0 + int(tid) < cnt ? list[a0 + c0 + tid] : -1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 c[2][2];
+        for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) c[i][j] = simdgroup_float8x8(0.0f);
+        const int my = ra[lr];
+        device const float* xr = act + (ulong)(my < 0 ? 0 : uint(my)) * p.K;
+        for (uint k0 = 0; k0 < p.K; k0 += 32) {
+            for (uint j = 0; j < 8; ++j) Xs[lr * 32 + lc + j] = my < 0 ? 0.0f : xr[k0 + lc + j];
+            if (rok) deq8(p.fmt, DW, DS8, DS, DB, row, p.K, k0 + lc, Ws + lr * 32 + lc);
+            else for (uint j = 0; j < 8; ++j) Ws[lr * 32 + lc + j] = 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint kk = 0; kk < 32; kk += 8) {
+                simdgroup_float8x8 a[2], b[2];
+                for (uint i = 0; i < 2; ++i) simdgroup_load(a[i], Xs + (sm * 16 + i * 8) * 32 + kk, 32);
+                for (uint j = 0; j < 2; ++j) simdgroup_load(b[j], Ws + (sn * 16 + j * 8) * 32 + kk, 32, ulong2(0, 0), true);
+                for (uint i = 0; i < 2; ++i)
+                    for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(c[i][j], a[i], b[j], c[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint i = 0; i < 2; ++i)
+            for (uint j = 0; j < 2; ++j) simdgroup_store(c[i][j], Ws + (sm * 16 + i * 8) * 32 + sn * 16 + j * 8, 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (my >= 0) {
+            const uint t = uint(my) / p.topk, k = uint(my) % p.topk;
+            const float w = wts[t * 16 + k];
+            for (uint j = 0; j < 8; ++j) {
+                const uint n = n0 + lc + j;
+                if (n >= p.N) break;
+                float d = Ws[lr * 32 + lc + j];
+                if (p.fmt == 1) d *= DG[e];
+                dk[(ulong)my * p.N + n] = rbf(d) * w;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// short convolutions, all tokens in parallel: token t reads inputs t-W+1..t (state for the ones before the chunk);
+// the state is moved to the last W-1 inputs afterwards by conv_state (separate dispatch).
+kernel void sconvp(device const float* state [[buffer(0)]], device const ushort* w [[buffer(1)]],
+                   device const float* x [[buffer(2)]], device const float* res [[buffer(3)]],
+                   device float* out [[buffer(4)]], constant ConvBP& p [[buffer(5)]],
+                   uint gi [[thread_position_in_grid]]) {
+    if (gi >= p.C * p.T) return;
+    const uint t = gi / p.C, c = gi % p.C, W = p.W;
+    const float input = x[gi];
+    float value = 0.0f;
+    for (uint j = 0; j < W; ++j) {
+        const int s = int(t) - int(W - 1) + int(j);          // input index of tap j (W-1 = current)
+        const float xv = j == W - 1 ? input : (s >= 0 ? x[(ulong)s * p.C + c] : state[(uint(int(W - 1) + s)) * p.C + c]);
+        value = value + xv * bf(w[c * W + j]);
+    }
+    float result = rbf((value + input) / p.divisor);
+    if (p.has_res) result += res[gi];
+    out[gi] = p.round_out ? rbf(result) : result;
+}
+kernel void dconvp(device const float* state [[buffer(0)]], device const ushort* stat [[buffer(1)]],
+                   device const float* dyn [[buffer(2)]], device const float* x [[buffer(3)]],
+                   device float* out [[buffer(4)]], constant DConvBP& p [[buffer(5)]],
+                   uint gi [[thread_position_in_grid]]) {
+    if (gi >= p.C * p.T) return;
+    const uint t = gi / p.C, c = gi % p.C, W = p.W, h = c / p.hd;
+    const float input = x[gi];
+    device const float* dt = dyn + (ulong)t * p.dld;
+    float acc = 0.0f;
+    for (uint lag = 0; lag < W; ++lag) {
+        const int s = int(t) - int(lag);
+        const float v = lag == 0 ? input : (s >= 0 ? x[(ulong)s * p.C + c] : state[(uint(int(W - 1) + s)) * p.C + c]);
+        const float wt = bf(stat[lag * p.C + c]) + dt[h * W + lag];
+        acc = acc + v * wt;
+    }
+    out[gi] = rbf((acc + input) / p.divisor);
+}
+// state rows j = 0..W-2 (oldest first) become the inputs t = T-W+1+j (older ones from the old state)
+kernel void conv_state(device float* state [[buffer(0)]], device const float* x [[buffer(1)]],
+                       constant ConvBP& p [[buffer(2)]], uint c [[thread_position_in_grid]]) {
+    if (c >= p.C) return;
+    const uint W = p.W;
+    float nv[8];
+    for (uint j = 0; j + 1 < W; ++j) {
+        const int s = int(p.T) - int(W - 1) + int(j);
+        nv[j] = s >= 0 ? x[(ulong)s * p.C + c] : state[(uint(int(W - 1) + s)) * p.C + c];
+    }
+    for (uint j = 0; j + 1 < W; ++j) state[j * p.C + c] = nv[j];
+}
