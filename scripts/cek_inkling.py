@@ -8,6 +8,9 @@
    selisih relatif per kunjungan, untuk tiap posisi. Kunjungan pertama yang menyimpang ditunjukkan.
 2. Greedy: token engine dibandingkan dengan token mlx-vlm di acuan.json (scripts/acuan_inkling.py), dan kecepatan
    decode dengan decode median mlx-vlm.
+3. --dalam V (V = kunjungan 0 atau 5): bagian dalam kunjungan itu dibandingkan dengan kunci lapis<i>_* dump
+   (dump_<prompt>_l0.npz untuk 0, dump_<prompt>.npz untuk 5): masukan attention, q/k/v/r, keluaran attention,
+   residual, masukan dan keluaran MoE, expert terpilih dan bobotnya.
 Butuh numpy (pakai ~/ink-env/bin/python).
 """
 from __future__ import annotations
@@ -23,11 +26,50 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[1]
 
 
+def banding_dalam(dump: Path, acuan_dir: Path, nama: str, v: int) -> bool:
+    lapis = {0: 0, 5: 5}.get(v)
+    berkas = acuan_dir / (f"dump_{nama}_l0.npz" if v == 0 else f"dump_{nama}.npz")
+    if lapis is None or not berkas.exists():
+        print(f"(tidak ada acuan bagian dalam untuk kunjungan {v})")
+        return True
+    z = np.load(berkas)
+    if f"lapis{lapis}_q" not in z:
+        print(f"({berkas.name} tidak berisi lapis{lapis}_*)")
+        return True
+    D = z[f"lapis{lapis}_moe_in"].shape[-1]
+    H, KV, R = z[f"lapis{lapis}_q"].shape[1], z[f"lapis{lapis}_k"].shape[1], z[f"lapis{lapis}_r"].shape[-1]
+    K = z[f"lapis{lapis}_moe_idx"].shape[-1]
+    bagian = [("attn_q_in", D), ("q", H * 128), ("k", KV * 128), ("v", KV * 128), ("r", H * R), ("attn_out", D),
+              ("residual", D), ("moe_in", D), ("moe_out", D), ("moe_idx", K), ("moe_w", K)]
+    per = sum(n for _, n in bagian)
+    raw = np.fromfile(str(dump) + ".inner", np.float32)
+    T = raw.size // per
+    raw = raw.reshape(T, per)
+    print(f"▸ bagian dalam kunjungan {v} (lapis {lapis}), {T} posisi: kosinus minimum, posisi terburuk")
+    o, ok = 0, True
+    for nama_b, n in bagian:
+        e = raw[:, o:o + n].astype(np.float64)
+        rf = z[f"lapis{lapis}_{nama_b}"].reshape(T, -1).astype(np.float64)
+        o += n
+        if nama_b == "moe_idx":
+            beda = sum(set(e[t].astype(int)) != set(rf[t].astype(int)) for t in range(T))
+            print(f"  {nama_b:10s} set expert berbeda di {beda}/{T} posisi")
+            ok &= beda == 0
+            continue
+        if nama_b == "moe_w":   # urutan expert bisa berbeda: bandingkan bobot terurut
+            e, rf = np.sort(e, -1), np.sort(rf, -1)
+        cos = (e * rf).sum(-1) / (np.linalg.norm(e, axis=-1) * np.linalg.norm(rf, axis=-1) + 1e-30)
+        rel = np.abs(e - rf).max(-1) / (np.abs(rf).max(-1) + 1e-30)
+        print(f"  {nama_b:10s} kos min {cos.min():.6f} (posisi {int(cos.argmin())}), rel maks {rel.max():.3g}")
+    return ok
+
+
 def main() -> int:
     a = sys.argv[1:]
     model = Path(a[0]).expanduser()
     nama = a[a.index("--prompt") + 1] if "--prompt" in a else "prosa"
     n = int(a[a.index("--n") + 1]) if "--n" in a else 64
+    dalam = int(a[a.index("--dalam") + 1]) if "--dalam" in a else None
     acuan_dir = Path.home() / "bihaba-acuan" / "inkling" / model.name
     acuan = json.loads((acuan_dir / "acuan.json").read_text())
     ids = acuan["prompt"][nama]["input_ids"]
@@ -36,6 +78,8 @@ def main() -> int:
     cmd = [str(REPO / "build" / "bihaba-inkling"), str(model), "--ids", " ".join(map(str, ids)), "--n", str(n),
            "--dump", str(dump)]
     env = {"BIHABA_SHADER_DIR": str(REPO / "build"), "PATH": "/usr/bin:/bin"}
+    if dalam is not None:
+        env["BIHABA_INK_DUMP_VISIT"] = str(dalam)
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     print(r.stderr.strip())
     if r.returncode != 0:
@@ -68,6 +112,8 @@ def main() -> int:
     else:
         print(f"(tidak ada {npz}, lewati banding per kunjungan)")
 
+    if dalam is not None:
+        ok &= banding_dalam(dump, acuan_dir, nama, dalam)
     same = 0
     while same < min(len(toks), len(ref_tok)) and toks[same] == ref_tok[same]:
         same += 1

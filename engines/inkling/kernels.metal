@@ -514,3 +514,14 @@ kernel void copyv(device const float* src [[buffer(0)]], device float* dst [[buf
                   constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i < n) dst[i] = src[i];
 }
+
+// bf16 -> f32 copy (debug dumps of cache entries)
+kernel void cvt_bf16(device const ushort* src [[buffer(0)]], device float* dst [[buffer(1)]],
+                     constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) dst[i] = bf(src[i]);
+}
+// int -> f32 copy (debug dumps of expert ids)
+kernel void cvt_int(device const int* src [[buffer(0)]], device float* dst [[buffer(1)]],
+                    constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) dst[i] = float(src[i]);
+}

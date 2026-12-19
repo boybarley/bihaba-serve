@@ -131,6 +131,8 @@ struct Engine {
     float eps = 1e-6f, clip = 22.627417f, rel_clip = 8.0f, gcap = 4.0f, ucap = 25.0f, route_scale = 8.0f, cap = 30.0f;
     float log_floor = 8192.0f, log_alpha = 0.1f;
     uint32_t max_seq = 8192;
+    int dump_visit = -1;   // BIHABA_INK_DUMP_VISIT: internals of this visit (debug)
+    size_t inner_len = 0;
     std::vector<int> visit_layer;
     std::vector<Layer> layers;
     std::vector<Visit> visits;
@@ -138,7 +140,7 @@ struct Engine {
     id<MTLBuffer> embed_norm, final_norm, final_query, msg_queries;
     // scratch
     id<MTLBuffer> x, xprelude, stack, bank, mixed, parts, xn, qb, kb, vb, rb, gb, sinkb, kk, vv, dynk, dynv, ao, ag,
-        attn, resid, hidden, hidden2, hn, mo, xnew, msgs, idx, wts, act, sc, logits, amv, ami, dump, ctlo;
+        attn, resid, hidden, hidden2, hn, mo, xnew, msgs, idx, wts, act, sc, logits, amv, ami, dump, ctlo, inner;
 };
 
 static id<MTLBuffer> fbuf(Engine& e, size_t n) {
@@ -284,6 +286,9 @@ static void init(Engine& e, const std::string& dir) {
     e.sc = fbuf(e, (size_t)e.H * e.max_seq); e.logits = fbuf(e, e.V);
     e.amv = fbuf(e, (e.V + 1023) / 1024); e.ami = fbuf(e, (e.V + 1023) / 1024);
     e.dump = fbuf(e, (size_t)(e.visit_layer.size() + 1) * D);
+    // internals of one visit: xq, q, k, v, r (after preparation), attn (o_proj), resid, moe in, moe out, ids, weights
+    e.inner_len = (size_t)D + e.H * e.HD + 2 * KVD + e.H * e.DREL + 4 * (size_t)D + 2 * e.TOPK;
+    e.inner = fbuf(e, e.inner_len);
 }
 
 // ------------------------------------------------------------------------------------------------ dispatch helpers
@@ -443,6 +448,22 @@ static void forward(Engine& e, int token, uint32_t pos, bool dump) {
             E.buf(e.act, 5); E.buf(e.idx, 6); E.buf(e.wts, 7); E.buf(e.mo, 8); E.bytes(dp, 9);
             E.tgs((D + 7) / 8, 256);
             E.sconv(v.st[3], l.mlp_conv, e.mo, e.resid, e.xnew, D, true);
+            if (dump && (int)vi == e.dump_visit) {
+                size_t o = 0;
+                E.copy(e.xn, xq, e.inner, o, D); o += D;
+                E.copy(e.qb, 0, e.inner, o, e.H * e.HD); o += e.H * e.HD;
+                uint32_t nk = KVD;
+                E.pipe("cvt_bf16"); E.buf(v.kc, 0, slot); E.buf(e.inner, 1, o * 4); E.bytes(nk, 2); E.threads(nk); o += KVD;
+                E.pipe("cvt_bf16"); E.buf(v.vc, 0, slot); E.buf(e.inner, 1, o * 4); E.bytes(nk, 2); E.threads(nk); o += KVD;
+                E.copy(e.rb, 0, e.inner, o, e.H * e.DREL); o += e.H * e.DREL;
+                E.copy(e.attn, 0, e.inner, o, D); o += D;
+                E.copy(e.resid, 0, e.inner, o, D); o += D;
+                E.copy(e.hn, 0, e.inner, o, D); o += D;
+                E.copy(e.mo, 0, e.inner, o, D); o += D;
+                uint32_t nt = e.TOPK;
+                E.pipe("cvt_int"); E.buf(e.idx, 0); E.buf(e.inner, 1, o * 4); E.bytes(nt, 2); E.threads(nt); o += e.TOPK;
+                E.copy(e.wts, 0, e.inner, o, e.TOPK);
+            }
             E.copy(e.xnew, 0, e.x, 0, D);
         }
         // final
@@ -496,6 +517,7 @@ int main(int argc, char** argv) {
             else die("argumen tidak dikenal: " + a);
         }
         if (ids.empty()) die("tidak ada token masukan (--ids)");
+        if (const char* dv = getenv("BIHABA_INK_DUMP_VISIT")) e.dump_visit = atoi(dv);
         e.dev = MTLCreateSystemDefaultDevice();
         e.q = [e.dev newCommandQueue];
         // kernels
@@ -506,7 +528,13 @@ int main(int argc, char** argv) {
         if (!src) die("kernel tidak ditemukan: " + kpath);
         NSError* err = nil;
         MTLCompileOptions* co = [MTLCompileOptions new];
-        co.fastMathEnabled = NO;
+        if (@available(macOS 15.0, *)) co.mathMode = MTLMathModeSafe;
+        else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            co.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
         id<MTLLibrary> lib = [e.dev newLibraryWithSource:src options:co error:&err];
         if (!lib) die(std::string("kompilasi kernel: ") + [[err description] UTF8String]);
         for (NSString* fn in [lib functionNames]) {
@@ -526,6 +554,11 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < ids.size(); ++i) {
             forward(e, ids[i], (uint32_t)i, df != nullptr);
             if (df) fwrite(e.dump.contents, 4, (e.visits.size() + 1) * e.D, df);
+            if (df && e.dump_visit >= 0) {
+                static FILE* inf = fopen((dump_path + ".inner").c_str(), "wb");
+                fwrite(e.inner.contents, 4, e.inner_len, inf);
+                fflush(inf);
+            }
         }
         tok = argmax(e);
         if (df) fclose(df);
