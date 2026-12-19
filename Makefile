@@ -5,9 +5,9 @@ FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framewo
 
 BUILD_DIR  := build
 
-.PHONY: all qwen35 kisi transformer supertonic clean install uninstall
+.PHONY: all qwen35 kisi transformer supertonic inkling clean install uninstall
 
-all: qwen35 kisi transformer supertonic
+all: qwen35 kisi transformer supertonic inkling
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -33,6 +33,12 @@ transformer: $(BUILD_DIR)
 	@cp engines/transformer/audio.metal $(BUILD_DIR)/transformer_audio.metal
 	@cp engines/qwen35/vision.metal $(BUILD_DIR)/qwen35_vision.metal
 	@echo "✓ Built $(BUILD_DIR)/bihaba-transformer"
+
+inkling: $(BUILD_DIR)
+	@echo "▸ Compiling bihaba-inkling (Inkling 2 Mini, looped MoE; stage 1)..."
+	$(CXX) $(CXXFLAGS) engines/inkling/main.mm $(FRAMEWORKS) -o $(BUILD_DIR)/bihaba-inkling
+	@cp engines/inkling/kernels.metal $(BUILD_DIR)/inkling_kernels.metal
+	@echo "✓ Built $(BUILD_DIR)/bihaba-inkling"
 
 supertonic: $(BUILD_DIR)
 	@echo "▸ Compiling bihaba-supertonic (Supertonic 3 TTS, Metal + Accelerate, native TTS)..."

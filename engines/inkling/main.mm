@@ -1,0 +1,549 @@
+// bihaba-inkling — Inkling 2 Mini (inkling2_loop) on Metal, Bihaba-Metal.
+// Created by Boy Barley (Bihaba — Team Pasai Aceh), written with Claude.
+//
+// Stage 1: correctness. One token per step (prompt tokens fed one by one), every op its own dispatch, one command
+// buffer per token. Reference: mlx-vlm models/inkling2 (ec9a754); rounding points as noted in kernels.metal.
+//
+//   bihaba-inkling MODEL_DIR --ids "1 2 3" | --ids-file F  [--n 64] [--max-seq 8192] [--dump OUT.bin]
+//
+// --dump writes, for every prompt token, the state entering each of the 48 layer visits and the final normalized
+// state (f32 [T, 49, D]); scripts/cek_inkling.py compares it with scripts/dump_inkling.py.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+// ------------------------------------------------------------------------------------------------ parameter structs
+struct QmvP { uint32_t N, K, round_out; float mul; };
+struct NormP { uint32_t D; float eps; uint32_t has_w, round_out; };
+struct EmbP { uint32_t D, token; };
+struct ResP { uint32_t D, R, Q, norm; };
+struct CtlP { uint32_t D, rank; float eps; };
+struct ConvP { uint32_t C, W; float divisor; uint32_t has_res, round_out; };
+struct DConvP { uint32_t C, W, hd; float divisor; };
+struct PrepP { uint32_t heads, kv; float clip, rel_clip, eps, tau; };
+struct AttP { uint32_t heads, kv, pos, start, cap, extent; float scale; };
+struct RouteP { uint32_t E, D, topk; float route_scale; };
+struct MoeP { uint32_t N, K, topk, fmt; float gcap, ucap; };
+
+static void die(const std::string& m) { fprintf(stderr, "bihaba-inkling: %s\n", m.c_str()); exit(1); }
+
+// ------------------------------------------------------------------------------------------------ weights
+struct Tensor { id<MTLBuffer> buf = nil; std::string dtype; std::vector<int64_t> shape; };
+
+struct Weights {
+    std::map<std::string, Tensor> t;
+    const Tensor& get(const std::string& n) const {
+        auto it = t.find(n);
+        if (it == t.end()) die("tensor tidak ada: " + n);
+        return it->second;
+    }
+    bool has(const std::string& n) const { return t.count(n) > 0; }
+};
+
+static NSDictionary* read_json(const std::string& path) {
+    NSData* d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path.c_str()]];
+    if (!d) die("tidak bisa membaca " + path);
+    NSError* e = nil;
+    id j = [NSJSONSerialization JSONObjectWithData:d options:0 error:&e];
+    if (![j isKindOfClass:[NSDictionary class]]) die("JSON tidak sah: " + path);
+    return j;
+}
+
+static void load_weights(id<MTLDevice> dev, const std::string& dir, Weights& W) {
+    NSDictionary* idx = read_json(dir + "/model.safetensors.index.json")[@"weight_map"];
+    std::set<std::string> files;
+    for (NSString* k in idx) files.insert([idx[k] UTF8String]);
+    size_t total = 0;
+    for (const auto& f : files) {
+        const std::string path = dir + "/" + f;
+        int fd = open(path.c_str(), O_RDONLY);
+        if (fd < 0) die("tidak bisa membuka " + path);
+        struct stat st; fstat(fd, &st);
+        void* m = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (m == MAP_FAILED) die("mmap gagal: " + path);
+        uint64_t hl; memcpy(&hl, m, 8);
+        NSData* hd = [NSData dataWithBytesNoCopy:(char*)m + 8 length:hl freeWhenDone:NO];
+        NSDictionary* h = [NSJSONSerialization JSONObjectWithData:hd options:0 error:nil];
+        const char* base = (const char*)m + 8 + hl;
+        for (NSString* k in h) {
+            if ([k isEqualToString:@"__metadata__"]) continue;
+            std::string name = [k UTF8String];
+            if (name.rfind("language_model.", 0) != 0) continue;   // stage 1: text only
+            NSDictionary* v = h[k];
+            Tensor T;
+            T.dtype = [v[@"dtype"] UTF8String];
+            for (NSNumber* s in v[@"shape"]) T.shape.push_back([s longLongValue]);
+            NSArray* off = v[@"data_offsets"];
+            const size_t a = [off[0] unsignedLongLongValue], b = [off[1] unsignedLongLongValue];
+            T.buf = [dev newBufferWithBytes:base + a length:(b > a ? b - a : 4) options:MTLResourceStorageModeShared];
+            total += b - a;
+            W.t[name.substr(strlen("language_model."))] = T;
+        }
+        munmap(m, st.st_size);
+    }
+    fprintf(stderr, "▸ %zu tensor teks, %.2f GB\n", W.t.size(), total / 1e9);
+}
+
+// ------------------------------------------------------------------------------------------------ engine
+struct Lin { id<MTLBuffer> w, s, b; uint32_t N, K; };   // affine 8-bit linear
+struct Expert { uint32_t fmt; id<MTLBuffer> w, s, b, g; };  // g: per-expert global scale (NVFP4)
+struct Layer {
+    bool sliding, boundary, core;
+    id<MTLBuffer> q_in_norm, k_in_norm, v_in_norm, post_norm;   // input_layernorm when sliding (q_in_norm)
+    id<MTLBuffer> attn_query, mlp_query;                        // f32 [Q, D] / [D] (attn_query nil for layer 0)
+    uint32_t attn_q;
+    Lin q, k, v, r, o, gate;
+    id<MTLBuffer> sink, q_scale, rel_scale, rel_proj;
+    id<MTLBuffer> kconv, vconv, kstatic, vstatic, kdyn, vdyn;   // sliding: kconv/vconv; global: static + dyn proj
+    id<MTLBuffer> attn_conv, mlp_conv;
+    id<MTLBuffer> gate_w, gate_bias;
+    Expert eg, eu, ed;
+    id<MTLBuffer> ctl[4][3];   // attn, k, v, mlp : down, forget, gain
+};
+
+struct Visit {
+    int layer;
+    id<MTLBuffer> kc, vc;      // bf16 [cap, kv, 128]
+    uint32_t cap;
+    id<MTLBuffer> st[4];       // conv states f32 [W-1, C]: k, v, attn, mlp
+};
+
+struct Engine {
+    id<MTLDevice> dev;
+    id<MTLCommandQueue> q;
+    std::map<std::string, id<MTLComputePipelineState>> ps;
+    Weights W;
+    // config
+    uint32_t D = 2304, V = 201024, Vu = 200058, L = 24, H = 24, KV = 8, HD = 128, DREL = 16, EXT = 1024, WIN = 1024;
+    uint32_t E = 128, TOPK = 8, FF = 1152, CONV = 4, core_start = 6, core_end = 18, passes = 3, rank = 64;
+    float eps = 1e-6f, clip = 22.627417f, rel_clip = 8.0f, gcap = 4.0f, ucap = 25.0f, route_scale = 8.0f, cap = 30.0f;
+    float log_floor = 8192.0f, log_alpha = 0.1f;
+    uint32_t max_seq = 8192;
+    std::vector<int> visit_layer;
+    std::vector<Layer> layers;
+    std::vector<Visit> visits;
+    Lin embed, head;
+    id<MTLBuffer> embed_norm, final_norm, final_query, msg_queries;
+    // scratch
+    id<MTLBuffer> x, xprelude, stack, bank, mixed, parts, xn, qb, kb, vb, rb, gb, sinkb, kk, vv, dynk, dynv, ao, ag,
+        attn, resid, hidden, hidden2, hn, mo, xnew, msgs, idx, wts, act, sc, logits, amv, ami, dump, ctlo;
+};
+
+static id<MTLBuffer> fbuf(Engine& e, size_t n) {
+    id<MTLBuffer> b = [e.dev newBufferWithLength:std::max<size_t>(n, 1) * 4 options:MTLResourceStorageModeShared];
+    memset(b.contents, 0, b.length);
+    return b;
+}
+
+static id<MTLBuffer> T(Engine& e, const std::string& n) { return e.W.get(n).buf; }
+
+static Lin lin(Engine& e, const std::string& p) {
+    const Tensor& w = e.W.get(p + ".weight");
+    Lin l{w.buf, T(e, p + ".scales"), T(e, p + ".biases"), (uint32_t)w.shape[0], (uint32_t)(w.shape[1] * 4)};
+    return l;
+}
+
+static Expert expert(Engine& e, const std::string& p) {
+    Expert x;
+    x.w = T(e, p + ".weight");
+    if (e.W.has(p + ".weight_scale_2")) {
+        x.fmt = 1; x.s = T(e, p + ".scales"); x.b = x.s; x.g = T(e, p + ".weight_scale_2");
+    } else {
+        x.fmt = 0; x.s = T(e, p + ".scales"); x.b = T(e, p + ".biases"); x.g = x.s;
+    }
+    return x;
+}
+
+static void init(Engine& e, const std::string& dir) {
+    NSDictionary* cfg = read_json(dir + "/config.json");
+    NSDictionary* tc = cfg[@"text_config"];
+    e.D = [tc[@"hidden_size"] unsignedIntValue];
+    e.V = [tc[@"vocab_size"] unsignedIntValue];
+    e.Vu = [tc[@"unpadded_vocab_size"] unsignedIntValue];
+    e.L = [tc[@"num_hidden_layers"] unsignedIntValue];
+    e.H = [tc[@"num_attention_heads"] unsignedIntValue];
+    e.KV = [tc[@"num_key_value_heads"] unsignedIntValue];
+    e.HD = [tc[@"head_dim"] unsignedIntValue];
+    e.DREL = [tc[@"d_rel"] unsignedIntValue];
+    e.EXT = [tc[@"rel_extent"] unsignedIntValue];
+    e.WIN = [tc[@"sliding_window_size"] unsignedIntValue];
+    e.E = [tc[@"n_routed_experts"] unsignedIntValue];
+    e.TOPK = [tc[@"num_experts_per_tok"] unsignedIntValue];
+    e.FF = [tc[@"intermediate_size"] unsignedIntValue];
+    e.CONV = [tc[@"sconv_kernel_size"] unsignedIntValue];
+    e.eps = [tc[@"rms_norm_eps"] floatValue];
+    e.clip = [tc[@"qk_l2_clip_threshold"] floatValue];
+    e.rel_clip = [tc[@"rel_l2_clip_threshold"] floatValue];
+    e.gcap = [tc[@"mlp_gate_softcap"] floatValue];
+    e.ucap = [tc[@"mlp_up_softcap"] floatValue];
+    e.route_scale = [tc[@"route_scale"] floatValue];
+    e.cap = [tc[@"final_logit_softcapping"] floatValue];
+    if (tc[@"log_scaling_n_floor"]) e.log_floor = [tc[@"log_scaling_n_floor"] floatValue];
+    if (tc[@"log_scaling_alpha"]) e.log_alpha = [tc[@"log_scaling_alpha"] floatValue];
+    NSDictionary* lc = tc[@"loop_config"];
+    e.core_start = [lc[@"core_start"] unsignedIntValue];
+    e.core_end = [lc[@"core_end"] unsignedIntValue];
+    e.passes = [lc[@"num_passes"] unsignedIntValue];
+    e.rank = [lc[@"gate_rank"] unsignedIntValue];
+    if (e.HD != 128 || e.DREL != 16 || e.H % e.KV || e.TOPK > 16 || e.E > 256 || e.rank > 128)
+        die("bentuk Inkling di luar yang didukung tahap 1");
+    std::set<int> local;
+    for (NSNumber* n in tc[@"local_layer_ids"]) local.insert([n intValue]);
+
+    load_weights(e.dev, dir, e.W);
+    e.embed = lin(e, "model.embed_tokens");
+    e.head = lin(e, "lm_head");
+    e.embed_norm = T(e, "model.embed_norm.weight");
+    e.final_norm = T(e, "model.norm.weight");
+    e.final_query = T(e, "model.final_input.query");
+    e.msg_queries = T(e, "model.message_queries");
+    for (uint32_t i = 0; i < e.L; ++i) {
+        const std::string p = "model.layers." + std::to_string(i) + ".";
+        Layer l;
+        l.sliding = local.count(i) > 0;
+        l.boundary = i % 6 == 0;
+        l.core = i >= e.core_start && i < e.core_end;
+        if (l.sliding) l.q_in_norm = T(e, p + "input_layernorm.weight");
+        else {
+            l.q_in_norm = T(e, p + "q_input_layernorm.weight");
+            l.k_in_norm = T(e, p + "k_input_layernorm.weight");
+            l.v_in_norm = T(e, p + "v_input_layernorm.weight");
+        }
+        l.post_norm = T(e, p + "post_attention_layernorm.weight");
+        l.attn_query = i ? T(e, p + "attention_input.query") : nil;
+        l.attn_q = i ? (e.W.get(p + "attention_input.query").shape.size() == 2 ? 3 : 1) : 1;
+        l.mlp_query = T(e, p + "mlp_input.query");
+        const std::string a = p + "self_attn.";
+        l.q = lin(e, a + "q_proj"); l.k = lin(e, a + "k_proj"); l.v = lin(e, a + "v_proj");
+        l.r = lin(e, a + "r_proj"); l.o = lin(e, a + "o_proj"); l.gate = lin(e, a + "gate_proj");
+        l.sink = T(e, a + "sink_proj.weight");
+        l.q_scale = T(e, a + "q_scale"); l.rel_scale = T(e, a + "rel_scale"); l.rel_proj = T(e, a + "rel_proj");
+        if (l.sliding) { l.kconv = T(e, a + "k_sconv.conv.weight"); l.vconv = T(e, a + "v_sconv.conv.weight"); }
+        else {
+            l.kstatic = T(e, a + "k_sconv.static_weight"); l.vstatic = T(e, a + "v_sconv.static_weight");
+            l.kdyn = T(e, a + "k_sconv.weight_proj.weight"); l.vdyn = T(e, a + "v_sconv.weight_proj.weight");
+        }
+        l.attn_conv = T(e, p + "attn_sconv.conv.weight");
+        l.mlp_conv = T(e, p + "mlp_sconv.conv.weight");
+        l.gate_w = T(e, p + "mlp.gate_weight");
+        l.gate_bias = T(e, p + "mlp.e_score_correction_bias");
+        l.eg = expert(e, p + "mlp.switch_mlp.gate_proj");
+        l.eu = expert(e, p + "mlp.switch_mlp.up_proj");
+        l.ed = expert(e, p + "mlp.switch_mlp.down_proj");
+        if (l.core) {
+            const char* names[4] = {"attn", "k", "v", "mlp"};
+            for (int c = 0; c < 4; ++c) {
+                const std::string cp = p + "controllers." + names[c] + ".";
+                l.ctl[c][0] = T(e, cp + "down_weight");
+                l.ctl[c][1] = T(e, cp + "forget_weight");
+                l.ctl[c][2] = T(e, cp + "gain_weight");
+            }
+        }
+        e.layers.push_back(l);
+    }
+    for (uint32_t i = 0; i < e.core_start; ++i) e.visit_layer.push_back(i);
+    for (uint32_t p = 0; p < e.passes; ++p)
+        for (uint32_t i = e.core_start; i < e.core_end; ++i) e.visit_layer.push_back(i);
+    for (uint32_t i = e.core_end; i < e.L; ++i) e.visit_layer.push_back(i);
+
+    const uint32_t KVD = e.KV * e.HD;
+    for (int li : e.visit_layer) {
+        Visit v;
+        v.layer = li;
+        v.cap = e.layers[li].sliding ? e.WIN : e.max_seq;
+        v.kc = [e.dev newBufferWithLength:(size_t)v.cap * KVD * 2 options:MTLResourceStorageModePrivate];
+        v.vc = [e.dev newBufferWithLength:(size_t)v.cap * KVD * 2 options:MTLResourceStorageModePrivate];
+        v.st[0] = fbuf(e, (e.CONV - 1) * KVD);
+        v.st[1] = fbuf(e, (e.CONV - 1) * KVD);
+        v.st[2] = fbuf(e, (e.CONV - 1) * e.D);
+        v.st[3] = fbuf(e, (e.CONV - 1) * e.D);
+        e.visits.push_back(v);
+    }
+    const uint32_t D = e.D;
+    e.x = fbuf(e, D); e.xprelude = fbuf(e, D); e.stack = fbuf(e, 8 * D); e.bank = fbuf(e, 8 * D);
+    e.mixed = fbuf(e, 3 * D); e.parts = fbuf(e, 3 * D); e.xn = fbuf(e, 3 * D);
+    e.qb = fbuf(e, e.H * e.HD); e.kb = fbuf(e, KVD); e.vb = fbuf(e, KVD); e.rb = fbuf(e, e.H * e.DREL);
+    e.gb = fbuf(e, e.H * e.HD); e.sinkb = fbuf(e, e.H); e.kk = fbuf(e, KVD); e.vv = fbuf(e, KVD);
+    e.dynk = fbuf(e, e.KV * e.CONV); e.dynv = fbuf(e, e.KV * e.CONV);
+    e.ao = fbuf(e, e.H * e.HD); e.ag = fbuf(e, e.H * e.HD); e.attn = fbuf(e, D); e.resid = fbuf(e, D);
+    e.hidden = fbuf(e, D); e.hidden2 = fbuf(e, D); e.hn = fbuf(e, D); e.mo = fbuf(e, D); e.xnew = fbuf(e, D);
+    e.msgs = fbuf(e, 4 * D); e.ctlo = fbuf(e, D);
+    e.idx = fbuf(e, 16); e.wts = fbuf(e, 16); e.act = fbuf(e, e.TOPK * e.FF);
+    e.sc = fbuf(e, (size_t)e.H * e.max_seq); e.logits = fbuf(e, e.V);
+    e.amv = fbuf(e, (e.V + 1023) / 1024); e.ami = fbuf(e, (e.V + 1023) / 1024);
+    e.dump = fbuf(e, (size_t)(e.visit_layer.size() + 1) * D);
+}
+
+// ------------------------------------------------------------------------------------------------ dispatch helpers
+struct Enc {
+    Engine& e;
+    id<MTLComputeCommandEncoder> c;
+    void pipe(const char* n) {
+        auto it = e.ps.find(n);
+        if (it == e.ps.end()) die(std::string("kernel tidak ada: ") + n);
+        [c setComputePipelineState:it->second];
+    }
+    void buf(id<MTLBuffer> b, int i, size_t off = 0) { [c setBuffer:b offset:off atIndex:i]; }
+    template <class P> void bytes(const P& p, int i) { [c setBytes:&p length:sizeof(P) atIndex:i]; }
+    void tgs(uint32_t n, uint32_t t) { [c dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(t, 1, 1)]; }
+    void threads(uint32_t n) {
+        [c dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(n, 256), 1, 1)];
+    }
+    void copy(id<MTLBuffer> src, size_t so, id<MTLBuffer> dst, size_t dof, uint32_t n) {
+        pipe("copyv"); buf(src, 0, so * 4); buf(dst, 1, dof * 4); bytes(n, 2); threads(n);
+    }
+    void qmv(const Lin& l, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, size_t yo, bool round) {
+        pipe("qmv8"); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, xo * 4); buf(y, 4, yo * 4);
+        QmvP p{l.N, l.K, round ? 1u : 0u, 1.0f}; bytes(p, 5); tgs((l.N + 7) / 8, 256);
+    }
+    void mv(id<MTLBuffer> w, uint32_t N, uint32_t K, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, bool round) {
+        pipe("mv_bf16"); buf(w, 0); buf(x, 1, xo * 4); buf(y, 2);
+        QmvP p{N, K, round ? 1u : 0u, 1.0f}; bytes(p, 3); tgs((N + 7) / 8, 256);
+    }
+    void norm(id<MTLBuffer> x, size_t xo, id<MTLBuffer> w, id<MTLBuffer> y, size_t yo, uint32_t rows, bool round,
+              float eps) {
+        pipe("rmsnorm"); buf(x, 0, xo * 4); buf(w ? w : x, 1); buf(y, 2, yo * 4);
+        NormP p{e.D, eps, w ? 1u : 0u, round ? 1u : 0u}; bytes(p, 3); tgs(rows, 256);
+    }
+    void residual(id<MTLBuffer> states, uint32_t R, id<MTLBuffer> query, size_t qo, uint32_t Q, id<MTLBuffer> out,
+                  bool normalize) {
+        pipe("attn_residual"); buf(states, 0); buf(query, 1, qo * 4); buf(out, 2);
+        ResP p{e.D, R, Q, normalize ? 1u : 0u}; bytes(p, 3); tgs(1, 256);
+    }
+    void controller(id<MTLBuffer> x, size_t xo, id<MTLBuffer> m, size_t mo, id<MTLBuffer>* w, id<MTLBuffer> out,
+                    size_t oo) {
+        pipe("msg_controller"); buf(x, 0, xo * 4); buf(m, 1, mo * 4); buf(w[0], 2); buf(w[1], 3); buf(w[2], 4);
+        buf(out, 5, oo * 4); CtlP p{e.D, e.rank, e.eps}; bytes(p, 6); tgs(1, 256);
+    }
+    void sconv(id<MTLBuffer> st, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> res, id<MTLBuffer> out, uint32_t C,
+               bool round) {
+        pipe("sconv"); buf(st, 0); buf(w, 1); buf(x, 2); buf(res ? res : x, 3); buf(out, 4);
+        ConvP p{C, e.CONV, sqrtf(float(e.CONV + 1)), res ? 1u : 0u, round ? 1u : 0u}; bytes(p, 5); threads(C);
+    }
+};
+
+// One token through the model at position pos. Returns nothing; argmax partials in amv/ami, dump rows if asked.
+static void forward(Engine& e, int token, uint32_t pos, bool dump) {
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [e.q commandBuffer];
+        Enc E{e, [cb computeCommandEncoder]};
+        const uint32_t D = e.D, KVD = e.KV * e.HD;
+        // embedding and its norm
+        E.pipe("embed8"); E.buf(e.embed.w, 0); E.buf(e.embed.s, 1); E.buf(e.embed.b, 2); E.buf(e.hidden, 3);
+        EmbP ep{D, (uint32_t)token}; E.bytes(ep, 4); E.threads(D);
+        E.norm(e.hidden, 0, e.embed_norm, e.x, 0, 1, true, e.eps);
+        uint32_t nb = 0, prelude_nb = 0, nbank = 0;
+        bool have_bank = false;
+        for (size_t vi = 0; vi < e.visits.size(); ++vi) {
+            Visit& v = e.visits[vi];
+            const int li = v.layer;
+            Layer& l = e.layers[li];
+            if ((uint32_t)li == e.core_start) {
+                if (vi == (size_t)li) { E.copy(e.x, 0, e.xprelude, 0, D); prelude_nb = nb; }
+                else {
+                    // bank = rmsnorm(blocks after the prelude partial, then x)
+                    nbank = 0;
+                    for (uint32_t r = prelude_nb + 1; r < nb; ++r) E.copy(e.stack, r * D, e.bank, (nbank++) * D, D);
+                    E.copy(e.x, 0, e.bank, (nbank++) * D, D);
+                    E.norm(e.bank, 0, nil, e.bank, 0, nbank, false, 1e-6f);
+                    E.copy(e.xprelude, 0, e.x, 0, D);
+                    nb = prelude_nb;
+                    have_bank = true;
+                }
+            }
+            if (dump) E.copy(e.x, 0, e.dump, vi * D, D);
+            const bool msg = have_bank && (uint32_t)li < e.core_end;
+            if (msg) E.residual(e.bank, nbank, e.msg_queries, (size_t)(li - e.core_start) * 4 * D, 4, e.msgs, false);
+            // attention inputs
+            uint32_t Q = 1;
+            if (li == 0) E.copy(e.x, 0, e.mixed, 0, D);
+            else {
+                E.copy(e.x, 0, e.stack, nb * D, D);
+                E.residual(e.stack, nb + 1, l.attn_query, 0, l.attn_q, e.mixed, true);
+                Q = l.attn_q;
+            }
+            size_t src[3];
+            for (int j = 0; j < 3; ++j) src[j] = (size_t)std::min<int>(j, Q - 1) * D;
+            id<MTLBuffer> pb = e.mixed;
+            const bool three = msg || !l.sliding;
+            if (msg) {
+                for (int j = 0; j < 3; ++j) E.controller(e.mixed, src[j], e.msgs, (size_t)j * D, l.ctl[j], e.parts, (size_t)j * D);
+                pb = e.parts;
+                for (int j = 0; j < 3; ++j) src[j] = (size_t)j * D;
+            }
+            if (!three) E.norm(pb, src[0], l.q_in_norm, e.xn, 0, 1, true, e.eps);
+            else {
+                id<MTLBuffer> nw[3] = {l.q_in_norm, l.sliding ? l.q_in_norm : l.k_in_norm, l.sliding ? l.q_in_norm : l.v_in_norm};
+                for (int j = 0; j < 3; ++j) E.norm(pb, src[j], nw[j], e.xn, (size_t)j * D, 1, true, e.eps);
+            }
+            const size_t xq = 0, xk = three ? D : 0, xv = three ? 2 * D : 0;
+            E.qmv(l.q, e.xn, xq, e.qb, 0, true);
+            E.qmv(l.k, e.xn, xk, e.kb, 0, true);
+            E.qmv(l.v, e.xn, xv, e.vb, 0, true);
+            E.qmv(l.r, e.xn, xq, e.rb, 0, true);
+            E.qmv(l.gate, e.xn, xq, e.gb, 0, true);
+            E.mv(l.sink, e.H, D, e.xn, xq, e.sinkb, true);
+            if (l.sliding) {
+                E.sconv(v.st[0], l.kconv, e.kb, nil, e.kk, KVD, true);
+                E.sconv(v.st[1], l.vconv, e.vb, nil, e.vv, KVD, true);
+            } else {
+                E.mv(l.kdyn, e.KV * e.CONV, D, e.xn, xk, e.dynk, true);
+                E.mv(l.vdyn, e.KV * e.CONV, D, e.xn, xv, e.dynv, true);
+                DConvP dp{KVD, e.CONV, e.HD, sqrtf(float(2 * e.CONV + 1))};
+                E.pipe("dconv"); E.buf(v.st[0], 0); E.buf(l.kstatic, 1); E.buf(e.dynk, 2); E.buf(e.kb, 3); E.buf(e.kk, 4);
+                E.bytes(dp, 5); E.threads(KVD);
+                E.pipe("dconv"); E.buf(v.st[1], 0); E.buf(l.vstatic, 1); E.buf(e.dynv, 2); E.buf(e.vb, 3); E.buf(e.vv, 4);
+                E.bytes(dp, 5); E.threads(KVD);
+            }
+            float tau = 1.0f;
+            if (!l.sliding) tau = 1.0f + e.log_alpha * logf(std::max(float(pos + 1) / e.log_floor, 1.0f));
+            const size_t slot = (size_t)(pos % v.cap) * KVD * 2;
+            PrepP pp{e.H, e.KV, e.clip, e.rel_clip, e.eps, tau};
+            E.pipe("prep_heads"); E.buf(e.qb, 0); E.buf(e.kk, 1); E.buf(e.vv, 2); E.buf(e.rb, 3); E.buf(l.q_scale, 4);
+            E.buf(l.rel_scale, 5); E.buf(v.kc, 6, slot); E.buf(v.vc, 7, slot); E.bytes(pp, 8);
+            E.tgs(e.H + 2 * e.KV + e.H, 32);
+            const uint32_t start = l.sliding ? (pos + 1 > e.WIN ? pos + 1 - e.WIN : 0) : 0;
+            AttP ap{e.H, e.KV, pos, start, v.cap, l.sliding ? e.WIN : e.EXT, 1.0f / sqrtf(float(e.HD))};
+            E.pipe("attend"); E.buf(e.qb, 0); E.buf(e.rb, 1); E.buf(v.kc, 2); E.buf(v.vc, 3); E.buf(l.rel_proj, 4);
+            E.buf(e.sinkb, 5); E.buf(e.sc, 6); E.buf(e.ao, 7); E.bytes(ap, 8); E.tgs(e.H, 256);
+            uint32_t n = e.H * e.HD;
+            E.pipe("gate_mul"); E.buf(e.ao, 0); E.buf(e.gb, 1); E.buf(e.ag, 2); E.bytes(n, 3); E.threads(n);
+            E.qmv(l.o, e.ag, 0, e.attn, 0, true);
+            E.sconv(v.st[2], l.attn_conv, e.attn, l.boundary ? nil : e.x, e.resid, D, false);
+            if (l.boundary) { E.copy(e.x, 0, e.stack, nb * D, D); ++nb; }
+            E.copy(e.resid, 0, e.stack, nb * D, D);
+            E.residual(e.stack, nb + 1, l.mlp_query, 0, 1, e.hidden, true);
+            id<MTLBuffer> hb = e.hidden;
+            if (msg) { E.controller(e.hidden, 0, e.msgs, 3 * D, l.ctl[3], e.hidden2, 0); hb = e.hidden2; }
+            E.norm(hb, 0, l.post_norm, e.hn, 0, 1, true, e.eps);
+            RouteP rp{e.E, D, e.TOPK, e.route_scale};
+            E.pipe("route"); E.buf(e.hn, 0); E.buf(l.gate_w, 1); E.buf(l.gate_bias, 2); E.buf(e.idx, 3); E.buf(e.wts, 4);
+            E.bytes(rp, 5); E.tgs(1, 256);
+            MoeP mp{e.FF, D, e.TOPK, l.eg.fmt, e.gcap, e.ucap};
+            E.pipe("moe_gate_up");
+            E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
+            E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
+            E.buf(e.hn, 10); E.buf(e.idx, 11); E.buf(e.act, 12); E.bytes(mp, 13);
+            E.tgs((e.FF * e.TOPK + 7) / 8, 256);
+            MoeP dp{D, e.FF, e.TOPK, l.ed.fmt, e.gcap, e.ucap};
+            E.pipe("moe_down");
+            E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
+            E.buf(e.act, 5); E.buf(e.idx, 6); E.buf(e.wts, 7); E.buf(e.mo, 8); E.bytes(dp, 9);
+            E.tgs((D + 7) / 8, 256);
+            E.sconv(v.st[3], l.mlp_conv, e.mo, e.resid, e.xnew, D, true);
+            E.copy(e.xnew, 0, e.x, 0, D);
+        }
+        // final
+        E.copy(e.x, 0, e.stack, nb * D, D);
+        E.residual(e.stack, nb + 1, e.final_query, 0, 1, e.hidden, true);
+        E.norm(e.hidden, 0, e.final_norm, e.hn, 0, 1, true, e.eps);
+        if (dump) E.copy(e.hn, 0, e.dump, e.visits.size() * D, D);
+        E.qmv(e.head, e.hn, 0, e.logits, 0, false);
+        uint32_t Vu = e.Vu; float cap = e.cap;
+        E.pipe("softcap_argmax1"); E.buf(e.logits, 0); E.buf(e.amv, 1); E.buf(e.ami, 2); E.bytes(Vu, 3); E.bytes(cap, 4);
+        E.tgs((Vu + 1023) / 1024, 256);
+        [E.c endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) die(std::string("GPU: ") + [[cb.error description] UTF8String]);
+    }
+}
+
+static int argmax(Engine& e) {
+    const uint32_t n = (e.Vu + 1023) / 1024;
+    const float* v = (const float*)e.amv.contents;
+    const int* i = (const int*)e.ami.contents;
+    int best = 0;
+    for (uint32_t k = 1; k < n; ++k)
+        if (v[k] > v[best] || (v[k] == v[best] && i[k] < i[best])) best = k;
+    return i[best];
+}
+
+int main(int argc, char** argv) {
+    @autoreleasepool {
+        if (argc < 2) die("pakai: bihaba-inkling MODEL_DIR --ids \"1 2 3\" [--n 64] [--max-seq N] [--dump OUT]");
+        std::string dir = argv[1], dump_path;
+        std::vector<int> ids;
+        int n = 64;
+        Engine e;
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            auto next = [&]() -> std::string { if (i + 1 >= argc) die("nilai hilang untuk " + a); return argv[++i]; };
+            if (a == "--ids" || a == "--ids-file") {
+                std::string s = next();
+                if (a == "--ids-file") {
+                    NSString* c = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:s.c_str()]
+                                                            encoding:NSUTF8StringEncoding error:nil];
+                    if (!c) die("tidak bisa membaca " + s);
+                    s = [c UTF8String];
+                }
+                for (char* p = &s[0]; *p;) { char* q; long v = strtol(p, &q, 10); if (q == p) { ++p; continue; } ids.push_back((int)v); p = q; }
+            } else if (a == "--n") n = atoi(next().c_str());
+            else if (a == "--max-seq") e.max_seq = (uint32_t)atoi(next().c_str());
+            else if (a == "--dump") dump_path = next();
+            else die("argumen tidak dikenal: " + a);
+        }
+        if (ids.empty()) die("tidak ada token masukan (--ids)");
+        e.dev = MTLCreateSystemDefaultDevice();
+        e.q = [e.dev newCommandQueue];
+        // kernels
+        const char* sd = getenv("BIHABA_SHADER_DIR");
+        std::string kpath = std::string(sd ? sd : "build") + "/inkling_kernels.metal";
+        NSString* src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:kpath.c_str()]
+                                                  encoding:NSUTF8StringEncoding error:nil];
+        if (!src) die("kernel tidak ditemukan: " + kpath);
+        NSError* err = nil;
+        MTLCompileOptions* co = [MTLCompileOptions new];
+        co.fastMathEnabled = NO;
+        id<MTLLibrary> lib = [e.dev newLibraryWithSource:src options:co error:&err];
+        if (!lib) die(std::string("kompilasi kernel: ") + [[err description] UTF8String]);
+        for (NSString* fn in [lib functionNames]) {
+            id<MTLComputePipelineState> p = [e.dev newComputePipelineStateWithFunction:[lib newFunctionWithName:fn] error:&err];
+            if (!p) die(std::string("pipeline ") + [fn UTF8String]);
+            e.ps[[fn UTF8String]] = p;
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        init(e, dir);
+        auto t1 = std::chrono::steady_clock::now();
+        fprintf(stderr, "▸ dimuat dalam %.1f s; %zu kunjungan lapis\n",
+                std::chrono::duration<double>(t1 - t0).count(), e.visits.size());
+        if (ids.size() + n > e.max_seq) die("prompt + n melebihi --max-seq");
+        FILE* df = dump_path.empty() ? nullptr : fopen(dump_path.c_str(), "wb");
+        int tok = 0;
+        auto tp = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < ids.size(); ++i) {
+            forward(e, ids[i], (uint32_t)i, df != nullptr);
+            if (df) fwrite(e.dump.contents, 4, (e.visits.size() + 1) * e.D, df);
+        }
+        tok = argmax(e);
+        if (df) fclose(df);
+        auto td = std::chrono::steady_clock::now();
+        std::vector<int> out{tok};
+        for (int i = 1; i < n; ++i) {
+            forward(e, tok, (uint32_t)(ids.size() + i - 1), false);
+            tok = argmax(e);
+            out.push_back(tok);
+        }
+        auto te = std::chrono::steady_clock::now();
+        const double pf = std::chrono::duration<double>(td - tp).count();
+        const double dc = std::chrono::duration<double>(te - td).count();
+        printf("▸ inkling ids:");
+        for (int t : out) printf(" %d", t);
+        printf("\n");
+        fprintf(stderr, "▸ prompt %zu token dalam %.2f s (%.1f tok/s, satu per satu); decode %d token, %.1f tok/s\n",
+                ids.size(), pf, ids.size() / pf, n - 1, n > 1 ? (n - 1) / dc : 0.0);
+    }
+    return 0;
+}

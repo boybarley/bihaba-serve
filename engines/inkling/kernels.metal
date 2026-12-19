@@ -1,0 +1,516 @@
+// bihaba-inkling — Metal kernels for Inkling 2 Mini (inkling2_loop), Bihaba-Metal.
+// Created by Boy Barley (Bihaba — Team Pasai Aceh), written with Claude.
+//
+// Reference: mlx-vlm models/inkling2 (ec9a754). Every kernel keeps the rounding points of that reference:
+// a value that MLX holds as bfloat16 is rounded here with rbf() at the same place, and accumulations are f32.
+// Activations live in f32 device buffers; "bf16-valued" means the float holds an exactly representable bf16.
+#include <metal_stdlib>
+using namespace metal;
+
+// ---------------------------------------------------------------------------------------------- bf16 helpers
+inline float bf(ushort b) { return as_type<float>(uint(b) << 16); }
+inline float rbf(float x) {                       // round to nearest even bf16, kept as float
+    uint u = as_type<uint>(x);
+    if ((u & 0x7f800000u) == 0x7f800000u) return x;   // inf / nan unchanged
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return as_type<float>(u & 0xffff0000u);
+}
+inline ushort tobf(float x) { return ushort(as_type<uint>(rbf(x)) >> 16); }
+
+// ---------------------------------------------------------------------------------------------- affine 8-bit matvec
+// y[n] = sum_k (scale*q + bias) * x[k], group 64; W uint32 [N, K/4], scales/biases bf16 [N, K/64].
+// One SIMD group per output row, 8 rows per threadgroup. round_out: 1 -> bf16-valued output (MLX bf16 matmul).
+struct QmvP { uint N; uint K; uint round_out; float mul; };
+kernel void qmv8(device const uint* W [[buffer(0)]], device const ushort* S [[buffer(1)]],
+                 device const ushort* B [[buffer(2)]], device const float* x [[buffer(3)]],
+                 device float* y [[buffer(4)]], constant QmvP& p [[buffer(5)]],
+                 uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                 uint lane [[thread_index_in_simdgroup]]) {
+    const uint n = tg * 8 + sg;
+    if (n >= p.N) return;
+    const uint words = p.K / 4, groups = p.K / 64;
+    device const uint* w = W + (ulong)n * words;
+    device const ushort* s = S + (ulong)n * groups;
+    device const ushort* b = B + (ulong)n * groups;
+    float acc = 0.0f;
+    for (uint i = lane; i < words; i += 32) {
+        const uint q = w[i];
+        const uint g = i / 16;
+        const float sc = bf(s[g]), bi = bf(b[g]);
+        const uint k = i * 4;
+        acc += (sc * float(q & 0xff) + bi) * x[k] + (sc * float((q >> 8) & 0xff) + bi) * x[k + 1]
+             + (sc * float((q >> 16) & 0xff) + bi) * x[k + 2] + (sc * float(q >> 24) + bi) * x[k + 3];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) { acc *= p.mul; y[n] = p.round_out ? rbf(acc) : acc; }
+}
+
+// Dense bf16 matvec: y[n] = sum_k W[n,k] x[k] (W bf16 [N, K]); used for sink_proj, gate_weight-free paths.
+kernel void mv_bf16(device const ushort* W [[buffer(0)]], device const float* x [[buffer(1)]],
+                    device float* y [[buffer(2)]], constant QmvP& p [[buffer(3)]],
+                    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    const uint n = tg * 8 + sg;
+    if (n >= p.N) return;
+    device const ushort* w = W + (ulong)n * p.K;
+    float acc = 0.0f;
+    for (uint k = lane; k < p.K; k += 32) acc += bf(w[k]) * x[k];
+    acc = simd_sum(acc);
+    if (lane == 0) { acc *= p.mul; y[n] = p.round_out ? rbf(acc) : acc; }
+}
+
+// ---------------------------------------------------------------------------------------------- RMSNorm
+// y = x * rsqrt(mean(x^2) + eps) [* w]; one threadgroup of 256 threads per vector (rows of a [R, D] block).
+struct NormP { uint D; float eps; uint has_w; uint round_out; };
+kernel void rmsnorm(device const float* x [[buffer(0)]], device const ushort* w [[buffer(1)]],
+                    device float* y [[buffer(2)]], constant NormP& p [[buffer(3)]],
+                    uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[8];
+    device const float* xr = x + (ulong)row * p.D;
+    device float* yr = y + (ulong)row * p.D;
+    float s = 0.0f;
+    for (uint i = t; i < p.D; i += 256) s += xr[i] * xr[i];
+    s = simd_sum(s);
+    if (lane == 0) part[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint i = 0; i < 8; ++i) tot += part[i];
+    const float r = metal::precise::rsqrt(tot / float(p.D) + p.eps);
+    for (uint i = t; i < p.D; i += 256) {
+        float v = xr[i] * r;
+        if (p.has_w) v *= bf(w[i]);
+        yr[i] = p.round_out ? rbf(v) : v;
+    }
+}
+
+// Embedding row from an 8-bit affine table, rounded to bf16 (QuantizedEmbedding output dtype).
+struct EmbP { uint D; uint token; };
+kernel void embed8(device const uint* W [[buffer(0)]], device const ushort* S [[buffer(1)]],
+                   device const ushort* B [[buffer(2)]], device float* y [[buffer(3)]],
+                   constant EmbP& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.D) return;
+    const ulong row = p.token;
+    const uint q = (W[row * (p.D / 4) + i / 4] >> (8 * (i % 4))) & 0xff;
+    const uint g = i / 64;
+    y[i] = rbf(bf(S[row * (p.D / 64) + g]) * float(q) + bf(B[row * (p.D / 64) + g]));
+}
+
+// ---------------------------------------------------------------------------------------------- attention residual
+// _attention_residual: states [R, D] f32 (blocks then partial), queries [Q, D] f32.
+// keys = rmsnorm(states) (no weight, eps 1e-6); score[r][q] = keys_r . query_q * D^-0.5; softmax over r;
+// out[q] = sum_r w * keys_r. One threadgroup (256 threads). R <= 8, Q <= 4.
+struct ResP { uint D; uint R; uint Q; uint norm; };
+kernel void attn_residual(device const float* states [[buffer(0)]], device const float* query [[buffer(1)]],
+                          device float* out [[buffer(2)]], constant ResP& p [[buffer(3)]],
+                          uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[8][8];
+    threadgroup float inv[8];
+    threadgroup float wts[8][4];
+    // inverse RMS of each state
+    for (uint r = 0; r < p.R; ++r) {
+        float s = 0.0f;
+        for (uint i = t; i < p.D; i += 256) { const float v = states[r * p.D + i]; s += v * v; }
+        s = simd_sum(s);
+        if (lane == 0) part[r][sg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < p.R) {
+        float tot = 0.0f;
+        for (uint i = 0; i < 8; ++i) tot += part[t][i];
+        inv[t] = p.norm ? metal::precise::rsqrt(tot / float(p.D) + 1e-6f) : 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // scores: keys_r . query_q
+    for (uint q = 0; q < p.Q; ++q) {
+        for (uint r = 0; r < p.R; ++r) {
+            float s = 0.0f;
+            for (uint i = t; i < p.D; i += 256) s += (states[r * p.D + i] * inv[r]) * query[q * p.D + i];
+            s = simd_sum(s);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0) part[r][sg] = s;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t == 0) {
+                float tot = 0.0f;
+                for (uint i = 0; i < 8; ++i) tot += part[r][i];
+                wts[r][q] = tot * metal::precise::rsqrt(float(p.D));
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < p.Q) {   // softmax over r
+        float m = -INFINITY;
+        for (uint r = 0; r < p.R; ++r) m = max(m, wts[r][t]);
+        float z = 0.0f;
+        for (uint r = 0; r < p.R; ++r) { wts[r][t] = metal::precise::exp(wts[r][t] - m); z += wts[r][t]; }
+        for (uint r = 0; r < p.R; ++r) wts[r][t] /= z;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint q = 0; q < p.Q; ++q)
+        for (uint i = t; i < p.D; i += 256) {
+            float acc = 0.0f;
+            for (uint r = 0; r < p.R; ++r) acc += wts[r][q] * (states[r * p.D + i] * inv[r]);
+            out[q * p.D + i] = acc;
+        }
+}
+
+// ---------------------------------------------------------------------------------------------- message controller
+// pair = [rmsnorm(x), rmsnorm(m)] (no weight) -> bf16; hidden = bf16(pair @ down^T) [rank];
+// forget = tanh(hidden @ forget^T), gain = tanh(hidden @ gain^T); out = (1 - forget) * x + gain * m. All f32 vectors.
+struct CtlP { uint D; uint rank; float eps; };
+kernel void msg_controller(device const float* x [[buffer(0)]], device const float* m [[buffer(1)]],
+                           device const ushort* down [[buffer(2)]], device const ushort* fw [[buffer(3)]],
+                           device const ushort* gw [[buffer(4)]], device float* out [[buffer(5)]],
+                           constant CtlP& p [[buffer(6)]], uint t [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[2][8];
+    threadgroup float hid[128];
+    threadgroup float rs[2];
+    float sx = 0.0f, sm = 0.0f;
+    for (uint i = t; i < p.D; i += 256) { sx += x[i] * x[i]; sm += m[i] * m[i]; }
+    sx = simd_sum(sx); sm = simd_sum(sm);
+    if (lane == 0) { part[0][sg] = sx; part[1][sg] = sm; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < 2) {
+        float tot = 0.0f;
+        for (uint i = 0; i < 8; ++i) tot += part[t][i];
+        rs[t] = metal::precise::rsqrt(tot / float(p.D) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // hidden: one SIMD group per rank row (8 groups, loop over rows)
+    for (uint r = sg; r < p.rank; r += 8) {
+        device const ushort* w = down + (ulong)r * 2 * p.D;
+        float acc = 0.0f;
+        for (uint i = lane; i < p.D; i += 32) {
+            acc += bf(w[i]) * rbf(x[i] * rs[0]);
+            acc += bf(w[p.D + i]) * rbf(m[i] * rs[1]);
+        }
+        acc = simd_sum(acc);
+        if (lane == 0) hid[r] = rbf(acc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < p.D; i += 256) {
+        float f = 0.0f, g = 0.0f;
+        for (uint r = 0; r < p.rank; ++r) { f += hid[r] * bf(fw[(ulong)i * p.rank + r]); g += hid[r] * bf(gw[(ulong)i * p.rank + r]); }
+        out[i] = (1.0f - metal::precise::tanh(f)) * x[i] + metal::precise::tanh(g) * m[i];
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- short convolutions
+// Static depthwise conv over the last W inputs (state holds W-1 previous inputs, f32, oldest first):
+// result = bf16((sum_j xv_j * w[c][j] + input) / divisor) [+ residual]; output rounded to bf16 if round_out.
+// Shifts the state window by one.
+struct ConvP { uint C; uint W; float divisor; uint has_res; uint round_out; };
+kernel void sconv(device float* state [[buffer(0)]], device const ushort* w [[buffer(1)]],
+                  device const float* x [[buffer(2)]], device const float* res [[buffer(3)]],
+                  device float* out [[buffer(4)]], constant ConvP& p [[buffer(5)]],
+                  uint c [[thread_position_in_grid]]) {
+    if (c >= p.C) return;
+    const uint W = p.W;
+    const float input = x[c];
+    float value = 0.0f;
+    for (uint j = 0; j < W; ++j) {
+        const float xv = j < W - 1 ? state[j * p.C + c] : input;
+        value = value + xv * bf(w[c * W + j]);
+    }
+    float result = rbf((value + input) / p.divisor);
+    if (p.has_res) result += res[c];
+    out[c] = p.round_out ? rbf(result) : result;
+    for (uint j = 0; j + 1 < W - 1; ++j) state[j * p.C + c] = state[(j + 1) * p.C + c];
+    state[(W - 2) * p.C + c] = input;
+}
+
+// Dynamic conv (full-attention k/v): weights[h][c][lag] = static[lag][h*hd+c] + dyn[h*W+lag];
+// out = sum_{lag=0..W-1} x_{t-lag} * weight (lag 0 = current input); result bf16((out + input) / divisor).
+struct DConvP { uint C; uint W; uint hd; float divisor; };
+kernel void dconv(device float* state [[buffer(0)]], device const ushort* stat [[buffer(1)]],
+                  device const float* dyn [[buffer(2)]], device const float* x [[buffer(3)]],
+                  device float* out [[buffer(4)]], constant DConvP& p [[buffer(5)]],
+                  uint c [[thread_position_in_grid]]) {
+    if (c >= p.C) return;
+    const uint W = p.W, h = c / p.hd;
+    const float input = x[c];
+    float acc = 0.0f;
+    for (uint lag = 0; lag < W; ++lag) {
+        const float v = lag == 0 ? input : state[(W - 1 - lag) * p.C + c];
+        const float wt = bf(stat[lag * p.C + c]) + dyn[h * W + lag];
+        acc = acc + v * wt;
+    }
+    out[c] = rbf((acc + input) / p.divisor);
+    for (uint j = 0; j + 1 < W - 1; ++j) state[j * p.C + c] = state[(j + 1) * p.C + c];
+    state[(W - 2) * p.C + c] = input;
+}
+
+// ---------------------------------------------------------------------------------------------- head preparation
+// Decode path of inkling2_prepare_attention_heads: q *= q_scale then l2-clip (per head, 128), k l2-clip,
+// v RMSNorm without gamma, r *= rel_scale then l2-clip (per head, 16). tau scales q and r (full attention, long
+// context). Writes q, r into f32 scratch (bf16-valued) and k, v as bf16 into the KV cache slot.
+struct PrepP { uint heads; uint kv; float clip; float rel_clip; float eps; float tau; };
+kernel void prep_heads(device float* q [[buffer(0)]], device const float* k [[buffer(1)]],
+                       device const float* v [[buffer(2)]], device float* r [[buffer(3)]],
+                       device const ushort* qs [[buffer(4)]], device const ushort* rs [[buffer(5)]],
+                       device ushort* kc [[buffer(6)]], device ushort* vc [[buffer(7)]],
+                       constant PrepP& p [[buffer(8)]], uint slot [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    if (slot >= p.heads + 2 * p.kv) {
+        const uint head = slot - p.heads - 2 * p.kv;
+        if (head >= p.heads || lane >= 16) return;
+        float sum = 0.0f, own = 0.0f;
+        for (uint i = 0; i < 16; ++i) {
+            const float xv = r[head * 16 + i] * bf(rs[head * 16 + i]);
+            sum += xv * xv;
+            if (i == lane) own = xv;
+        }
+        const float f = p.rel_clip / (metal::precise::sqrt(sum) + 1e-6f);
+        float o = rbf(own * (f > 1.0f ? 1.0f : f));
+        if (p.tau != 1.0f) o = rbf(o * p.tau);
+        r[head * 16 + lane] = o;   // every lane has read all 16 inputs above (lockstep SIMD group)
+        return;
+    }
+    const bool query = slot < p.heads, value = slot >= p.heads + p.kv;
+    const uint head = query ? slot : slot - p.heads - (value ? p.kv : 0);
+    const uint off = head * 128 + lane * 4;
+    float xs[4], sum = 0.0f;
+    for (uint i = 0; i < 4; ++i) {
+        xs[i] = query ? q[off + i] : (value ? v[off + i] : k[off + i]);
+        if (query) xs[i] *= bf(qs[off + i]);
+        sum += xs[i] * xs[i];
+    }
+    sum = simd_sum(sum);
+    float f;
+    if (value) f = metal::precise::rsqrt(sum / 128.0f + p.eps);
+    else { const float ratio = p.clip / (metal::precise::sqrt(sum) + 1e-6f); f = ratio > 1.0f ? 1.0f : ratio; }
+    for (uint i = 0; i < 4; ++i) {
+        float o = rbf(xs[i] * f);
+        if (query) { if (p.tau != 1.0f) o = rbf(o * p.tau); q[off + i] = o; }
+        else if (value) vc[off + i] = tobf(o);
+        else kc[off + i] = tobf(o);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- attention (decode)
+// One threadgroup (256 threads) per query head. Keys/values bf16 in a ring of `cap` slots: position s lives in
+// slot s % cap. score_s = (scale*q).k_s + bias(dist) with bias = bf16(r . rel_proj[:, dist]) for dist < extent,
+// 0 otherwise (global), keys outside the window excluded; the sink is one more logit with a zero value.
+struct AttP { uint heads; uint kv; uint pos; uint start; uint cap; uint extent; float scale; };
+kernel void attend(device const float* q [[buffer(0)]], device const float* r [[buffer(1)]],
+                   device const ushort* kc [[buffer(2)]], device const ushort* vc [[buffer(3)]],
+                   device const ushort* relp [[buffer(4)]], device const float* sink [[buffer(5)]],
+                   device float* sc [[buffer(6)]], device float* out [[buffer(7)]],
+                   constant AttP& p [[buffer(8)]], uint h [[threadgroup_position_in_grid]],
+                   uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float qs[128];
+    threadgroup float rv[16];
+    threadgroup float red[8];
+    const uint kvh = h / (p.heads / p.kv);
+    const uint n = p.pos - p.start + 1;
+    device float* s = sc + (ulong)h * p.cap;
+    if (t < 128) qs[t] = p.scale * q[h * 128 + t];
+    if (t < 16) rv[t] = r[h * 16 + t];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m = sink[h];
+    for (uint i = t; i < n; i += 256) {
+        const uint pos = p.start + i;
+        device const ushort* kr = kc + ((ulong)(pos % p.cap) * p.kv + kvh) * 128;
+        float d = 0.0f;
+        for (uint j = 0; j < 128; ++j) d += qs[j] * bf(kr[j]);
+        const uint dist = p.pos - pos;
+        if (dist < p.extent) {
+            float acc = 0.0f;
+            for (uint j = 0; j < 16; ++j) acc += rv[j] * bf(relp[j * p.extent + dist]);
+            d += rbf(acc);
+        }
+        s[i] = d;
+        m = max(m, d);
+    }
+    m = simd_max(m);
+    if (lane == 0) red[sg] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = red[0];
+    for (uint i = 1; i < 8; ++i) m = max(m, red[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float z = 0.0f;
+    for (uint i = t; i < n; i += 256) { const float e = metal::precise::exp(s[i] - m); s[i] = e; z += e; }
+    z = simd_sum(z);
+    if (lane == 0) red[sg] = z;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = metal::precise::exp(sink[h] - m);
+    for (uint i = 0; i < 8; ++i) tot += red[i];
+    if (t < 128) {
+        float acc = 0.0f;
+        for (uint i = 0; i < n; ++i) {
+            const uint pos = p.start + i;
+            acc += s[i] * bf(vc[((ulong)(pos % p.cap) * p.kv + kvh) * 128 + t]);
+        }
+        out[h * 128 + t] = rbf(acc / tot);
+    }
+}
+
+// out = bf16(attn * sigmoid(gate)) (gate bf16-valued from qmv8)
+kernel void gate_mul(device const float* a [[buffer(0)]], device const float* g [[buffer(1)]],
+                     device float* out [[buffer(2)]], constant uint& n [[buffer(3)]],
+                     uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    out[i] = rbf(a[i] * (1.0f / (1.0f + metal::precise::exp(-g[i]))));
+}
+
+// ---------------------------------------------------------------------------------------------- MoE
+// Router: scores = sigmoid(x . gate_weight_e) f32; top-k of (score + bias); weights = score / sum * route_scale.
+struct RouteP { uint E; uint D; uint topk; float route_scale; };
+kernel void route(device const float* x [[buffer(0)]], device const ushort* gw [[buffer(1)]],
+                  device const float* bias [[buffer(2)]], device int* idx [[buffer(3)]],
+                  device float* wts [[buffer(4)]], constant RouteP& p [[buffer(5)]],
+                  uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                  uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float score[256];
+    for (uint e = sg; e < p.E; e += 8) {
+        device const ushort* w = gw + (ulong)e * p.D;
+        float acc = 0.0f;
+        for (uint i = lane; i < p.D; i += 32) acc += x[i] * bf(w[i]);
+        acc = simd_sum(acc);
+        if (lane == 0) score[e] = 1.0f / (1.0f + metal::precise::exp(-acc));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        uint chosen[16];
+        float sum = 0.0f;
+        for (uint k = 0; k < p.topk; ++k) {
+            int best = -1; float bv = -INFINITY;
+            for (uint e = 0; e < p.E; ++e) {
+                bool used = false;
+                for (uint j = 0; j < k; ++j) used |= chosen[j] == e;
+                const float v = score[e] + bias[e];
+                if (!used && v > bv) { bv = v; best = int(e); }
+            }
+            chosen[k] = uint(best);
+            sum += score[best];
+        }
+        for (uint k = 0; k < p.topk; ++k) {
+            idx[k] = int(chosen[k]);
+            wts[k] = score[chosen[k]] / (sum + 1e-20f) * p.route_scale;
+        }
+    }
+}
+
+// Expert weight formats: NVFP4 (fmt 1): uint32 [E, N, K/8] (8 E2M1 values, value j at bits 4j), scales u8 E4M3
+// [E, N, K/16], per-expert global scale f32 [E]. Affine 4-bit (fmt 0): uint32 [E, N, K/8], scales/biases bf16
+// [E, N, K/64].
+constant float E2M1[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                           -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+inline float e4m3(uint b) {
+    const uint e = (b >> 3) & 0xf, m = b & 7;
+    const float v = e == 0 ? float(m) * 0.001953125f : as_type<float>(((e + 120u) << 23) | (m << 20));
+    return (b & 0x80) ? -v : v;
+}
+
+inline float dot_expert(uint fmt, device const uint* W, device const uchar* S8, device const ushort* S,
+                        device const ushort* B, ulong row, uint K, device const float* x, uint lane) {
+    const uint words = K / 8;
+    device const uint* w = W + row * words;
+    float acc = 0.0f;
+    if (fmt == 1) {
+        device const uchar* s = S8 + row * (K / 16);
+        for (uint i = lane; i < words; i += 32) {
+            const uint q = w[i];
+            const float sc = e4m3(s[i / 2]);
+            const uint k = i * 8;
+            float part = 0.0f;
+            for (uint j = 0; j < 8; ++j) part += E2M1[(q >> (4 * j)) & 0xf] * x[k + j];
+            acc += sc * part;
+        }
+    } else {
+        device const ushort* s = S + row * (K / 64);
+        device const ushort* b = B + row * (K / 64);
+        for (uint i = lane; i < words; i += 32) {
+            const uint q = w[i];
+            const float sc = bf(s[i / 8]), bi = bf(b[i / 8]);
+            const uint k = i * 8;
+            for (uint j = 0; j < 8; ++j) acc += (sc * float((q >> (4 * j)) & 0xf) + bi) * x[k + j];
+        }
+    }
+    return simd_sum(acc);
+}
+
+// gate/up for the top-k experts and the softcapped SwiGLU:
+// act[k][n] = bf16(tanh(g/gcap)*gcap*sigmoid(g) * tanh(u/ucap)*ucap), g = bf16(dot_gate*gs), u = bf16(dot_up*us).
+struct MoeP { uint N; uint K; uint topk; uint fmt; float gcap; float ucap; };
+kernel void moe_gate_up(device const uint* GW [[buffer(0)]], device const uchar* GS8 [[buffer(1)]],
+                        device const ushort* GS [[buffer(2)]], device const ushort* GB [[buffer(3)]],
+                        device const float* GG [[buffer(4)]],
+                        device const uint* UW [[buffer(5)]], device const uchar* US8 [[buffer(6)]],
+                        device const ushort* US [[buffer(7)]], device const ushort* UB [[buffer(8)]],
+                        device const float* UG [[buffer(9)]],
+                        device const float* x [[buffer(10)]], device const int* idx [[buffer(11)]],
+                        device float* act [[buffer(12)]], constant MoeP& p [[buffer(13)]],
+                        uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    const uint r = tg * 8 + sg;
+    if (r >= p.N * p.topk) return;
+    const uint k = r / p.N, n = r % p.N;
+    const uint e = uint(idx[k]);
+    const ulong row = (ulong)e * p.N + n;
+    float g = dot_expert(p.fmt, GW, GS8, GS, GB, row, p.K, x, lane);
+    float u = dot_expert(p.fmt, UW, US8, US, UB, row, p.K, x, lane);
+    if (lane == 0) {
+        if (p.fmt == 1) { g *= GG[e]; u *= UG[e]; }
+        g = rbf(g); u = rbf(u);
+        const float a = metal::precise::tanh(g / p.gcap) * p.gcap * (1.0f / (1.0f + metal::precise::exp(-g)))
+                      * metal::precise::tanh(u / p.ucap) * p.ucap;
+        act[k * p.N + n] = rbf(a);
+    }
+}
+
+// down projection of every chosen expert and the weighted sum: y[n] = bf16(sum_k bf16(dot_k * ds) * w_k).
+kernel void moe_down(device const uint* DW [[buffer(0)]], device const uchar* DS8 [[buffer(1)]],
+                     device const ushort* DS [[buffer(2)]], device const ushort* DB [[buffer(3)]],
+                     device const float* DG [[buffer(4)]], device const float* act [[buffer(5)]],
+                     device const int* idx [[buffer(6)]], device const float* wts [[buffer(7)]],
+                     device float* y [[buffer(8)]], constant MoeP& p [[buffer(9)]],
+                     uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    const uint n = tg * 8 + sg;
+    if (n >= p.N) return;
+    float sum = 0.0f;
+    for (uint k = 0; k < p.topk; ++k) {
+        const uint e = uint(idx[k]);
+        float d = dot_expert(p.fmt, DW, DS8, DS, DB, (ulong)e * p.N + n, p.K, act + k * p.K, lane);
+        if (p.fmt == 1) d *= DG[e];
+        sum += rbf(d) * wts[k];
+    }
+    if (lane == 0) y[n] = rbf(sum);
+}
+
+// ---------------------------------------------------------------------------------------------- output
+// logits = tanh(l / cap) * cap over [0, V); argmax per threadgroup then a second pass.
+kernel void softcap_argmax1(device const float* l [[buffer(0)]], device float* bv [[buffer(1)]],
+                            device int* bi [[buffer(2)]], constant uint& V [[buffer(3)]],
+                            constant float& cap [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                            uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tv[8];
+    threadgroup int ti[8];
+    float best = -INFINITY; int at = 0;
+    for (uint i = tg * 1024 + t; i < min(V, tg * 1024 + 1024); i += 256) {
+        const float v = metal::precise::tanh(l[i] / cap) * cap;
+        if (v > best) { best = v; at = int(i); }
+    }
+    for (uint o = 16; o > 0; o /= 2) {
+        const float ov = simd_shuffle_down(best, o); const int oi = simd_shuffle_down(at, o);
+        if (ov > best || (ov == best && oi < at)) { best = ov; at = oi; }
+    }
+    if (lane == 0) { tv[sg] = best; ti[sg] = at; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        float b = tv[0]; int a = ti[0];
+        for (uint i = 1; i < 8; ++i) if (tv[i] > b || (tv[i] == b && ti[i] < a)) { b = tv[i]; a = ti[i]; }
+        bv[tg] = b; bi[tg] = a;
+    }
+}
+
+// copy n floats
+kernel void copyv(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],
+                  constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) dst[i] = src[i];
+}
