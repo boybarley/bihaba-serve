@@ -81,6 +81,9 @@ def main() -> int:
     nama = a[a.index("--prompt") + 1] if "--prompt" in a else "prosa"
     n = int(a[a.index("--n") + 1]) if "--n" in a else 64
     dalam = int(a[a.index("--dalam") + 1]) if "--dalam" in a else None
+    # --awalan N: nilai juga posisi < N saja, yaitu posisi sebelum pilihan expert pertama yang seri. Posisi sesudahnya
+    # ikut berubah lewat attention kausal, jadi tidak bisa membedakan kernel salah dari seri yang diwariskan.
+    awalan = int(a[a.index("--awalan") + 1]) if "--awalan" in a else None
     acuan_dir = Path.home() / "bihaba-acuan" / "inkling" / model.name
     acuan = json.loads((acuan_dir / "acuan.json").read_text())
     ids = acuan["prompt"][nama]["input_ids"]
@@ -107,17 +110,27 @@ def main() -> int:
         eng = np.fromfile(dump, np.float32).reshape(T, nv, D).transpose(1, 0, 2)
         print(f"▸ keadaan per kunjungan ({T} posisi): kosinus minimum per kunjungan, selisih relatif maks")
         first_bad = None
+        aw_min, aw_v = 1.0, -1
         for v in range(nv):
             e, rf = eng[v].astype(np.float64), ref[v].astype(np.float64)
             cos = (e * rf).sum(-1) / (np.linalg.norm(e, axis=-1) * np.linalg.norm(rf, axis=-1) + 1e-30)
             rel = np.abs(e - rf).max(-1) / (np.abs(rf).max(-1) + 1e-30)
             worst = int(cos.argmin())
+            if awalan:
+                c = float(cos[:awalan].min())
+                if c < aw_min:
+                    aw_min, aw_v = c, v
             tanda = "" if cos.min() > 0.999 else "  <-- menyimpang"
             if tanda and first_bad is None:
                 first_bad = v
             if v < 8 or v % 6 == 0 or v == nv - 1 or tanda:
                 print(f"  kunjungan {v:2d}: kos min {cos.min():.6f} (posisi {worst}), rel maks {rel.max():.3g}{tanda}")
-        if first_bad is not None:
+        if awalan:
+            # ambang ditetapkan sebelum diukur: >= 0.9999 lulus, < 0.999 kernel salah, di antaranya ragu
+            hasil = "lulus" if aw_min >= 0.9999 else ("SALAH" if aw_min < 0.999 else "RAGU")
+            print(f"▸ posisi 0-{awalan - 1}, semua {nv} kunjungan: kos min {aw_min:.6f} (kunjungan {aw_v}) -> {hasil}")
+            ok = aw_min >= 0.9999
+        elif first_bad is not None:
             print(f"✗ menyimpang pertama di kunjungan {first_bad}")
             ok = False
     else:
