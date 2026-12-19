@@ -267,6 +267,8 @@ class EngineDaemon:
             raise RuntimeError(f"Engine `{bin_path.name}` failed to start: {ready_line!r}")
 
         meta = json.loads(ready_line)
+        if meta.get("vision") and model_info.engine == "kisi":   # .kisi4 with its vision tower: the engine says so
+            model_info.vision = True
         tdir = meta.get("model_dir") or str(model_info.path)
         self.tok = ResilientTokenizer(tdir, template=model_info.template)
         self.model_name = model_info.name

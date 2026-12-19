@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **Image input from a `.kisi4`.** `bihaba-kisi` loads the vision tower (`visual.*`, kept by `kisi-convert --visi bawa`) from the file, with `config.json` and `preprocessor_config.json` from its embedded files, and tells the server it accepts images. A tensor stored flat (more than 4 dimensions) gets its source shape from the provenance card. `scripts/cek_kisi_vision.py` checks that an image gives the same tokens from the `.kisi4` as from its MLX folder.
 - **27B models from a KISI file.** The KISI reader follows kisi-format 4.3.4: in a file read as minor 3, `heads` need not divide `dim` (rule H06, section 12), so Qwen3.5-27B and its fine-tunes (`dim` 5120, 24 heads of 256) load from a `.kisi4`. Minor 0–2 keep the 4.2 rule; conformance kit 4 (99 vectors) and kit 3 pass. Qwen3.8-27B 4-bit, written by kisi-convert 0.4.1: tokens identical to the MLX folder in 9/9 runs, decode +1.0 %.
 - CI: the runner installs `jinja2`, so the two chat template tests run there too (all 146 offline tests pass); `actions/checkout` v5.
 

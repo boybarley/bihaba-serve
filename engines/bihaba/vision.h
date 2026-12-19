@@ -171,6 +171,10 @@ struct VisionTower {
     std::unordered_map<std::string, int> shard_of;
     NSDictionary* wmap = nil;
     std::string dir, pfx;
+    // Bihaba engine: the vision tower from a .kisi4 (tensors visual.*, source bytes, layer −1). A tensor with more
+    // than 4 dimensions is stored flat [d0, rest]; its source shape is in the provenance card ("visi" → "reshaped").
+    const kisi::File* kfile = nullptr;
+    std::unordered_map<std::string, std::vector<int64_t>> kshape;
 
     ~VisionTower() { for (auto& s : shards) if (s.map) munmap(s.map, s.len); }
 
@@ -208,10 +212,33 @@ struct VisionTower {
         shard_of[fn] = int(shards.size()) - 1;
         return int(shards.size()) - 1;
     }
-    bool has(const std::string& k) const { return wmap[[NSString stringWithUTF8String:k.c_str()]] != nil; }
+    bool has(const std::string& k) const {
+        if (kfile) return kfile->find(k) != nullptr;
+        return wmap[[NSString stringWithUTF8String:k.c_str()]] != nil;
+    }
+
+    bool read_f32_kisi(const std::string& key, std::vector<float>& out, std::vector<int64_t>& shape) {
+        const std::string nm = pfx + key;
+        const kisi::Tensor* t = kfile->find(nm);
+        if (!t) { err = "tensor tidak ada: " + nm; return false; }
+        shape.clear();
+        auto it = kshape.find(nm);
+        if (it != kshape.end()) shape = it->second;
+        else for (uint32_t i = 0; i < t->ndim; ++i) shape.push_back(int64_t(t->shape[i]));
+        size_t n = 1; for (int64_t d : shape) n *= size_t(d);
+        if (n != size_t(t->numel())) { err = nm + ": bentuk di kartu asal-usul tidak cocok dengan tensor"; return false; }
+        out.resize(n);
+        const uint8_t* p = t->data;
+        if (t->dtype == kisi::BF16)     { const uint16_t* q = (const uint16_t*)p; for (size_t i = 0; i < n; ++i) out[i] = bf16_to_f32(q[i]); }
+        else if (t->dtype == kisi::F16) { const uint16_t* q = (const uint16_t*)p; for (size_t i = 0; i < n; ++i) out[i] = f16_bits_to_f32(q[i]); }
+        else if (t->dtype == kisi::F32) { memcpy(out.data(), p, n * 4); }
+        else { err = std::string("dtype ") + kisi::dtype_name(t->dtype) + " belum didukung untuk " + nm; return false; }
+        return true;
+    }
 
     // Baca tensor apa pun (BF16/F16/F32) sebagai float; shape dikembalikan.
     bool read_f32(const std::string& key, std::vector<float>& out, std::vector<int64_t>& shape) {
+        if (kfile) return read_f32_kisi(key, out, shape);
         NSString* nk = [NSString stringWithUTF8String:(pfx + key).c_str()];
         NSString* fn = wmap[nk];
         if (!fn) { err = "tensor tidak ada: " + pfx + key; return false; }
@@ -243,9 +270,10 @@ struct VisionTower {
         return half_buf(v);
     }
 
-    bool load(const std::string& model_dir, id<MTLDevice> d) {
+    // kf != nullptr: weights from that .kisi4; model_dir is then the folder of its embedded files (config.json).
+    bool load(const std::string& model_dir, id<MTLDevice> d, const kisi::File* kf = nullptr) {
         auto t0 = std::chrono::high_resolution_clock::now();
-        dev = d; dir = model_dir;
+        dev = d; dir = model_dir; kfile = kf;
         queue = [dev newCommandQueue];
         @autoreleasepool {
             NSData* cd = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(dir + "/config.json").c_str()]];
@@ -263,9 +291,22 @@ struct VisionTower {
             if (NSArray* ds = vc[@"deepstack_visual_indexes"]) if (ds.count > 0) { err = "deepstack belum didukung"; return false; }
             if (hd % 2 != 0) { err = "head_dim ganjil"; return false; }
 
-            NSData* id_ = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(dir + "/model.safetensors.index.json").c_str()]];
+            NSData* id_ = kfile ? nil : [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(dir + "/model.safetensors.index.json").c_str()]];
             NSDictionary* idx = id_ ? [NSJSONSerialization JSONObjectWithData:id_ options:0 error:nil] : nil;
-            if (idx) wmap = idx[@"weight_map"];
+            if (kfile) {
+                const std::string& pj = kfile->provenance_json();
+                kisi::JVal card;
+                kisi::JParser jp(reinterpret_cast<const uint8_t*>(pj.data()), pj.size());
+                if (!pj.empty() && jp.parse(card) && card.t == kisi::JVal::OBJ)
+                    if (const kisi::JVal* vi = card.get("visi"); vi && vi->t == kisi::JVal::OBJ)
+                        if (const kisi::JVal* rs = vi->get("reshaped"); rs && rs->t == kisi::JVal::OBJ)
+                            for (const auto& kv : rs->o) {
+                                if (kv.second.t != kisi::JVal::ARR) continue;
+                                std::vector<int64_t> sh;
+                                for (const kisi::JVal& x : kv.second.a) if (x.t == kisi::JVal::INT && x.i > 0) sh.push_back(x.i);
+                                if (sh.size() == kv.second.a.size()) kshape[kv.first] = sh;
+                            }
+            } else if (idx) wmap = idx[@"weight_map"];
             else {
                 if (open_shard("model.safetensors") < 0) return false;
                 NSMutableDictionary* m = [NSMutableDictionary new];

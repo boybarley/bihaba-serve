@@ -5482,13 +5482,18 @@ int main(int argc, char** argv) {
         for (int i = 2; i + 2 < argc; ++i) if (strcmp(argv[i], "--vision-gen") == 0) {
             const int ngen = (i + 3 < argc && argv[i + 3][0] != '-') ? atoi(argv[i + 3]) : 48;
             std::string err;
+            std::string vis_dir = model_path;
+            if (eng.kisi_mode) {   // .kisi4: configs from its embedded files
+                std::string why; vis_dir = eng.kisi_files_dir(why);
+                if (vis_dir.empty()) { fprintf(stderr, "vision: berkas tertanam .kisi4 tidak bisa dipakai: %s\n", why.c_str()); return 1; }
+            }
             VisionTower vt;
-            if (!vt.load(model_path, eng.dev)) { fprintf(stderr, "vision: %s\n", vt.err.c_str()); return 1; }
+            if (!vt.load(vis_dir, eng.dev, eng.kisi_mode ? eng.kf.get() : nullptr)) { fprintf(stderr, "vision: %s\n", vt.err.c_str()); return 1; }
             double gms = 0.0;
             std::vector<int32_t> ids;
             if (FILE* f = fopen(argv[i + 2], "r")) { int v; while (fscanf(f, "%d", &v) == 1) ids.push_back(v); fclose(f); }
             int img_tok = 248056;
-            if (NSData* cd = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(model_path + "/config.json").c_str()]]) {
+            if (NSData* cd = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(vis_dir + "/config.json").c_str()]]) {
                 NSDictionary* cj = [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil];
                 if (cj[@"image_token_id"]) img_tok = [cj[@"image_token_id"] intValue];
             }
@@ -5497,7 +5502,7 @@ int main(int argc, char** argv) {
                 ids.swap(c);
             }
             g_vis_cache.clear(); g_vis_cache_order.clear();
-            if (!vis_prepare(eng, vt, model_path, ids, {std::string(argv[i + 1])}, img_tok, err, &gms)) {
+            if (!vis_prepare(eng, vt, vis_dir, ids, {std::string(argv[i + 1])}, img_tok, err, &gms)) {
                 fprintf(stderr, "vision: %s\n", err.c_str()); return 1;
             }
             const int start = eng.vis.spans[0].start, count = eng.vis.spans[0].count;
@@ -5960,8 +5965,11 @@ int main(int argc, char** argv) {
             }
             const int kisi_states = eng.kisi_states_register();
             (void)kisi_states;
-            printf("{\"ready\":true,\"cancel\":true,\"yield\":true,\"lockstep\":true,\"version\":\"v15\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":%d,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d}\n",
-                   eng.arch_name.c_str(), eng.model_dir.c_str(), eng.top_k, max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk);
+            // .kisi4 with a vision tower (visual.*, kept by kisi-convert --visi bawa): images are accepted
+            const bool kisi_vision = eng.kisi_mode && eng.kf && eng.kf->find("visual.patch_embed.proj.weight") != nullptr;
+            printf("{\"ready\":true,\"cancel\":true,\"yield\":true,\"lockstep\":true,\"version\":\"v15\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":%d,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d%s}\n",
+                   eng.arch_name.c_str(), eng.model_dir.c_str(), eng.top_k, max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk,
+                   kisi_vision ? ",\"vision\":true" : "");
             fflush(stdout);
             std::string line;
             // vision (dimuat saat gambar pertama datang); vis_tainted = state engine berisi gambar → permintaan berikut
@@ -5969,7 +5977,9 @@ int main(int argc, char** argv) {
             std::unique_ptr<VisionTower> vtower;
             bool vis_tainted = false;
             int img_tok = 248056;
-            if (NSData* cd = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(model_path + "/config.json").c_str()]]) {
+            // .kisi4: config.json and preprocessor_config.json come from the folder of its embedded files
+            const std::string vis_dir = eng.kisi_mode ? eng.model_dir : model_path;
+            if (NSData* cd = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(vis_dir + "/config.json").c_str()]]) {
                 NSDictionary* cj = [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil];
                 if (cj[@"image_token_id"]) img_tok = [cj[@"image_token_id"] intValue];
             }
@@ -6045,12 +6055,12 @@ int main(int argc, char** argv) {
                     std::string verr;
                     if (!vtower) {
                         vtower = std::make_unique<VisionTower>();
-                        if (!vtower->load(model_path, eng.dev)) { verr = vtower->err; vtower.reset(); }
+                        if (!vtower->load(vis_dir, eng.dev, eng.kisi_mode ? eng.kf.get() : nullptr)) { verr = vtower->err; vtower.reset(); }
                     }
                     std::vector<std::string> paths;
                     for (NSString* pth in imgs) if ([pth isKindOfClass:[NSString class]]) paths.push_back([pth UTF8String]);
                     const Qwen35Engine::VisCtx prev = eng.vis;
-                    if (verr.empty() && vtower) vis_prepare(eng, *vtower, model_path, pids, paths, img_tok, verr, &vit_ms);
+                    if (verr.empty() && vtower) vis_prepare(eng, *vtower, vis_dir, pids, paths, img_tok, verr, &vit_ms);
                     // State boleh dipakai ulang hanya bila semua gambar di state lama identik (path = hash isi) di posisi sama
                     // → giliran lanjutan percakapan bergambar tidak mem-prefill ulang seluruh riwayat.
                     vis_compat = verr.empty() && vis_tainted && prev.active && prev.spans.size() <= eng.vis.spans.size();
