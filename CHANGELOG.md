@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## v1.9.7
+Image input and 27B models from a single KISI file. Every number below was measured on an Apple M1 Max (64 GB); all classes of `scripts/uji_semua.py` pass with answers identical to the baseline, and `scripts/cek_fork_bihaba.py` shows the Bihaba engine identical to qwen35.
+
+| Measured on Apple M1 Max (64 GB) | Result |
+|---|---|
+| Image + prompt, `.kisi4` vs its MLX folder, 48 tokens: Qwen3.8-27B (default settings) | **48/48 identical**, ViT 185 vs 179 ms |
+| Same for Qwen4-35B-A3B (same kernels on both paths) | **48/48 identical**, ViT 183 vs 183 ms |
+| Text, Qwen3.8-27B `.kisi4` vs its MLX folder, 3 prompts × 3 modes | **9/9 identical**, decode 19.3 vs 19.1 tok/s |
+
 - **Image input from a `.kisi4`.** `bihaba-kisi` loads the vision tower (`visual.*`, kept by `kisi-convert --visi bawa`) from the file, with `config.json` and `preprocessor_config.json` from its embedded files, and tells the server it accepts images. A tensor stored flat (more than 4 dimensions) gets its source shape from the provenance card. `scripts/cek_kisi_vision.py` checks that an image gives the same tokens from the `.kisi4` as from its MLX folder.
 - **27B models from a KISI file.** The KISI reader follows kisi-format 4.3.4: in a file read as minor 3, `heads` need not divide `dim` (rule H06, section 12), so Qwen3.5-27B and its fine-tunes (`dim` 5120, 24 heads of 256) load from a `.kisi4`. Minor 0–2 keep the 4.2 rule; conformance kit 4 (99 vectors) and kit 3 pass. Qwen3.8-27B 4-bit, written by kisi-convert 0.4.1: tokens identical to the MLX folder in 9/9 runs, decode +1.0 %.
 - CI: the runner installs `jinja2`, so the two chat template tests run there too (all 146 offline tests pass); `actions/checkout` v5.

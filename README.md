@@ -475,6 +475,9 @@ Apache License 2.0.
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.9.7:** image input and 27B models from a single KISI file.
+  - `bihaba-kisi` runs the vision tower stored in a `.kisi4`; an image gives the same tokens as from the MLX folder (Qwen3.8-27B and Qwen4-35B-A3B, 48/48).
+  - The KISI reader follows kisi-format 4.3.4, so Qwen3.5-27B and its fine-tunes load from a `.kisi4`.
 - **v1.9.6:** Qwen4 MoE from a single KISI file.
   - `bihaba-kisi` reads profile family 3 as frozen by kisi-format 4.3.3; kisi-convert 0.4.0 writes the file from the MLX checkpoint, vision included.
   - Qwen4-35B-A3B: tokens identical to the MLX folder (9/9 with the same kernels), decode −0.5 %, cold load +0 %, 0 tensors copied at load against 5 for the folder.
