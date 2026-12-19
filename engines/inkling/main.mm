@@ -35,6 +35,7 @@ struct PrepP { uint32_t heads, kv; float clip, rel_clip, eps, tau; };
 struct AttP { uint32_t heads, kv, pos, start, cap, extent; float scale; };
 struct RouteP { uint32_t E, D, topk; float route_scale; };
 struct MoeP { uint32_t N, K, topk, fmt; float gcap, ucap; };
+struct Ctl3P { uint32_t D, rank; float eps; uint32_t xo0, xo1, xo2; };
 
 static void die(const std::string& m) { fprintf(stderr, "bihaba-inkling: %s\n", m.c_str()); exit(1); }
 
@@ -283,7 +284,7 @@ static void init(Engine& e, const std::string& dir) {
     e.ao = fbuf(e, e.H * e.HD); e.ag = fbuf(e, e.H * e.HD); e.attn = fbuf(e, D); e.resid = fbuf(e, D);
     e.hidden = fbuf(e, D); e.hidden2 = fbuf(e, D); e.hn = fbuf(e, D); e.mo = fbuf(e, D); e.xnew = fbuf(e, D);
     e.msgs = fbuf(e, 4 * D); e.ctlo = fbuf(e, D);
-    e.pair = fbuf(e, 2 * D); e.hid = fbuf(e, 128); e.score = fbuf(e, 256); e.sw = fbuf(e, 64);
+    e.pair = fbuf(e, 6 * D); e.hid = fbuf(e, 3 * 128); e.score = fbuf(e, 256); e.sw = fbuf(e, 64);
     e.idx = fbuf(e, 16); e.wts = fbuf(e, 16); e.act = fbuf(e, e.TOPK * e.FF);
     e.sc = fbuf(e, (size_t)e.H * e.max_seq); e.logits = fbuf(e, e.V);
     e.amv = fbuf(e, (e.V + 1023) / 1024); e.ami = fbuf(e, (e.V + 1023) / 1024);
@@ -317,8 +318,8 @@ struct Enc {
         pipe("copyv"); buf(src, 0, so * 4); buf(dst, 1, dof * 4); bytes(n, 2); threads(n);
     }
     void qmv(const Lin& l, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, size_t yo, bool round) {
-        pipe(l.K % 64 == 0 ? "qmv8v" : "qmv8"); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, xo * 4); buf(y, 4, yo * 4);
-        QmvP p{l.N, l.K, round ? 1u : 0u, 1.0f}; bytes(p, 5); tgs((l.N + 7) / 8, 256);
+        pipe("qmv8r4"); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, xo * 4); buf(y, 4, yo * 4);
+        QmvP p{l.N, l.K, round ? 1u : 0u, 1.0f}; bytes(p, 5); tgs((l.N + 31) / 32, 256);
     }
     void mv(id<MTLBuffer> w, uint32_t N, uint32_t K, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, bool round) {
         pipe("mv_bf16"); buf(w, 0); buf(x, 1, xo * 4); buf(y, 2);
@@ -332,8 +333,7 @@ struct Enc {
     void residual(id<MTLBuffer> states, uint32_t R, id<MTLBuffer> query, size_t qo, uint32_t Q, id<MTLBuffer> out,
                   bool normalize) {
         ResP p{e.D, R, Q, normalize ? 1u : 0u};
-        pipe("ares_score"); buf(states, 0); buf(query, 1, qo * 4); buf(e.sw, 2); bytes(p, 3); tgs(R, 256);
-        pipe("ares_sum"); buf(states, 0); buf(e.sw, 1); buf(out, 2); bytes(p, 3); threads(Q * e.D);
+        pipe("ares1"); buf(states, 0); buf(query, 1, qo * 4); buf(out, 2); bytes(p, 3); tgs(1, 256);
     }
     void controller(id<MTLBuffer> x, size_t xo, id<MTLBuffer> m, size_t mo, id<MTLBuffer> __strong const* w, id<MTLBuffer> out,
                     size_t oo) {
@@ -342,6 +342,16 @@ struct Enc {
         pipe("ctl_down4"); buf(e.pair, 0); buf(w[0], 1); buf(e.hid, 2); bytes(p, 3); tgs((e.rank + 1) / 2, 256);
         pipe("ctl_out_sg"); buf(x, 0, xo * 4); buf(m, 1, mo * 4); buf(e.hid, 2); buf(w[1], 3); buf(w[2], 4);
         buf(out, 5, oo * 4); bytes(p, 6); tgs((e.D + 7) / 8, 256);
+    }
+    // attn, k, v controllers at once: x rows at xo[c] (floats) of x, messages rows 0..2 of m, out rows 0..2
+    void controller3(id<MTLBuffer> x, const size_t* xo, id<MTLBuffer> m, Layer& l, id<MTLBuffer> out) {
+        Ctl3P p{e.D, e.rank, e.eps, (uint32_t)xo[0], (uint32_t)xo[1], (uint32_t)xo[2]};
+        pipe("ctl_pair3"); buf(x, 0); buf(m, 1); buf(e.pair, 2); bytes(p, 3); tgs(3, 256);
+        pipe("ctl_down3"); buf(e.pair, 0); buf(l.ctl[0][0], 1); buf(l.ctl[1][0], 2); buf(l.ctl[2][0], 3); buf(e.hid, 4);
+        bytes(p, 5); tgs(3 * ((e.rank + 1) / 2), 256);
+        pipe("ctl_out3"); buf(x, 0); buf(m, 1); buf(e.hid, 2);
+        buf(l.ctl[0][1], 3); buf(l.ctl[1][1], 4); buf(l.ctl[2][1], 5); buf(l.ctl[0][2], 6); buf(l.ctl[1][2], 7);
+        buf(l.ctl[2][2], 8); buf(out, 9); bytes(p, 10); tgs(3 * ((e.D + 7) / 8), 256);
     }
     void sconv(id<MTLBuffer> st, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> res, id<MTLBuffer> out, uint32_t C,
                bool round) {
@@ -395,7 +405,7 @@ static void forward(Engine& e, int token, uint32_t pos, bool dump) {
             id<MTLBuffer> pb = e.mixed;
             const bool three = msg || !l.sliding;
             if (msg) {
-                for (int j = 0; j < 3; ++j) E.controller(e.mixed, src[j], e.msgs, (size_t)j * D, l.ctl[j], e.parts, (size_t)j * D);
+                E.controller3(e.mixed, src, e.msgs, l, e.parts);
                 pb = e.parts;
                 for (int j = 0; j < 3; ++j) src[j] = (size_t)j * D;
             }
@@ -450,13 +460,13 @@ static void forward(Engine& e, int token, uint32_t pos, bool dump) {
             E.pipe("route_topk"); E.buf(e.score, 0); E.buf(l.gate_bias, 1); E.buf(e.idx, 2); E.buf(e.wts, 3);
             E.bytes(rp, 4); E.tgs(1, 256);
             MoeP mp{e.FF, D, e.TOPK, l.eg.fmt, e.gcap, e.ucap};
-            E.pipe("moe_gate_up_v");
+            E.pipe("moe_gate_up2");
             E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
             E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
             E.buf(e.hn, 10); E.buf(e.idx, 11); E.buf(e.act, 12); E.bytes(mp, 13);
             E.tgs((e.FF * e.TOPK + 7) / 8, 256);
             MoeP dp{D, e.FF, e.TOPK, l.ed.fmt, e.gcap, e.ucap};
-            E.pipe("moe_down_v");
+            E.pipe("moe_down2");
             E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
             E.buf(e.act, 5); E.buf(e.idx, 6); E.buf(e.wts, 7); E.buf(e.mo, 8); E.bytes(dp, 9);
             E.tgs((D + 7) / 8, 256);
