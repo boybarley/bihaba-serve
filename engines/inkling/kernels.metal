@@ -5,6 +5,7 @@
 // a value that MLX holds as bfloat16 is rounded here with rbf() at the same place, and accumulations are f32.
 // Activations live in f32 device buffers; "bf16-valued" means the float holds an exactly representable bf16.
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // ---------------------------------------------------------------------------------------------- bf16 helpers
@@ -1614,4 +1615,222 @@ kernel void moe_downb(device const uint* DW [[buffer(0)]], device const uchar* D
         sum += rbf(d) * wts[k];
     }
     if (lane == 0) y_[(ulong)tok * p.N + n] = rbf(sum);
+}
+
+// ---------------------------------------------------------------------------------------------- prefill (2)
+// MoE grouped by expert: assignments a = t * topk + k sorted by expert (list, off[E + 1]); each expert reads its
+// weights once per 8 of its tokens. Per-token sums keep the order of moe_gate_up3 / moe_down2 exactly.
+struct GrpP { uint E; uint T; uint topk; };
+kernel void moe_group(device const int* idx [[buffer(0)]], device int* off [[buffer(1)]], device int* list [[buffer(2)]],
+                      constant GrpP& p [[buffer(3)]], uint t [[thread_position_in_grid]]) {
+    if (t != 0) return;
+    for (uint e = 0; e <= p.E; ++e) off[e] = 0;
+    for (uint a = 0; a < p.T * p.topk; ++a) off[idx[(a / p.topk) * 16 + a % p.topk] + 1] += 1;
+    for (uint e = 0; e < p.E; ++e) off[e + 1] += off[e];
+    // cursor per expert in a scratch row after the list
+    device int* cur = list + p.T * p.topk;
+    for (uint e = 0; e < p.E; ++e) cur[e] = off[e];
+    for (uint a = 0; a < p.T * p.topk; ++a) {
+        const int e = idx[(a / p.topk) * 16 + a % p.topk];
+        list[cur[e]++] = int(a);
+    }
+}
+kernel void moe_gate_upg(device const uint* GW [[buffer(0)]], device const uchar* GS8 [[buffer(1)]],
+                         device const ushort* GS [[buffer(2)]], device const ushort* GB [[buffer(3)]],
+                         device const float* GG [[buffer(4)]],
+                         device const uint* UW [[buffer(5)]], device const uchar* US8 [[buffer(6)]],
+                         device const ushort* US [[buffer(7)]], device const ushort* UB [[buffer(8)]],
+                         device const float* UG [[buffer(9)]],
+                         device const float* X [[buffer(10)]], device const int* off [[buffer(11)]],
+                         device const int* list [[buffer(12)]], device float* act [[buffer(13)]],
+                         constant MoeP& p [[buffer(14)]], uint2 tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint n = tg.x * 8 + sg, e = tg.y;
+    const int a0 = off[e], cnt = off[e + 1] - a0;
+    if (cnt == 0 || n >= p.N) return;
+    const ulong row = (ulong)e * p.N + n;
+    const uint words = p.K / 8;
+    device const uint* gw = GW + row * words;
+    device const uint* uw = UW + row * words;
+    for (int c0 = 0; c0 < cnt; c0 += 8) {
+        const uint nt = min(8u, uint(cnt - c0));
+        uint as[8];
+        for (uint j = 0; j < 8; ++j) as[j] = j < nt ? uint(list[a0 + c0 + j]) : 0u;
+        float ga[8] = {0, 0, 0, 0, 0, 0, 0, 0}, ua[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (p.fmt == 1) {
+            device const uchar* gs = GS8 + row * (p.K / 16);
+            device const uchar* us = US8 + row * (p.K / 16);
+            for (uint i = lane; i < words; i += 32) {
+                const uint g = gw[i], u = uw[i];
+                const float gsc = e4m3(gs[i / 2]) * 16384.0f, usc = e4m3(us[i / 2]) * 16384.0f;
+                float fg[8], fu[8];
+                for (uint j = 0; j < 8; ++j) { fg[j] = fp4s(g >> (4 * j)); fu[j] = fp4s(u >> (4 * j)); }
+                for (uint j = 0; j < 8; ++j) {
+                    if (j >= nt) break;
+                    device const float* x = X + (ulong)(as[j] / p.topk) * p.K + i * 8;
+                    const float4 x0 = *(device const float4*)x, x1 = *(device const float4*)(x + 4);
+                    const float gp = fg[0] * x0.x + fg[1] * x0.y + fg[2] * x0.z + fg[3] * x0.w
+                                   + fg[4] * x1.x + fg[5] * x1.y + fg[6] * x1.z + fg[7] * x1.w;
+                    const float up = fu[0] * x0.x + fu[1] * x0.y + fu[2] * x0.z + fu[3] * x0.w
+                                   + fu[4] * x1.x + fu[5] * x1.y + fu[6] * x1.z + fu[7] * x1.w;
+                    ga[j] += gsc * gp;
+                    ua[j] += usc * up;
+                }
+            }
+        } else {
+            device const ushort* gs = GS + row * (p.K / 64); device const ushort* gb = GB + row * (p.K / 64);
+            device const ushort* us = US + row * (p.K / 64); device const ushort* ub = UB + row * (p.K / 64);
+            for (uint i = lane; i < words; i += 32) {
+                const uint g = gw[i], u = uw[i];
+                const float gsc = bf(gs[i / 8]), gbi = bf(gb[i / 8]), usc = bf(us[i / 8]), ubi = bf(ub[i / 8]);
+                float wg[8], wu[8];
+                for (uint j = 0; j < 8; ++j) {
+                    wg[j] = gsc * float((g >> (4 * j)) & 0xf) + gbi;
+                    wu[j] = usc * float((u >> (4 * j)) & 0xf) + ubi;
+                }
+                for (uint j = 0; j < 8; ++j) {
+                    if (j >= nt) break;
+                    device const float* x = X + (ulong)(as[j] / p.topk) * p.K + i * 8;
+                    for (uint q = 0; q < 8; ++q) { ga[j] += wg[q] * x[q]; ua[j] += wu[q] * x[q]; }
+                }
+            }
+        }
+        for (uint j = 0; j < 8; ++j) {
+            if (j >= nt) break;
+            float g = simd_sum(ga[j]), u = simd_sum(ua[j]);
+            if (lane == 0) {
+                if (p.fmt == 1) { g *= GG[e]; u *= UG[e]; }
+                g = rbf(g); u = rbf(u);
+                const float a = metal::precise::tanh(g / p.gcap) * p.gcap * (1.0f / (1.0f + metal::precise::exp(-g)))
+                              * metal::precise::tanh(u / p.ucap) * p.ucap;
+                act[(ulong)as[j] * p.N + n] = rbf(a);
+            }
+        }
+    }
+}
+// down per expert: dk[a][n] = bf16(dot) * w (one per assignment); moe_sumk adds the k of each token in order
+kernel void moe_downg(device const uint* DW [[buffer(0)]], device const uchar* DS8 [[buffer(1)]],
+                      device const ushort* DS [[buffer(2)]], device const ushort* DB [[buffer(3)]],
+                      device const float* DG [[buffer(4)]], device const float* act [[buffer(5)]],
+                      device const int* off [[buffer(6)]], device const int* list [[buffer(7)]],
+                      device const float* wts [[buffer(8)]], device float* dk [[buffer(9)]],
+                      constant MoeP& p [[buffer(10)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint n = tg.x * 8 + sg, e = tg.y;
+    const int a0 = off[e], cnt = off[e + 1] - a0;
+    if (cnt == 0 || n >= p.N) return;
+    const ulong row = (ulong)e * p.N + n;
+    const uint words = p.K / 8;
+    device const uint* w = DW + row * words;
+    for (int c0 = 0; c0 < cnt; c0 += 8) {
+        const uint nt = min(8u, uint(cnt - c0));
+        uint as[8];
+        for (uint j = 0; j < 8; ++j) as[j] = j < nt ? uint(list[a0 + c0 + j]) : 0u;
+        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (p.fmt == 1) {
+            device const uchar* s = DS8 + row * (p.K / 16);
+            for (uint i = lane; i < words; i += 32) {
+                const uint q = w[i];
+                const float sc = e4m3(s[i / 2]) * 16384.0f;
+                float f[8];
+                for (uint j = 0; j < 8; ++j) f[j] = fp4s(q >> (4 * j));
+                for (uint j = 0; j < 8; ++j) {
+                    if (j >= nt) break;
+                    device const float* x = act + (ulong)as[j] * p.K + i * 8;
+                    const float4 x0 = *(device const float4*)x, x1 = *(device const float4*)(x + 4);
+                    const float part = f[0] * x0.x + f[1] * x0.y + f[2] * x0.z + f[3] * x0.w
+                                     + f[4] * x1.x + f[5] * x1.y + f[6] * x1.z + f[7] * x1.w;
+                    acc[j] += sc * part;
+                }
+            }
+        } else {
+            device const ushort* s = DS + row * (p.K / 64);
+            device const ushort* b = DB + row * (p.K / 64);
+            for (uint i = lane; i < words; i += 32) {
+                const uint q = w[i];
+                const float sc = bf(s[i / 8]), bi = bf(b[i / 8]);
+                float wv[8];
+                for (uint j = 0; j < 8; ++j) wv[j] = sc * float((q >> (4 * j)) & 0xf) + bi;
+                for (uint j = 0; j < 8; ++j) {
+                    if (j >= nt) break;
+                    device const float* x = act + (ulong)as[j] * p.K + i * 8;
+                    const float4 x0 = *(device const float4*)x, x1 = *(device const float4*)(x + 4);
+                    acc[j] += wv[0] * x0.x + wv[1] * x0.y + wv[2] * x0.z + wv[3] * x0.w
+                            + wv[4] * x1.x + wv[5] * x1.y + wv[6] * x1.z + wv[7] * x1.w;
+                }
+            }
+        }
+        for (uint j = 0; j < 8; ++j) {
+            if (j >= nt) break;
+            float d = simd_sum(acc[j]);
+            if (lane == 0) {
+                if (p.fmt == 1) d *= DG[e];
+                const uint t = as[j] / p.topk, k = as[j] % p.topk;
+                dk[(ulong)as[j] * p.N + n] = rbf(d) * wts[t * 16 + k];
+            }
+        }
+    }
+}
+struct SumKP { uint N; uint topk; uint T; };
+kernel void moe_sumk(device const float* dk [[buffer(0)]], device float* y [[buffer(1)]],
+                     constant SumKP& p [[buffer(2)]], uint gi [[thread_position_in_grid]]) {
+    if (gi >= p.N * p.T) return;
+    const uint t = gi / p.N, n = gi % p.N;
+    float sum = 0.0f;
+    for (uint k = 0; k < p.topk; ++k) sum += dk[((ulong)t * p.topk + k) * p.N + n];
+    y[gi] = rbf(sum);
+}
+
+// Affine 8-bit matrix product with simdgroup matrices: Y[t][n] = sum_k X[t][k] * W[n][k], tile 32 tokens x 32 rows,
+// K in steps of 32 (weights dequantized to f32 in threadgroup memory once per tile). 4 SIMD groups, 2 x 2 of 16x16.
+kernel void qmm8s(device const uint* W [[buffer(0)]], device const ushort* S [[buffer(1)]],
+                  device const ushort* B [[buffer(2)]], device const float* X [[buffer(3)]],
+                  device float* Y [[buffer(4)]], constant QmmP& p [[buffer(5)]],
+                  uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float Xs[32 * 32];
+    threadgroup float Ws[32 * 32];
+    threadgroup float Cs[32 * 32];
+    const uint n0 = tg.x * 32, t0 = tg.y * 32;
+    const uint sm = sg / 2, sn = sg % 2;
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i) for (uint j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+    const uint lr = tid / 4, lc = (tid % 4) * 8;          // this thread loads row lr, columns lc..lc+7
+    const uint words = p.K / 4, groups = p.K / 64;
+    for (uint k0 = 0; k0 < p.K; k0 += 32) {
+        {
+            const uint t = t0 + lr;
+            for (uint j = 0; j < 8; ++j) Xs[lr * 32 + lc + j] = t < p.T ? X[(ulong)t * p.ldx + k0 + lc + j] : 0.0f;
+            const uint n = n0 + lr;
+            if (n < p.N) {
+                const uint g = (k0 + lc) / 64;
+                const float sc = bf(S[(ulong)n * groups + g]), bi = bf(B[(ulong)n * groups + g]);
+                for (uint h = 0; h < 2; ++h) {
+                    const uint q = W[(ulong)n * words + (k0 + lc) / 4 + h];
+                    for (uint j = 0; j < 4; ++j) Ws[lr * 32 + lc + h * 4 + j] = sc * float((q >> (8 * j)) & 0xff) + bi;
+                }
+            } else {
+                for (uint j = 0; j < 8; ++j) Ws[lr * 32 + lc + j] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_float8x8 a[2], b[2];
+            for (uint i = 0; i < 2; ++i) simdgroup_load(a[i], Xs + (sm * 16 + i * 8) * 32 + kk, 32);
+            for (uint j = 0; j < 2; ++j) simdgroup_load(b[j], Ws + (sn * 16 + j * 8) * 32 + kk, 32, ulong2(0, 0), true);
+            for (uint i = 0; i < 2; ++i)
+                for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Cs + (sm * 16 + i * 8) * 32 + sn * 16 + j * 8, 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < 8; ++j) {
+        const uint t = t0 + lr, n = n0 + lc + j;
+        if (t < p.T && n < p.N) {
+            const float a = Cs[lr * 32 + lc + j] * p.mul;
+            Y[(ulong)t * p.ldy + n] = p.round_out ? rbf(a) : a;
+        }
+    }
 }

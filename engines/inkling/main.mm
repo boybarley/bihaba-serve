@@ -41,6 +41,8 @@ struct PrepBP { uint32_t heads, kv; float clip, rel_clip, eps; uint32_t global_;
                 uint32_t pos0, cap; };
 struct AttBP { uint32_t heads, kv, pos0, cap, extent; float scale; uint32_t sliding, win; };
 struct RouteBP { uint32_t E, D, topk; float route_scale; uint32_t T; };
+struct GrpP { uint32_t E, T, topk; };
+struct SumKP { uint32_t N, topk, T; };
 static constexpr uint32_t TMAX = 128;   // prompt tokens per prefill chunk
 struct CtlP { uint32_t D, rank; float eps; };
 struct ConvP { uint32_t C, W; float divisor; uint32_t has_res, round_out; };
@@ -162,7 +164,7 @@ struct Engine {
     // prefill chunk buffers ([TMAX] rows; stack/bank [8][TMAX][D], mixed/parts/xn [3][TMAX][D], msgs [4][TMAX][D])
     struct {
         id<MTLBuffer> ids, h, x, xpre, stack, bank, mixed, parts, xn, q, k, v, r, g, sink, kk, vv, dynk, dynv, ao, ag,
-            attn, resid, hidden, hidden2, hn, mo, xnew, msgs, pair, hid, score, idx, wts, act, dump, inner;
+            attn, resid, hidden, hidden2, hn, mo, xnew, msgs, pair, hid, score, idx, wts, act, dump, inner, off, list, dk;
     } b;
 };
 
@@ -330,6 +332,8 @@ static void init(Engine& e, const std::string& dir) {
     b.pair = fbuf(e, 3 * 2 * TD); b.hid = fbuf(e, (size_t)3 * TMAX * 128);
     b.score = fbuf(e, (size_t)TMAX * 256); b.idx = fbuf(e, (size_t)TMAX * 16); b.wts = fbuf(e, (size_t)TMAX * 16);
     b.act = fbuf(e, (size_t)TMAX * e.TOPK * e.FF);
+    b.off = fbuf(e, e.E + 1); b.list = fbuf(e, (size_t)TMAX * e.TOPK + e.E);
+    b.dk = fbuf(e, (size_t)TMAX * e.TOPK * D);
 }
 
 // ------------------------------------------------------------------------------------------------ dispatch helpers
@@ -361,8 +365,11 @@ struct Enc {
         pipe("copyrows"); buf(src, 0, so * 4); buf(dst, 1, dof * 4); RowsP p{n, sld, dld, r}; bytes(p, 2); threads(n * r);
     }
     void qmm(const Lin& l, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, bool round, uint32_t T) {
-        pipe("qmm8"); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, xo * 4); buf(y, 4);
-        QmmP p{l.N, l.K, round ? 1u : 0u, 1.0f, T, l.K, l.N}; bytes(p, 5); tgs2((l.N + 7) / 8, (T + 7) / 8, 256);
+        QmmP p{l.N, l.K, round ? 1u : 0u, 1.0f, T, l.K, l.N};
+        const bool old = g_old.count("qmm") > 0 || l.K % 32;
+        pipe(old ? "qmm8" : "qmm8s"); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, xo * 4); buf(y, 4); bytes(p, 5);
+        if (old) tgs2((l.N + 7) / 8, (T + 7) / 8, 256);
+        else tgs2((l.N + 31) / 32, (T + 31) / 32, 128);
     }
     void mvb(id<MTLBuffer> w, uint32_t N, uint32_t K, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, bool round,
              uint32_t T) {
@@ -689,16 +696,32 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
             E.pipe("route_topkb"); E.buf(b.score, 0); E.buf(l.gate_bias, 1); E.buf(b.idx, 2); E.buf(b.wts, 3);
             E.bytes(rp, 4); E.tgs(T, 256);
             MoeP mp{e.FF, D, e.TOPK, l.eg.fmt, e.gcap, e.ucap};
-            E.pipe("moe_gate_upb");
-            E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
-            E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
-            E.buf(b.hn, 10); E.buf(b.idx, 11); E.buf(b.act, 12); E.bytes(mp, 13);
-            E.tgs2((e.FF * e.TOPK + 7) / 8, T, 256);
             MoeP dp{D, e.FF, e.TOPK, l.ed.fmt, e.gcap, e.ucap};
-            E.pipe("moe_downb");
-            E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
-            E.buf(b.act, 5); E.buf(b.idx, 6); E.buf(b.wts, 7); E.buf(b.mo, 8); E.bytes(dp, 9);
-            E.tgs2((D + 7) / 8, T, 256);
+            if (g_old.count("moeb")) {
+                E.pipe("moe_gate_upb");
+                E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
+                E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
+                E.buf(b.hn, 10); E.buf(b.idx, 11); E.buf(b.act, 12); E.bytes(mp, 13);
+                E.tgs2((e.FF * e.TOPK + 7) / 8, T, 256);
+                E.pipe("moe_downb");
+                E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
+                E.buf(b.act, 5); E.buf(b.idx, 6); E.buf(b.wts, 7); E.buf(b.mo, 8); E.bytes(dp, 9);
+                E.tgs2((D + 7) / 8, T, 256);
+            } else {   // grouped by expert
+                GrpP gp{e.E, T, e.TOPK};
+                E.pipe("moe_group"); E.buf(b.idx, 0); E.buf(b.off, 1); E.buf(b.list, 2); E.bytes(gp, 3); E.threads(1);
+                E.pipe("moe_gate_upg");
+                E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
+                E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
+                E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
+                E.tgs2((e.FF + 7) / 8, e.E, 256);
+                E.pipe("moe_downg");
+                E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
+                E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
+                E.tgs2((D + 7) / 8, e.E, 256);
+                SumKP sp{D, e.TOPK, T};
+                E.pipe("moe_sumk"); E.buf(b.dk, 0); E.buf(b.mo, 1); E.bytes(sp, 2); E.threads(T * D);
+            }
             E.sconvb(v.st[3], l.mlp_conv, b.mo, b.resid, b.xnew, D, true, T);
             if (dump && (int)vi == e.dump_visit) {
                 const uint32_t IL = (uint32_t)e.inner_len, HQ = e.H * e.HD, HR = e.H * e.DREL;

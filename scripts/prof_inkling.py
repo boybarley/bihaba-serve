@@ -20,7 +20,7 @@ KERNELS = ["qmv8", "mv_bf16", "rmsnorm", "ares1", "ctl_pair3", "ctl_down3", "ctl
            "ctl_out_sg", "sconv", "dconv", "prep_heads", "attend", "gate_mul", "route_scores", "route_topk",
            "moe_gate_up3", "moe_down2", "copyv", "softcap_argmax1"]
 
-KERNELS_PREFILL = ["qmm8", "mv_bf16b", "rmsnorm", "ares1b", "ctl_pairb", "ctl_downb", "ctl_outb", "sconvb", "dconvb",
+KERNELS_PREFILL = ["qmm8s", "qmm8", "moe_group", "moe_gate_upg", "moe_downg", "moe_sumk", "mv_bf16b", "rmsnorm", "ares1b", "ctl_pairb", "ctl_downb", "ctl_outb", "sconvb", "dconvb",
                    "prep_headsb", "attendb", "gate_mul", "route_scoresb", "route_topkb", "moe_gate_upb", "moe_downb",
                    "copyv", "embed8b", "qmv8", "softcap_argmax1"]
 
