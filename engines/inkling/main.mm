@@ -342,9 +342,11 @@ static std::set<std::string> g_skip;
 // BIHABA_INK_WAKTU=1: GPU time of every prefill dispatch (one encoder per dispatch with timestamps at its start and
 // end; data flow unchanged). Totals per kernel go to stderr as "▸ waktu NAME TICKS".
 struct Timing {
-    id<MTLCounterSampleBuffer> sb = nil;
+    NSMutableArray<id<MTLCounterSampleBuffer>>* sbs = nil;   // several small buffers (size limit per buffer)
+    MTLCounterSampleBufferDescriptor* desc = nil;
+    uint32_t per = 0;                                          // samples per buffer (even)
     std::vector<std::string> names;
-    uint32_t cap = 0;
+    id<MTLCounterSampleBuffer> buffer(size_t i, Engine& e);
 };
 static Timing* g_time = nullptr;
 struct Enc {
@@ -356,13 +358,13 @@ struct Enc {
         auto it = e.ps.find(n);
         if (it == e.ps.end()) die(std::string("kernel tidak ada: ") + n);
         skip = g_skip.count(n) > 0;
-        if (cb && g_time && 2 * (g_time->names.size() + 1) <= g_time->cap) {
+        if (cb && g_time) {
             [c endEncoding];
             MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
-            const NSUInteger i = g_time->names.size();
-            pd.sampleBufferAttachments[0].sampleBuffer = g_time->sb;
-            pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * i;
-            pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * i + 1;
+            const size_t i = g_time->names.size(), k = i % (g_time->per / 2);
+            pd.sampleBufferAttachments[0].sampleBuffer = g_time->buffer(i / (g_time->per / 2), e);
+            pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * k;
+            pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * k + 1;
             c = [cb computeCommandEncoderWithDescriptor:pd];
             g_time->names.push_back(n);
         }
@@ -817,17 +819,31 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
         [cb waitUntilCompleted];
         if (cb.error) die(std::string("GPU: ") + [[cb.error description] UTF8String]);
         if (g_time && !g_time->names.empty()) {
-            const size_t n = g_time->names.size();
-            NSData* d = [g_time->sb resolveCounterRange:NSMakeRange(0, 2 * n)];
-            const MTLCounterResultTimestamp* r = (const MTLCounterResultTimestamp*)d.bytes;
+            const size_t n = g_time->names.size(), half = g_time->per / 2;
             std::map<std::string, double> tot;
-            for (size_t i = 0; i < n; ++i)
-                if (r[2 * i + 1].timestamp > r[2 * i].timestamp && r[2 * i].timestamp != MTLCounterErrorValue)
-                    tot[g_time->names[i]] += double(r[2 * i + 1].timestamp - r[2 * i].timestamp);
+            for (size_t bi = 0; bi * half < n; ++bi) {
+                const size_t cnt = std::min(half, n - bi * half);
+                NSData* d = [g_time->sbs[bi] resolveCounterRange:NSMakeRange(0, 2 * cnt)];
+                if (!d) continue;
+                const MTLCounterResultTimestamp* r = (const MTLCounterResultTimestamp*)d.bytes;
+                for (size_t k = 0; k < cnt; ++k)
+                    if (r[2 * k + 1].timestamp > r[2 * k].timestamp && r[2 * k].timestamp != MTLCounterErrorValue)
+                        tot[g_time->names[bi * half + k]] += double(r[2 * k + 1].timestamp - r[2 * k].timestamp);
+            }
             for (auto& kv : tot) fprintf(stderr, "▸ waktu %s %.0f\n", kv.first.c_str(), kv.second);
             fprintf(stderr, "▸ waktu-dispatch %zu\n", n);
         }
     }
+}
+
+id<MTLCounterSampleBuffer> Timing::buffer(size_t i, Engine& e) {
+    while (sbs.count <= i) {
+        NSError* er = nil;
+        id<MTLCounterSampleBuffer> sb = [e.dev newCounterSampleBufferWithDescriptor:desc error:&er];
+        if (!sb) die(std::string("counter sample buffer gagal: ") + (er ? [[er description] UTF8String] : "?"));
+        [sbs addObject:sb];
+    }
+    return sbs[i];
 }
 
 static int argmax(Engine& e) {
@@ -886,13 +902,19 @@ int main(int argc, char** argv) {
             for (id<MTLCounterSet> cs in e.dev.counterSets)
                 if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) ts = cs;
             if (!ts) die("GPU tanpa counter timestamp");
-            MTLCounterSampleBufferDescriptor* d = [MTLCounterSampleBufferDescriptor new];
-            d.counterSet = ts; d.storageMode = MTLStorageModeShared; d.sampleCount = 16384;
-            NSError* er = nil;
             g_time = new Timing;
-            g_time->sb = [e.dev newCounterSampleBufferWithDescriptor:d error:&er];
-            if (!g_time->sb) die("counter sample buffer gagal");
-            g_time->cap = 16384;
+            g_time->desc = [MTLCounterSampleBufferDescriptor new];
+            g_time->desc.counterSet = ts; g_time->desc.storageMode = MTLStorageModeShared;
+            g_time->sbs = [NSMutableArray array];
+            NSError* er = nil;
+            for (uint32_t n = 4096; n >= 64 && g_time->per == 0; n /= 2) {   // largest size the device accepts
+                g_time->desc.sampleCount = n;
+                id<MTLCounterSampleBuffer> sb = [e.dev newCounterSampleBufferWithDescriptor:g_time->desc error:&er];
+                if (sb) { g_time->per = n; [g_time->sbs addObject:sb]; }
+            }
+            if (!g_time->per)
+                die(std::string("counter sample buffer gagal: ") + (er ? [[er description] UTF8String] : "?"));
+            fprintf(stderr, "▸ waktu: %u sampel per buffer\n", g_time->per);
         }
         // kernels
         const char* sd = getenv("BIHABA_SHADER_DIR");
