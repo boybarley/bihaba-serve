@@ -758,6 +758,7 @@ int main(int argc, char** argv) {
         std::string dir = argv[1], dump_path;
         std::vector<int> ids;
         int n = 64;
+        bool warm = false;   // --panas: one untimed prefill first (GPU warm-up), then state reset
         Engine e;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -774,6 +775,7 @@ int main(int argc, char** argv) {
             } else if (a == "--n") n = atoi(next().c_str());
             else if (a == "--max-seq") e.max_seq = (uint32_t)atoi(next().c_str());
             else if (a == "--dump") dump_path = next();
+            else if (a == "--panas") warm = true;
             else die("argumen tidak dikenal: " + a);
         }
         if (ids.empty()) die("tidak ada token masukan (--ids)");
@@ -820,6 +822,10 @@ int main(int argc, char** argv) {
         if (ids.size() + n > e.max_seq) die("prompt + n melebihi --max-seq");
         FILE* df = dump_path.empty() ? nullptr : fopen(dump_path.c_str(), "wb");
         int tok = 0;
+        if (warm) {
+            prefill(e, ids.data(), (uint32_t)std::min<size_t>(TMAX, ids.size()), 0, false);
+            for (auto& v : e.visits) for (auto& st : v.st) memset(st.contents, 0, st.length);
+        }
         auto tp = std::chrono::steady_clock::now();
         // BIHABA_INK_LAMA=prefill: prompt token by token through forward() (comparison)
         const bool satu = g_old.count("prefill") > 0;
@@ -858,7 +864,7 @@ int main(int argc, char** argv) {
         printf("▸ inkling ids:");
         for (int t : out) printf(" %d", t);
         printf("\n");
-        fprintf(stderr, "▸ prompt %zu token dalam %.2f s (%.1f tok/s, %s); decode %d token, %.1f tok/s\n",
+        fprintf(stderr, "▸ prompt %zu token dalam %.3f s (%.1f tok/s, %s); decode %d token, %.1f tok/s\n",
                 ids.size(), pf, ids.size() / pf, satu ? "satu per satu" : "per potongan", n - 1, n > 1 ? (n - 1) / dc : 0.0);
     }
     return 0;
