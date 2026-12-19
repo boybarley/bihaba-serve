@@ -1,6 +1,8 @@
 # Changelog
 
 ## v1.9.7
+Archived on Zenodo: https://doi.org/10.5281/zenodo.25403953
+
 Image input and 27B models from a single KISI file. Every number below was measured on an Apple M1 Max (64 GB); all classes of `scripts/uji_semua.py` pass with answers identical to the baseline, and `scripts/cek_fork_bihaba.py` shows the Bihaba engine identical to qwen35.
 
 | Measured on Apple M1 Max (64 GB) | Result |
