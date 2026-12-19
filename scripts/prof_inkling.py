@@ -5,7 +5,8 @@
   python3 scripts/prof_inkling.py ~/models/Inkling-2-Mini-MLX-4bit --prefill 128
 
 --prefill N: prompt N token (prompt prosa acuan diulang), dengan pemanasan GPU dulu; diukur waktu prompt.
-Melewati kernel router atau moe_group2 ikut mengubah kerja MoE (pilihan expert), jadi angka itu kasar.
+Per kernel: waktu GPU dari timestamp tiap dispatch (BIHABA_INK_WAKTU=1, aliran data tidak berubah), dibagi
+menurut bagian dari jumlah waktu kernel dan dikali waktu prefill biasa.
 
 Keluaran salah selama kernel dilewati; yang diukur hanya waktu per token. Selisih ms/token terhadap jalan penuh
 memperkirakan biaya kernel itu (termasuk biaya dispatch-nya).
@@ -26,12 +27,19 @@ KERNELS_PREFILL = ["qmm8s", "moe_group2", "moe_gate_ups", "moe_downs", "moe_sumk
                    "gate_mul", "route_scoresb", "route_topkb", "copyv", "embed8b", "qmv8", "softcap_argmax1"]
 
 
-def run_prefill(model, ids, skip):
+def run_prefill(model, ids, skip, waktu=False):
     env = {"BIHABA_SHADER_DIR": str(REPO / "build"), "PATH": "/usr/bin:/bin"}
     if skip:
         env["BIHABA_INK_SKIP"] = skip
+    if waktu:
+        env["BIHABA_INK_WAKTU"] = "1"
     r = subprocess.run([str(REPO / "build" / "bihaba-inkling"), model, "--ids", " ".join(map(str, ids)), "--n", "1",
                         "--panas"], capture_output=True, text=True, env=env)
+    if waktu:   # totals of the last (timed) prefill chunk(s) printed by the engine
+        tot = {}
+        for k, v in re.findall(r"▸ waktu (\S+) (\d+)", r.stderr):
+            tot[k] = tot.get(k, 0) + int(v)
+        return tot
     m = re.search(r"prompt (\d+) token dalam ([\d.]+) s", r.stderr)
     return float(m.group(2)) * 1000 if m else None
 
@@ -45,14 +53,12 @@ def prefill(model, N):
         ms = run_prefill(model, idn, "")
         print(f"▸ prefill {n} token: {ms:.0f} ms = {n / ms * 1000:.1f} tok/s")
     base = run_prefill(model, ids, "")
-    hasil = []
-    for k in KERNELS_PREFILL:
-        t = run_prefill(model, ids, k)
-        if t:
-            hasil.append((base - t, k))
-    print(f"▸ {N} token, penuh {base:.0f} ms; biaya per kernel (ms per potongan):")
-    for d, k in sorted(hasil, reverse=True):
-        print(f"  {k:16s} ~{d:7.1f} ms")
+    tot = run_prefill(model, ids, "", waktu=True)
+    # the warm-up prefill is timed too; both runs have the same shape, so shares are unaffected
+    s = sum(tot.values())
+    print(f"▸ {N} token, penuh {base:.0f} ms; waktu GPU per kernel (bagian dari jumlah waktu kernel, ms setara):")
+    for k, v in sorted(tot.items(), key=lambda kv: -kv[1]):
+        print(f"  {k:16s} {100 * v / s:5.1f} %  ~{base * v / s:7.1f} ms")
 
 
 def run(model, n, skip):

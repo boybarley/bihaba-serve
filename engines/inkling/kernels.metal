@@ -436,7 +436,8 @@ inline float dot_expert(uint fmt, device const uint* W, device const uchar* S8, 
 
 // gate/up for the top-k experts and the softcapped SwiGLU:
 // act[k][n] = bf16(tanh(g/gcap)*gcap*sigmoid(g) * tanh(u/ucap)*ucap), g = bf16(dot_gate*gs), u = bf16(dot_up*us).
-struct MoeP { uint N; uint K; uint topk; uint fmt; float gcap; float ucap; };
+// cut (prefill only): the scalar per-expert kernels take experts with <= cut assignments, the matrix ones > cut
+struct MoeP { uint N; uint K; uint topk; uint fmt; float gcap; float ucap; uint cut; };
 kernel void moe_gate_up(device const uint* GW [[buffer(0)]], device const uchar* GS8 [[buffer(1)]],
                         device const ushort* GS [[buffer(2)]], device const ushort* GB [[buffer(3)]],
                         device const float* GG [[buffer(4)]],
@@ -1647,7 +1648,7 @@ kernel void moe_gate_upg(device const uint* GW [[buffer(0)]], device const uchar
                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint n = tg.x * 8 + sg, e = tg.y;
     const int a0 = off[e], cnt = off[e + 1] - a0;
-    if (cnt == 0 || n >= p.N) return;
+    if (cnt == 0 || n >= p.N || (p.cut && uint(cnt) > p.cut)) return;
     const ulong row = (ulong)e * p.N + n;
     const uint words = p.K / 8;
     device const uint* gw = GW + row * words;
@@ -1718,7 +1719,7 @@ kernel void moe_downg(device const uint* DW [[buffer(0)]], device const uchar* D
                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint n = tg.x * 8 + sg, e = tg.y;
     const int a0 = off[e], cnt = off[e + 1] - a0;
-    if (cnt == 0 || n >= p.N) return;
+    if (cnt == 0 || n >= p.N || (p.cut && uint(cnt) > p.cut)) return;
     const ulong row = (ulong)e * p.N + n;
     const uint words = p.K / 8;
     device const uint* w = DW + row * words;
@@ -1890,7 +1891,7 @@ kernel void moe_gate_ups(device const uint* GW [[buffer(0)]], device const uchar
     threadgroup int ra[32];
     const uint e = tg.y, n0 = tg.x * 32;
     const int a0 = off[e], cnt = off[e + 1] - a0;
-    if (cnt == 0) return;
+    if (uint(cnt) <= p.cut) return;   // cnt == 0 included
     const uint sm = sg / 2, sn = sg % 2, lr = tid / 4, lc = (tid % 4) * 8;
     const ulong row = (ulong)e * p.N + n0 + lr;
     const bool rok = n0 + lr < p.N;
@@ -1958,7 +1959,7 @@ kernel void moe_downs(device const uint* DW [[buffer(0)]], device const uchar* D
     threadgroup int ra[32];
     const uint e = tg.y, n0 = tg.x * 32;
     const int a0 = off[e], cnt = off[e + 1] - a0;
-    if (cnt == 0) return;
+    if (uint(cnt) <= p.cut) return;   // cnt == 0 included
     const uint sm = sg / 2, sn = sg % 2, lr = tid / 4, lc = (tid % 4) * 8;
     const ulong row = (ulong)e * p.N + n0 + lr;
     const bool rok = n0 + lr < p.N;

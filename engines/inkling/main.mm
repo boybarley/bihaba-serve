@@ -50,7 +50,7 @@ struct DConvP { uint32_t C, W, hd; float divisor; };
 struct PrepP { uint32_t heads, kv; float clip, rel_clip, eps, tau; };
 struct AttP { uint32_t heads, kv, pos, start, cap, extent; float scale; };
 struct RouteP { uint32_t E, D, topk; float route_scale; };
-struct MoeP { uint32_t N, K, topk, fmt; float gcap, ucap; };
+struct MoeP { uint32_t N, K, topk, fmt; float gcap, ucap; uint32_t cut = 0; };
 struct Ctl3P { uint32_t D, rank; float eps; uint32_t xo0, xo1, xo2; };
 
 static void die(const std::string& m) { fprintf(stderr, "bihaba-inkling: %s\n", m.c_str()); exit(1); }
@@ -339,14 +339,33 @@ static void init(Engine& e, const std::string& dir) {
 // ------------------------------------------------------------------------------------------------ dispatch helpers
 // BIHABA_INK_SKIP=k1,k2: skip the dispatches of these kernels (profiling only; the output is then wrong)
 static std::set<std::string> g_skip;
+// BIHABA_INK_WAKTU=1: GPU time of every prefill dispatch (one encoder per dispatch with timestamps at its start and
+// end; data flow unchanged). Totals per kernel go to stderr as "▸ waktu NAME TICKS".
+struct Timing {
+    id<MTLCounterSampleBuffer> sb = nil;
+    std::vector<std::string> names;
+    uint32_t cap = 0;
+};
+static Timing* g_time = nullptr;
 struct Enc {
     Engine& e;
     id<MTLComputeCommandEncoder> c;
     bool skip = false;
+    id<MTLCommandBuffer> cb = nil;   // set when timing
     void pipe(const char* n) {
         auto it = e.ps.find(n);
         if (it == e.ps.end()) die(std::string("kernel tidak ada: ") + n);
         skip = g_skip.count(n) > 0;
+        if (cb && g_time && 2 * (g_time->names.size() + 1) <= g_time->cap) {
+            [c endEncoding];
+            MTLComputePassDescriptor* pd = [MTLComputePassDescriptor computePassDescriptor];
+            const NSUInteger i = g_time->names.size();
+            pd.sampleBufferAttachments[0].sampleBuffer = g_time->sb;
+            pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * i;
+            pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * i + 1;
+            c = [cb computeCommandEncoderWithDescriptor:pd];
+            g_time->names.push_back(n);
+        }
         [c setComputePipelineState:it->second];
     }
     void buf(id<MTLBuffer> b, int i, size_t off = 0) { [c setBuffer:b offset:off atIndex:i]; }
@@ -611,6 +630,7 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
         memcpy(b.ids.contents, ids, T * sizeof(int));
         id<MTLCommandBuffer> cb = [e.q commandBuffer];
         Enc E{e, [cb computeCommandEncoder]};
+        if (g_time) { E.cb = cb; g_time->names.clear(); }
         const uint32_t D = e.D, KVD = e.KV * e.HD, TD = T * D, NV1 = (uint32_t)e.visits.size() + 1;
         E.pipe("embed8b"); E.buf(e.embed.w, 0); E.buf(e.embed.s, 1); E.buf(e.embed.b, 2); E.buf(b.ids, 3);
         E.buf(b.h, 4); EmbBP ep{D, T}; E.bytes(ep, 5); E.threads(TD);
@@ -721,18 +741,38 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
                 E.tgs2((D + 7) / 8, T, 256);
             } else {   // grouped by expert
                 GrpP gp{e.E, T, e.TOPK};
-                const bool og = g_old.count("moeg") > 0;
-                E.pipe(og ? "moe_group" : "moe_group2"); E.buf(b.idx, 0); E.buf(b.off, 1); E.buf(b.list, 2); E.bytes(gp, 3);
-                if (og) E.threads(1); else E.tgs(1, 1024);
-                E.pipe(og ? "moe_gate_upg" : "moe_gate_ups");
-                E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
-                E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
-                E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
-                if (og) E.tgs2((e.FF + 7) / 8, e.E, 256); else E.tgs2((e.FF + 31) / 32, e.E, 128);
-                E.pipe(og ? "moe_downg" : "moe_downs");
-                E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
-                E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
-                if (og) E.tgs2((D + 7) / 8, e.E, 256); else E.tgs2((D + 31) / 32, e.E, 128);
+                // per expert: <= cut assignments -> scalar kernels (no idle matrix rows), more -> simdgroup matrices.
+                // BIHABA_INK_LAMA=moeg: scalar only (cut 0 = all); moes: matrix only.
+                const bool og = g_old.count("moeg") > 0, os = g_old.count("moes") > 0;
+                const uint32_t cut = og ? 0u : (os ? 0u : 4u);
+                mp.cut = cut; dp.cut = cut;
+                E.pipe("moe_group2"); E.buf(b.idx, 0); E.buf(b.off, 1); E.buf(b.list, 2); E.bytes(gp, 3); E.tgs(1, 1024);
+                if (!os) {
+                    E.pipe("moe_gate_upg");
+                    E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
+                    E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
+                    E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
+                    E.tgs2((e.FF + 7) / 8, e.E, 256);
+                }
+                if (!og) {
+                    E.pipe("moe_gate_ups");
+                    E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
+                    E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
+                    E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
+                    E.tgs2((e.FF + 31) / 32, e.E, 128);
+                }
+                if (!os) {
+                    E.pipe("moe_downg");
+                    E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
+                    E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
+                    E.tgs2((D + 7) / 8, e.E, 256);
+                }
+                if (!og) {
+                    E.pipe("moe_downs");
+                    E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
+                    E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
+                    E.tgs2((D + 31) / 32, e.E, 128);
+                }
                 SumKP sp{D, e.TOPK, T};
                 E.pipe("moe_sumk"); E.buf(b.dk, 0); E.buf(b.mo, 1); E.bytes(sp, 2); E.threads(T * D);
             }
@@ -776,6 +816,17 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) die(std::string("GPU: ") + [[cb.error description] UTF8String]);
+        if (g_time && !g_time->names.empty()) {
+            const size_t n = g_time->names.size();
+            NSData* d = [g_time->sb resolveCounterRange:NSMakeRange(0, 2 * n)];
+            const MTLCounterResultTimestamp* r = (const MTLCounterResultTimestamp*)d.bytes;
+            std::map<std::string, double> tot;
+            for (size_t i = 0; i < n; ++i)
+                if (r[2 * i + 1].timestamp > r[2 * i].timestamp && r[2 * i].timestamp != MTLCounterErrorValue)
+                    tot[g_time->names[i]] += double(r[2 * i + 1].timestamp - r[2 * i].timestamp);
+            for (auto& kv : tot) fprintf(stderr, "▸ waktu %s %.0f\n", kv.first.c_str(), kv.second);
+            fprintf(stderr, "▸ waktu-dispatch %zu\n", n);
+        }
     }
 }
 
@@ -829,6 +880,20 @@ int main(int argc, char** argv) {
         }
         e.dev = MTLCreateSystemDefaultDevice();
         e.q = [e.dev newCommandQueue];
+        if (getenv("BIHABA_INK_WAKTU")) {
+            if (![e.dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) die("GPU tanpa timestamp per encoder");
+            id<MTLCounterSet> ts = nil;
+            for (id<MTLCounterSet> cs in e.dev.counterSets)
+                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) ts = cs;
+            if (!ts) die("GPU tanpa counter timestamp");
+            MTLCounterSampleBufferDescriptor* d = [MTLCounterSampleBufferDescriptor new];
+            d.counterSet = ts; d.storageMode = MTLStorageModeShared; d.sampleCount = 16384;
+            NSError* er = nil;
+            g_time = new Timing;
+            g_time->sb = [e.dev newCounterSampleBufferWithDescriptor:d error:&er];
+            if (!g_time->sb) die("counter sample buffer gagal");
+            g_time->cap = 16384;
+        }
         // kernels
         const char* sd = getenv("BIHABA_SHADER_DIR");
         std::string kpath = std::string(sd ? sd : "build") + "/inkling_kernels.metal";
