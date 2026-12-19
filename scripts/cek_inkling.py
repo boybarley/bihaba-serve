@@ -28,7 +28,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[1]
 
 
-def banding_dalam(dump: Path, acuan_dir: Path, nama: str, v: int) -> bool:
+def banding_dalam(dump: Path, acuan_dir: Path, nama: str, v: int, awalan: int | None = None) -> bool:
     # kunjungan 0-17 = kunjungan pertama lapis 0-17; 42-47 = lapis 18-23; ulangan loop tidak punya acuan dalam
     lapis = v if v < 18 else (v - 24 if v >= 42 else None)
     berkas = acuan_dir / f"dump_{nama}_l{lapis}.npz"
@@ -72,7 +72,8 @@ def banding_dalam(dump: Path, acuan_dir: Path, nama: str, v: int) -> bool:
             e, rf = np.sort(e, -1), np.sort(rf, -1)
         cos = (e * rf).sum(-1) / (np.linalg.norm(e, axis=-1) * np.linalg.norm(rf, axis=-1) + 1e-30)
         rel = np.abs(e - rf).max(-1) / (np.abs(rf).max(-1) + 1e-30)
-        print(f"  {nama_b:10s} kos min {cos.min():.6f} (posisi {int(cos.argmin())}), rel maks {rel.max():.3g}")
+        aw = f"  | posisi 0-{awalan - 1}: {cos[:awalan].min():.6f} (posisi {int(cos[:awalan].argmin())})" if awalan else ""
+        print(f"  {nama_b:10s} kos min {cos.min():.6f} (posisi {int(cos.argmin())}), rel maks {rel.max():.3g}{aw}")
     return ok
 
 
@@ -144,7 +145,7 @@ def main() -> int:
         print(f"(tidak ada {npz}, lewati banding per kunjungan)")
 
     if dalam is not None:
-        ok &= banding_dalam(dump, acuan_dir, nama, dalam)
+        ok &= banding_dalam(dump, acuan_dir, nama, dalam, awalan)
     same = 0
     while same < min(len(toks), len(ref_tok)) and toks[same] == ref_tok[same]:
         same += 1
