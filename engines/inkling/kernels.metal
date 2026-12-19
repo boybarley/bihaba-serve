@@ -525,3 +525,95 @@ kernel void cvt_int(device const int* src [[buffer(0)]], device float* dst [[buf
                     constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i < n) dst[i] = float(src[i]);
 }
+
+// ---------------------------------------------------------------------------------------------- parallel versions
+// Message controller in three steps (same arithmetic as msg_controller):
+// 1. pair = [bf16(rmsnorm(x)), bf16(rmsnorm(m))] (one threadgroup), 2. hid[r] = bf16(pair . down_r) (one SIMD group
+// per row), 3. out[i] = (1 - tanh(hid . forget_i)) * x[i] + tanh(hid . gain_i) * m[i] (one thread per output).
+kernel void ctl_pair(device const float* x [[buffer(0)]], device const float* m [[buffer(1)]],
+                     device float* pair [[buffer(2)]], constant CtlP& p [[buffer(3)]],
+                     uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[2][8];
+    threadgroup float rs[2];
+    float sx = 0.0f, sm = 0.0f;
+    for (uint i = t; i < p.D; i += 256) { sx += x[i] * x[i]; sm += m[i] * m[i]; }
+    sx = simd_sum(sx); sm = simd_sum(sm);
+    if (lane == 0) { part[0][sg] = sx; part[1][sg] = sm; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < 2) {
+        float tot = 0.0f;
+        for (uint i = 0; i < 8; ++i) tot += part[t][i];
+        rs[t] = metal::precise::rsqrt(tot / float(p.D) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < p.D; i += 256) { pair[i] = rbf(x[i] * rs[0]); pair[p.D + i] = rbf(m[i] * rs[1]); }
+}
+kernel void ctl_down(device const float* pair [[buffer(0)]], device const ushort* down [[buffer(1)]],
+                     device float* hid [[buffer(2)]], constant CtlP& p [[buffer(3)]],
+                     uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    const uint r = tg * 8 + sg;
+    if (r >= p.rank) return;
+    device const ushort* w = down + (ulong)r * 2 * p.D;
+    float acc = 0.0f;
+    for (uint i = lane; i < p.D; i += 32) { acc += bf(w[i]) * pair[i]; acc += bf(w[p.D + i]) * pair[p.D + i]; }
+    acc = simd_sum(acc);
+    if (lane == 0) hid[r] = rbf(acc);
+}
+kernel void ctl_out(device const float* x [[buffer(0)]], device const float* m [[buffer(1)]],
+                    device const float* hid [[buffer(2)]], device const ushort* fw [[buffer(3)]],
+                    device const ushort* gw [[buffer(4)]], device float* out [[buffer(5)]],
+                    constant CtlP& p [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.D) return;
+    device const ushort* f_ = fw + (ulong)i * p.rank;
+    device const ushort* g_ = gw + (ulong)i * p.rank;
+    float f = 0.0f, g = 0.0f;
+    for (uint r = 0; r < p.rank; ++r) { const float h = hid[r]; f += h * bf(f_[r]); g += h * bf(g_[r]); }
+    out[i] = (1.0f - metal::precise::tanh(f)) * x[i] + metal::precise::tanh(g) * m[i];
+}
+
+// Router in two steps: score[e] = sigmoid(x . w_e) (one SIMD group per expert), then a parallel top-k over
+// score + bias (one thread per expert, E <= 256) and weights = score / sum * route_scale.
+kernel void route_scores(device const float* x [[buffer(0)]], device const ushort* gw [[buffer(1)]],
+                         device float* score [[buffer(2)]], constant RouteP& p [[buffer(3)]],
+                         uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint e = tg * 8 + sg;
+    if (e >= p.E) return;
+    device const ushort* w = gw + (ulong)e * p.D;
+    float acc = 0.0f;
+    for (uint i = lane; i < p.D; i += 32) acc += x[i] * bf(w[i]);
+    acc = simd_sum(acc);
+    if (lane == 0) score[e] = 1.0f / (1.0f + metal::precise::exp(-acc));
+}
+kernel void route_topk(device const float* score [[buffer(0)]], device const float* bias [[buffer(1)]],
+                       device int* idx [[buffer(2)]], device float* wts [[buffer(3)]],
+                       constant RouteP& p [[buffer(4)]], uint t [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float bv[8];
+    threadgroup int bi[8];
+    threadgroup int chosen[16];
+    float v = t < p.E ? score[t] + bias[t] : -INFINITY;
+    for (uint k = 0; k < p.topk; ++k) {
+        float b = v; int at = t < p.E ? int(t) : 0x7fffffff;
+        for (uint o = 16; o > 0; o /= 2) {
+            const float ob = simd_shuffle_down(b, o); const int oa = simd_shuffle_down(at, o);
+            if (ob > b || (ob == b && oa < at)) { b = ob; at = oa; }
+        }
+        if (lane == 0) { bv[sg] = b; bi[sg] = at; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t == 0) {
+            float best = bv[0]; int a = bi[0];
+            for (uint i = 1; i < 8; ++i) if (bv[i] > best || (bv[i] == best && bi[i] < a)) { best = bv[i]; a = bi[i]; }
+            chosen[k] = a;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(t) == chosen[k]) v = -INFINITY;
+    }
+    if (t == 0) {
+        float sum = 0.0f;
+        for (uint k = 0; k < p.topk; ++k) sum += score[chosen[k]];
+        for (uint k = 0; k < p.topk; ++k) { idx[k] = chosen[k]; wts[k] = score[chosen[k]] / (sum + 1e-20f) * p.route_scale; }
+    }
+}

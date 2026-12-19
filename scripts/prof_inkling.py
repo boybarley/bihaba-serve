@@ -12,8 +12,8 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-KERNELS = ["qmv8", "mv_bf16", "rmsnorm", "attn_residual", "msg_controller", "sconv", "dconv", "prep_heads",
-           "attend", "gate_mul", "route", "moe_gate_up", "moe_down", "copyv", "softcap_argmax1"]
+KERNELS = ["qmv8", "mv_bf16", "rmsnorm", "attn_residual", "ctl_pair", "ctl_down", "ctl_out", "sconv", "dconv", "prep_heads",
+           "attend", "gate_mul", "route_scores", "route_topk", "moe_gate_up", "moe_down", "copyv", "softcap_argmax1"]
 
 
 def run(model, n, skip):
