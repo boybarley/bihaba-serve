@@ -1,8 +1,8 @@
 // bihaba-inkling — Inkling 2 Mini (inkling2_loop) on Metal, Bihaba-Metal.
 // Created by Boy Barley (Bihaba — Team Pasai Aceh), written with Claude.
 //
-// Stage 1: correctness. One token per step (prompt tokens fed one by one), every op its own dispatch, one command
-// buffer per token. Reference: mlx-vlm models/inkling2 (ec9a754); rounding points as noted in kernels.metal.
+// Decode: one token per step, one command buffer per token. Prompt: chunks of up to TMAX tokens layer by layer
+// (prefill); BIHABA_INK_LAMA=prefill feeds the prompt token by token instead. Reference: mlx-vlm models/inkling2 (ec9a754); rounding points as noted in kernels.metal.
 //
 //   bihaba-inkling MODEL_DIR --ids "1 2 3" | --ids-file F  [--n 64] [--max-seq 8192] [--dump OUT.bin]
 //
@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -28,6 +29,19 @@ struct QmvP { uint32_t N, K, round_out; float mul; };
 struct NormP { uint32_t D; float eps; uint32_t has_w, round_out; };
 struct EmbP { uint32_t D, token; };
 struct ResP { uint32_t D, R, Q, norm; };
+// prefill (chunks of T tokens)
+struct QmmP { uint32_t N, K, round_out; float mul; uint32_t T, ldx, ldy; };
+struct EmbBP { uint32_t D, T; };
+struct RowsP { uint32_t n, sld, dld, rows; };
+struct ResBP { uint32_t D, R, Q, norm, ld; };
+struct CtlBP { uint32_t D, rank; float eps; uint32_t xo0, xo1, xo2, T, n; };
+struct ConvBP { uint32_t C, W; float divisor; uint32_t has_res, round_out, T; };
+struct DConvBP { uint32_t C, W, hd; float divisor; uint32_t T, dld; };
+struct PrepBP { uint32_t heads, kv; float clip, rel_clip, eps; uint32_t global_; float log_alpha, log_floor;
+                uint32_t pos0, cap; };
+struct AttBP { uint32_t heads, kv, pos0, cap, extent; float scale; uint32_t sliding, win; };
+struct RouteBP { uint32_t E, D, topk; float route_scale; uint32_t T; };
+static constexpr uint32_t TMAX = 128;   // prompt tokens per prefill chunk
 struct CtlP { uint32_t D, rank; float eps; };
 struct ConvP { uint32_t C, W; float divisor; uint32_t has_res, round_out; };
 struct DConvP { uint32_t C, W, hd; float divisor; };
@@ -145,6 +159,11 @@ struct Engine {
     id<MTLBuffer> x, xprelude, stack, bank, mixed, parts, xn, qb, kb, vb, rb, gb, sinkb, kk, vv, dynk, dynv, ao, ag,
         attn, resid, hidden, hidden2, hn, mo, xnew, msgs, idx, wts, act, sc, logits, amv, ami, dump, ctlo, inner,
         pair, hid, score, sw;
+    // prefill chunk buffers ([TMAX] rows; stack/bank [8][TMAX][D], mixed/parts/xn [3][TMAX][D], msgs [4][TMAX][D])
+    struct {
+        id<MTLBuffer> ids, h, x, xpre, stack, bank, mixed, parts, xn, q, k, v, r, g, sink, kk, vv, dynk, dynv, ao, ag,
+            attn, resid, hidden, hidden2, hn, mo, xnew, msgs, pair, hid, score, idx, wts, act, dump, inner;
+    } b;
 };
 
 static id<MTLBuffer> fbuf(Engine& e, size_t n) {
@@ -268,7 +287,8 @@ static void init(Engine& e, const std::string& dir) {
     for (int li : e.visit_layer) {
         Visit v;
         v.layer = li;
-        v.cap = e.layers[li].sliding ? e.WIN : e.max_seq;
+        // sliding ring holds the window plus one prefill chunk, so a chunk never overwrites keys it still reads
+        v.cap = e.layers[li].sliding ? std::min(e.WIN + TMAX, e.max_seq) : e.max_seq;
         v.kc = [e.dev newBufferWithLength:(size_t)v.cap * KVD * 2 options:MTLResourceStorageModePrivate];
         v.vc = [e.dev newBufferWithLength:(size_t)v.cap * KVD * 2 options:MTLResourceStorageModePrivate];
         v.st[0] = fbuf(e, (e.CONV - 1) * KVD);
@@ -294,6 +314,22 @@ static void init(Engine& e, const std::string& dir) {
     // internals of one visit: xq, q, k, v, r (after preparation), attn (o_proj), resid, moe in, moe out, ids, weights
     e.inner_len = (size_t)D + e.H * e.HD + 2 * KVD + e.H * e.DREL + 4 * (size_t)D + 2 * e.TOPK;
     e.inner = fbuf(e, e.inner_len);
+    const size_t TD = (size_t)TMAX * D;
+    auto& b = e.b;
+    b.ids = fbuf(e, TMAX); b.h = fbuf(e, TD); b.x = fbuf(e, TD); b.xpre = fbuf(e, TD);
+    b.stack = fbuf(e, 8 * TD); b.bank = fbuf(e, 8 * TD);
+    b.mixed = fbuf(e, 3 * TD); b.parts = fbuf(e, 3 * TD); b.xn = fbuf(e, 3 * TD); b.msgs = fbuf(e, 4 * TD);
+    b.q = fbuf(e, (size_t)TMAX * e.H * e.HD); b.g = fbuf(e, (size_t)TMAX * e.H * e.HD);
+    b.ao = fbuf(e, (size_t)TMAX * e.H * e.HD); b.ag = fbuf(e, (size_t)TMAX * e.H * e.HD);
+    b.k = fbuf(e, (size_t)TMAX * KVD); b.v = fbuf(e, (size_t)TMAX * KVD);
+    b.kk = fbuf(e, (size_t)TMAX * KVD); b.vv = fbuf(e, (size_t)TMAX * KVD);
+    b.r = fbuf(e, (size_t)TMAX * e.H * e.DREL); b.sink = fbuf(e, (size_t)TMAX * e.H);
+    b.dynk = fbuf(e, (size_t)TMAX * e.KV * e.CONV); b.dynv = fbuf(e, (size_t)TMAX * e.KV * e.CONV);
+    b.attn = fbuf(e, TD); b.resid = fbuf(e, TD); b.hidden = fbuf(e, TD); b.hidden2 = fbuf(e, TD);
+    b.hn = fbuf(e, TD); b.mo = fbuf(e, TD); b.xnew = fbuf(e, TD);
+    b.pair = fbuf(e, 3 * 2 * TD); b.hid = fbuf(e, (size_t)3 * TMAX * 128);
+    b.score = fbuf(e, (size_t)TMAX * 256); b.idx = fbuf(e, (size_t)TMAX * 16); b.wts = fbuf(e, (size_t)TMAX * 16);
+    b.act = fbuf(e, (size_t)TMAX * e.TOPK * e.FF);
 }
 
 // ------------------------------------------------------------------------------------------------ dispatch helpers
@@ -315,6 +351,45 @@ struct Enc {
     void threads(uint32_t n) {
         if (skip) return;
         [c dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(n, 256), 1, 1)];
+    }
+    void tgs2(uint32_t nx, uint32_t ny, uint32_t t) {
+        if (skip) return;
+        [c dispatchThreadgroups:MTLSizeMake(nx, ny, 1) threadsPerThreadgroup:MTLSizeMake(t, 1, 1)];
+    }
+    void rows(id<MTLBuffer> src, size_t so, uint32_t sld, id<MTLBuffer> dst, size_t dof, uint32_t dld, uint32_t n,
+              uint32_t r) {
+        pipe("copyrows"); buf(src, 0, so * 4); buf(dst, 1, dof * 4); RowsP p{n, sld, dld, r}; bytes(p, 2); threads(n * r);
+    }
+    void qmm(const Lin& l, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, bool round, uint32_t T) {
+        pipe("qmm8"); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, xo * 4); buf(y, 4);
+        QmmP p{l.N, l.K, round ? 1u : 0u, 1.0f, T, l.K, l.N}; bytes(p, 5); tgs2((l.N + 7) / 8, (T + 7) / 8, 256);
+    }
+    void mvb(id<MTLBuffer> w, uint32_t N, uint32_t K, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, bool round,
+             uint32_t T) {
+        pipe("mv_bf16b"); buf(w, 0); buf(x, 1, xo * 4); buf(y, 2);
+        QmmP p{N, K, round ? 1u : 0u, 1.0f, T, K, N}; bytes(p, 3); tgs2((N + 7) / 8, (T + 7) / 8, 256);
+    }
+    void residualb(id<MTLBuffer> states, uint32_t R, id<MTLBuffer> query, size_t qo, uint32_t Q, id<MTLBuffer> out,
+                   bool normalize, uint32_t T) {
+        ResBP p{e.D, R, Q, normalize ? 1u : 0u, T * e.D};
+        pipe("ares1b"); buf(states, 0); buf(query, 1, qo * 4); buf(out, 2); bytes(p, 3); tgs(T, 256);
+    }
+    // n controllers (weights w[c]) per token; x part c at xo[c] (floats), m part c at mo + c*T*D, out part c at c*T*D
+    void controllerb(uint32_t n, id<MTLBuffer> x, const size_t* xo, id<MTLBuffer> m, size_t mo,
+                     id<MTLBuffer> __strong const* const* w, id<MTLBuffer> out, uint32_t T) {
+        CtlBP p{e.D, e.rank, e.eps, (uint32_t)xo[0], (uint32_t)xo[n > 1 ? 1 : 0], (uint32_t)xo[n > 2 ? 2 : 0], T, n};
+        auto W = [&](int c, int k) { return w[c < (int)n ? c : 0][k]; };
+        pipe("ctl_pairb"); buf(x, 0); buf(m, 1, mo * 4); buf(e.b.pair, 2); bytes(p, 3); tgs2(n, T, 256);
+        pipe("ctl_downb"); buf(e.b.pair, 0); buf(W(0, 0), 1); buf(W(1, 0), 2); buf(W(2, 0), 3); buf(e.b.hid, 4);
+        bytes(p, 5); tgs2(n * ((e.rank + 1) / 2), T, 256);
+        pipe("ctl_outb"); buf(x, 0); buf(m, 1, mo * 4); buf(e.b.hid, 2);
+        buf(W(0, 1), 3); buf(W(1, 1), 4); buf(W(2, 1), 5); buf(W(0, 2), 6); buf(W(1, 2), 7); buf(W(2, 2), 8);
+        buf(out, 9); bytes(p, 10); tgs2(n * ((e.D + 7) / 8), T, 256);
+    }
+    void sconvb(id<MTLBuffer> st, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> res, id<MTLBuffer> out, uint32_t C,
+                bool round, uint32_t T) {
+        pipe("sconvb"); buf(st, 0); buf(w, 1); buf(x, 2); buf(res ? res : x, 3); buf(out, 4);
+        ConvBP p{C, e.CONV, sqrtf(float(e.CONV + 1)), res ? 1u : 0u, round ? 1u : 0u, T}; bytes(p, 5); threads(C);
     }
     void copy(id<MTLBuffer> src, size_t so, id<MTLBuffer> dst, size_t dof, uint32_t n) {
         pipe("copyv"); buf(src, 0, so * 4); buf(dst, 1, dof * 4); bytes(n, 2); threads(n);
@@ -510,6 +585,163 @@ static void forward(Engine& e, int token, uint32_t pos, bool dump) {
     }
 }
 
+// A chunk of T prompt tokens (T <= TMAX) at positions pos0.., layer by layer: the same operations as forward() for
+// each token, with the weights of the dense products read once per 8 tokens and one command buffer per chunk.
+// Leaves the argmax of the last token in amv/ami. dump: visit states into b.dump [T][visits+1][D], internals of
+// e.dump_visit into b.inner [T][inner_len].
+static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool dump) {
+    @autoreleasepool {
+        auto& b = e.b;
+        memcpy(b.ids.contents, ids, T * sizeof(int));
+        id<MTLCommandBuffer> cb = [e.q commandBuffer];
+        Enc E{e, [cb computeCommandEncoder]};
+        const uint32_t D = e.D, KVD = e.KV * e.HD, TD = T * D, NV1 = (uint32_t)e.visits.size() + 1;
+        E.pipe("embed8b"); E.buf(e.embed.w, 0); E.buf(e.embed.s, 1); E.buf(e.embed.b, 2); E.buf(b.ids, 3);
+        E.buf(b.h, 4); EmbBP ep{D, T}; E.bytes(ep, 5); E.threads(TD);
+        E.norm(b.h, 0, e.embed_norm, b.x, 0, T, true, e.eps);
+        uint32_t nb = 0, prelude_nb = 0, nbank = 0;
+        bool have_bank = false;
+        for (size_t vi = 0; vi < e.visits.size(); ++vi) {
+            Visit& v = e.visits[vi];
+            const int li = v.layer;
+            Layer& l = e.layers[li];
+            if ((uint32_t)li == e.core_start) {
+                if (vi == (size_t)li) { E.copy(b.x, 0, b.xpre, 0, TD); prelude_nb = nb; }
+                else {
+                    nbank = 0;
+                    for (uint32_t r = prelude_nb + 1; r < nb; ++r) E.copy(b.stack, (size_t)r * TD, b.bank, (size_t)(nbank++) * TD, TD);
+                    E.copy(b.x, 0, b.bank, (size_t)(nbank++) * TD, TD);
+                    E.norm(b.bank, 0, nil, b.bank, 0, nbank * T, false, 1e-6f);
+                    E.copy(b.xpre, 0, b.x, 0, TD);
+                    nb = prelude_nb;
+                    have_bank = true;
+                }
+            }
+            if (dump) E.rows(b.x, 0, D, b.dump, vi * D, NV1 * D, D, T);
+            const bool msg = have_bank && (uint32_t)li < e.core_end;
+            if (msg) E.residualb(b.bank, nbank, e.msg_queries, (size_t)(li - e.core_start) * 4 * D, 4, b.msgs, false, T);
+            uint32_t Q = 1;
+            if (li == 0) E.copy(b.x, 0, b.mixed, 0, TD);
+            else {
+                E.copy(b.x, 0, b.stack, (size_t)nb * TD, TD);
+                E.residualb(b.stack, nb + 1, l.attn_query, 0, l.attn_q, b.mixed, true, T);
+                Q = l.attn_q;
+            }
+            size_t src[3];
+            for (int j = 0; j < 3; ++j) src[j] = (size_t)std::min<int>(j, Q - 1) * TD;
+            id<MTLBuffer> pb = b.mixed;
+            const bool three = msg || !l.sliding;
+            if (msg) {
+                id<MTLBuffer> __strong const* w3[3] = {l.ctl[0], l.ctl[1], l.ctl[2]};
+                E.controllerb(3, b.mixed, src, b.msgs, 0, w3, b.parts, T);
+                pb = b.parts;
+                for (int j = 0; j < 3; ++j) src[j] = (size_t)j * TD;
+            }
+            if (!three) E.norm(pb, src[0], l.q_in_norm, b.xn, 0, T, true, e.eps);
+            else {
+                id<MTLBuffer> nw[3] = {l.q_in_norm, l.sliding ? l.q_in_norm : l.k_in_norm, l.sliding ? l.q_in_norm : l.v_in_norm};
+                for (int j = 0; j < 3; ++j) E.norm(pb, src[j], nw[j], b.xn, (size_t)j * TD, T, true, e.eps);
+            }
+            const size_t xq = 0, xk = three ? TD : 0, xv = three ? 2 * (size_t)TD : 0;
+            E.qmm(l.q, b.xn, xq, b.q, true, T);
+            E.qmm(l.k, b.xn, xk, b.k, true, T);
+            E.qmm(l.v, b.xn, xv, b.v, true, T);
+            E.qmm(l.r, b.xn, xq, b.r, true, T);
+            E.qmm(l.gate, b.xn, xq, b.g, true, T);
+            E.mvb(l.sink, e.H, D, b.xn, xq, b.sink, true, T);
+            if (l.sliding) {
+                E.sconvb(v.st[0], l.kconv, b.k, nil, b.kk, KVD, true, T);
+                E.sconvb(v.st[1], l.vconv, b.v, nil, b.vv, KVD, true, T);
+            } else {
+                E.mvb(l.kdyn, e.KV * e.CONV, D, b.xn, xk, b.dynk, true, T);
+                E.mvb(l.vdyn, e.KV * e.CONV, D, b.xn, xv, b.dynv, true, T);
+                DConvBP dp{KVD, e.CONV, e.HD, sqrtf(float(2 * e.CONV + 1)), T, e.KV * e.CONV};
+                E.pipe("dconvb"); E.buf(v.st[0], 0); E.buf(l.kstatic, 1); E.buf(b.dynk, 2); E.buf(b.k, 3); E.buf(b.kk, 4);
+                E.bytes(dp, 5); E.threads(KVD);
+                E.pipe("dconvb"); E.buf(v.st[1], 0); E.buf(l.vstatic, 1); E.buf(b.dynv, 2); E.buf(b.v, 3); E.buf(b.vv, 4);
+                E.bytes(dp, 5); E.threads(KVD);
+            }
+            PrepBP pp{e.H, e.KV, e.clip, e.rel_clip, e.eps, l.sliding ? 0u : 1u, e.log_alpha, e.log_floor, pos0, v.cap};
+            E.pipe("prep_headsb"); E.buf(b.q, 0); E.buf(b.kk, 1); E.buf(b.vv, 2); E.buf(b.r, 3); E.buf(l.q_scale, 4);
+            E.buf(l.rel_scale, 5); E.buf(v.kc, 6); E.buf(v.vc, 7); E.bytes(pp, 8);
+            E.tgs2(e.H + 2 * e.KV + e.H, T, 32);
+            AttBP ap{e.H, e.KV, pos0, v.cap, l.sliding ? e.WIN : e.EXT, 1.0f / sqrtf(float(e.HD)), l.sliding ? 1u : 0u, e.WIN};
+            E.pipe("attendb"); E.buf(b.q, 0); E.buf(b.r, 1); E.buf(v.kc, 2); E.buf(v.vc, 3); E.buf(l.rel_proj, 4);
+            E.buf(b.sink, 5); E.buf(b.ao, 6); E.bytes(ap, 7); E.tgs2(e.H, T, 256);
+            uint32_t n = T * e.H * e.HD;
+            E.pipe("gate_mul"); E.buf(b.ao, 0); E.buf(b.g, 1); E.buf(b.ag, 2); E.bytes(n, 3); E.threads(n);
+            E.qmm(l.o, b.ag, 0, b.attn, true, T);
+            E.sconvb(v.st[2], l.attn_conv, b.attn, l.boundary ? nil : b.x, b.resid, D, false, T);
+            if (l.boundary) { E.copy(b.x, 0, b.stack, (size_t)nb * TD, TD); ++nb; }
+            E.copy(b.resid, 0, b.stack, (size_t)nb * TD, TD);
+            E.residualb(b.stack, nb + 1, l.mlp_query, 0, 1, b.hidden, true, T);
+            id<MTLBuffer> hb = b.hidden;
+            if (msg) {
+                const size_t xo1[1] = {0};
+                id<MTLBuffer> __strong const* w1[1] = {l.ctl[3]};
+                E.controllerb(1, b.hidden, xo1, b.msgs, 3 * (size_t)TD, w1, b.hidden2, T);
+                hb = b.hidden2;
+            }
+            E.norm(hb, 0, l.post_norm, b.hn, 0, T, true, e.eps);
+            RouteBP rp{e.E, D, e.TOPK, e.route_scale, T};
+            E.pipe("route_scoresb"); E.buf(b.hn, 0); E.buf(l.gate_w, 1); E.buf(b.score, 2); E.bytes(rp, 3);
+            E.tgs2((e.E + 7) / 8, (T + 7) / 8, 256);
+            E.pipe("route_topkb"); E.buf(b.score, 0); E.buf(l.gate_bias, 1); E.buf(b.idx, 2); E.buf(b.wts, 3);
+            E.bytes(rp, 4); E.tgs(T, 256);
+            MoeP mp{e.FF, D, e.TOPK, l.eg.fmt, e.gcap, e.ucap};
+            E.pipe("moe_gate_upb");
+            E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
+            E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
+            E.buf(b.hn, 10); E.buf(b.idx, 11); E.buf(b.act, 12); E.bytes(mp, 13);
+            E.tgs2((e.FF * e.TOPK + 7) / 8, T, 256);
+            MoeP dp{D, e.FF, e.TOPK, l.ed.fmt, e.gcap, e.ucap};
+            E.pipe("moe_downb");
+            E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
+            E.buf(b.act, 5); E.buf(b.idx, 6); E.buf(b.wts, 7); E.buf(b.mo, 8); E.bytes(dp, 9);
+            E.tgs2((D + 7) / 8, T, 256);
+            E.sconvb(v.st[3], l.mlp_conv, b.mo, b.resid, b.xnew, D, true, T);
+            if (dump && (int)vi == e.dump_visit) {
+                const uint32_t IL = (uint32_t)e.inner_len, HQ = e.H * e.HD, HR = e.H * e.DREL;
+                size_t o = 0;
+                E.rows(b.xn, xq, D, b.inner, o, IL, D, T); o += D;
+                E.rows(b.q, 0, HQ, b.inner, o, IL, HQ, T); o += HQ;
+                for (uint32_t t = 0; t < T; ++t) {
+                    const size_t slot = (size_t)((pos0 + t) % v.cap) * KVD * 2, ot = (size_t)t * IL + o;
+                    uint32_t nk = KVD;
+                    E.pipe("cvt_bf16"); E.buf(v.kc, 0, slot); E.buf(b.inner, 1, ot * 4); E.bytes(nk, 2); E.threads(nk);
+                    E.pipe("cvt_bf16"); E.buf(v.vc, 0, slot); E.buf(b.inner, 1, (ot + KVD) * 4); E.bytes(nk, 2); E.threads(nk);
+                }
+                o += 2 * KVD;
+                E.rows(b.r, 0, HR, b.inner, o, IL, HR, T); o += HR;
+                E.rows(b.attn, 0, D, b.inner, o, IL, D, T); o += D;
+                E.rows(b.resid, 0, D, b.inner, o, IL, D, T); o += D;
+                E.rows(b.hn, 0, D, b.inner, o, IL, D, T); o += D;
+                E.rows(b.mo, 0, D, b.inner, o, IL, D, T); o += D;
+                for (uint32_t t = 0; t < T; ++t) {
+                    uint32_t nt = e.TOPK;
+                    E.pipe("cvt_int"); E.buf(b.idx, 0, (size_t)t * 16 * 4); E.buf(b.inner, 1, ((size_t)t * IL + o) * 4);
+                    E.bytes(nt, 2); E.threads(nt);
+                }
+                o += e.TOPK;
+                E.rows(b.wts, 0, 16, b.inner, o, IL, e.TOPK, T);
+            }
+            E.copy(b.xnew, 0, b.x, 0, TD);
+        }
+        E.copy(b.x, 0, b.stack, (size_t)nb * TD, TD);
+        E.residualb(b.stack, nb + 1, e.final_query, 0, 1, b.hidden, true, T);
+        E.norm(b.hidden, 0, e.final_norm, b.hn, 0, T, true, e.eps);
+        if (dump) E.rows(b.hn, 0, D, b.dump, e.visits.size() * D, NV1 * D, D, T);
+        E.qmv(e.head, b.hn, (size_t)(T - 1) * D, e.logits, 0, false);
+        uint32_t Vu = e.Vu; float cap = e.cap;
+        E.pipe("softcap_argmax1"); E.buf(e.logits, 0); E.buf(e.amv, 1); E.buf(e.ami, 2); E.bytes(Vu, 3); E.bytes(cap, 4);
+        E.tgs((Vu + 1023) / 1024, 256);
+        [E.c endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) die(std::string("GPU: ") + [[cb.error description] UTF8String]);
+    }
+}
+
 static int argmax(Engine& e) {
     const uint32_t n = (e.Vu + 1023) / 1024;
     const float* v = (const float*)e.amv.contents;
@@ -589,15 +821,28 @@ int main(int argc, char** argv) {
         FILE* df = dump_path.empty() ? nullptr : fopen(dump_path.c_str(), "wb");
         int tok = 0;
         auto tp = std::chrono::steady_clock::now();
-        for (size_t i = 0; i < ids.size(); ++i) {
-            forward(e, ids[i], (uint32_t)i, df != nullptr);
-            if (df) fwrite(e.dump.contents, 4, (e.visits.size() + 1) * e.D, df);
-            if (df && e.dump_visit >= 0) {
-                static FILE* inf = fopen((dump_path + ".inner").c_str(), "wb");
-                fwrite(e.inner.contents, 4, e.inner_len, inf);
-                fflush(inf);
+        // BIHABA_INK_LAMA=prefill: prompt token by token through forward() (comparison)
+        const bool satu = g_old.count("prefill") > 0;
+        FILE* inf = (df && e.dump_visit >= 0) ? fopen((dump_path + ".inner").c_str(), "wb") : nullptr;
+        if (df && !satu) {
+            e.b.dump = fbuf(e, (size_t)TMAX * (e.visits.size() + 1) * e.D);
+            e.b.inner = fbuf(e, (size_t)TMAX * e.inner_len);
+        }
+        if (satu) {
+            for (size_t i = 0; i < ids.size(); ++i) {
+                forward(e, ids[i], (uint32_t)i, df != nullptr);
+                if (df) fwrite(e.dump.contents, 4, (e.visits.size() + 1) * e.D, df);
+                if (inf) fwrite(e.inner.contents, 4, e.inner_len, inf);
+            }
+        } else {
+            for (size_t i = 0; i < ids.size(); i += TMAX) {
+                const uint32_t T = (uint32_t)std::min<size_t>(TMAX, ids.size() - i);
+                prefill(e, ids.data() + i, T, (uint32_t)i, df != nullptr);
+                if (df) fwrite(e.b.dump.contents, 4, (size_t)T * (e.visits.size() + 1) * e.D, df);
+                if (inf) fwrite(e.b.inner.contents, 4, (size_t)T * e.inner_len, inf);
             }
         }
+        if (inf) fclose(inf);
         tok = argmax(e);
         if (df) fclose(df);
         auto td = std::chrono::steady_clock::now();
@@ -613,8 +858,8 @@ int main(int argc, char** argv) {
         printf("▸ inkling ids:");
         for (int t : out) printf(" %d", t);
         printf("\n");
-        fprintf(stderr, "▸ prompt %zu token dalam %.2f s (%.1f tok/s, satu per satu); decode %d token, %.1f tok/s\n",
-                ids.size(), pf, ids.size() / pf, n - 1, n > 1 ? (n - 1) / dc : 0.0);
+        fprintf(stderr, "▸ prompt %zu token dalam %.2f s (%.1f tok/s, %s); decode %d token, %.1f tok/s\n",
+                ids.size(), pf, ids.size() / pf, satu ? "satu per satu" : "per potongan", n - 1, n > 1 ? (n - 1) / dc : 0.0);
     }
     return 0;
 }
