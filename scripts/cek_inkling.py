@@ -8,9 +8,10 @@
    selisih relatif per kunjungan, untuk tiap posisi. Kunjungan pertama yang menyimpang ditunjukkan.
 2. Greedy: token engine dibandingkan dengan token mlx-vlm di acuan.json (scripts/acuan_inkling.py), dan kecepatan
    decode dengan decode median mlx-vlm.
-3. --dalam V (V = kunjungan 0 atau 5): bagian dalam kunjungan itu dibandingkan dengan kunci lapis<i>_* dump
-   (dump_<prompt>_l0.npz untuk 0, dump_<prompt>.npz untuk 5): masukan attention, q/k/v/r, keluaran attention,
-   residual, masukan dan keluaran MoE, expert terpilih dan bobotnya.
+3. --dalam V (V = kunjungan 0-17 atau 42-47): bagian dalam kunjungan itu dibandingkan dengan kunci lapis<i>_* dump
+   (dump_<prompt>_l<lapis>.npz, dibuat dump_inkling.py --lapis): masukan attention, q/k/v/r, keluaran attention,
+   residual, masukan dan keluaran MoE, expert terpilih dan bobotnya. Posisi dengan set expert berbeda dinilai dari
+   jarak skor expert ke-8 dan ke-9 di acuan: < 1e-3 = hampir seri (selisih pembulatan wajar), selain itu salah.
 Butuh numpy (pakai ~/ink-env/bin/python).
 """
 from __future__ import annotations
@@ -27,8 +28,11 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def banding_dalam(dump: Path, acuan_dir: Path, nama: str, v: int) -> bool:
-    lapis = {0: 0, 5: 5}.get(v)
-    berkas = acuan_dir / (f"dump_{nama}_l0.npz" if v == 0 else f"dump_{nama}.npz")
+    # kunjungan 0-17 = kunjungan pertama lapis 0-17; 42-47 = lapis 18-23; ulangan loop tidak punya acuan dalam
+    lapis = v if v < 18 else (v - 24 if v >= 42 else None)
+    berkas = acuan_dir / f"dump_{nama}_l{lapis}.npz"
+    if lapis == 5 and not berkas.exists():
+        berkas = acuan_dir / f"dump_{nama}.npz"   # nama lama
     if lapis is None or not berkas.exists():
         print(f"(tidak ada acuan bagian dalam untuk kunjungan {v})")
         return True
@@ -52,9 +56,16 @@ def banding_dalam(dump: Path, acuan_dir: Path, nama: str, v: int) -> bool:
         rf = z[f"lapis{lapis}_{nama_b}"].reshape(T, -1).astype(np.float64)
         o += n
         if nama_b == "moe_idx":
-            beda = sum(set(e[t].astype(int)) != set(rf[t].astype(int)) for t in range(T))
-            print(f"  {nama_b:10s} set expert berbeda di {beda}/{T} posisi")
-            ok &= beda == 0
+            pos = [t for t in range(T) if set(e[t].astype(int)) != set(rf[t].astype(int))]
+            print(f"  {nama_b:10s} set expert berbeda di {len(pos)}/{T} posisi")
+            gk = f"lapis{lapis}_moe_gap"
+            if pos and gk in z:   # jarak skor expert ke-8 dan ke-9 di acuan; < 1e-3 = hampir seri (ambang ditetapkan dulu)
+                gap = z[gk].reshape(T)
+                for t in pos:
+                    print(f"             posisi {t}: jarak skor {gap[t]:.3g} -> {'hampir seri' if gap[t] < 1e-3 else 'BUKAN seri'}")
+                ok &= all(gap[t] < 1e-3 for t in pos)
+            else:
+                ok &= not pos
             continue
         if nama_b == "moe_w":   # urutan expert bisa berbeda: bandingkan bobot terurut
             e, rf = np.sort(e, -1), np.sort(rf, -1)
