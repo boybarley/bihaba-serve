@@ -1060,3 +1060,66 @@ kernel void qmv8r4(device const uint* W [[buffer(0)]], device const ushort* S [[
         if (lane == 0 && n0 + r < p.N) y[n0 + r] = p.round_out ? rbf(a * p.mul) : a * p.mul;
     }
 }
+
+// gate and up of one expert row in one loop: x read once for both (NVFP4 or affine 4-bit).
+inline float2 dot_expert_gu(uint fmt, device const uint* GW, device const uchar* GS8, device const ushort* GS,
+                            device const ushort* GB, device const uint* UW, device const uchar* US8,
+                            device const ushort* US, device const ushort* UB, ulong row, uint K,
+                            device const float* x, uint lane) {
+    const uint words = K / 8;
+    device const uint* gw = GW + row * words;
+    device const uint* uw = UW + row * words;
+    float ga = 0.0f, ua = 0.0f;
+    if (fmt == 1) {
+        device const uchar* gs = GS8 + row * (K / 16);
+        device const uchar* us = US8 + row * (K / 16);
+        for (uint i = lane; i < words; i += 32) {
+            const uint g = gw[i], u = uw[i];
+            const float4 x0 = *(device const float4*)(x + i * 8), x1 = *(device const float4*)(x + i * 8 + 4);
+            const float gp = fp4s(g) * x0.x + fp4s(g >> 4) * x0.y + fp4s(g >> 8) * x0.z + fp4s(g >> 12) * x0.w
+                           + fp4s(g >> 16) * x1.x + fp4s(g >> 20) * x1.y + fp4s(g >> 24) * x1.z + fp4s(g >> 28) * x1.w;
+            const float up = fp4s(u) * x0.x + fp4s(u >> 4) * x0.y + fp4s(u >> 8) * x0.z + fp4s(u >> 12) * x0.w
+                           + fp4s(u >> 16) * x1.x + fp4s(u >> 20) * x1.y + fp4s(u >> 24) * x1.z + fp4s(u >> 28) * x1.w;
+            ga += e4m3(gs[i / 2]) * 16384.0f * gp;
+            ua += e4m3(us[i / 2]) * 16384.0f * up;
+        }
+    } else {
+        device const ushort* gs = GS + row * (K / 64); device const ushort* gb = GB + row * (K / 64);
+        device const ushort* us = US + row * (K / 64); device const ushort* ub = UB + row * (K / 64);
+        for (uint i = lane; i < words; i += 32) {
+            const uint g = gw[i], u = uw[i];
+            const float4 x0 = *(device const float4*)(x + i * 8), x1 = *(device const float4*)(x + i * 8 + 4);
+            const float gsc = bf(gs[i / 8]), gbi = bf(gb[i / 8]), usc = bf(us[i / 8]), ubi = bf(ub[i / 8]);
+            const float xs[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            for (uint j = 0; j < 8; ++j) {
+                ga += (gsc * float((g >> (4 * j)) & 0xf) + gbi) * xs[j];
+                ua += (usc * float((u >> (4 * j)) & 0xf) + ubi) * xs[j];
+            }
+        }
+    }
+    return float2(simd_sum(ga), simd_sum(ua));
+}
+kernel void moe_gate_up3(device const uint* GW [[buffer(0)]], device const uchar* GS8 [[buffer(1)]],
+                         device const ushort* GS [[buffer(2)]], device const ushort* GB [[buffer(3)]],
+                         device const float* GG [[buffer(4)]],
+                         device const uint* UW [[buffer(5)]], device const uchar* US8 [[buffer(6)]],
+                         device const ushort* US [[buffer(7)]], device const ushort* UB [[buffer(8)]],
+                         device const float* UG [[buffer(9)]],
+                         device const float* x [[buffer(10)]], device const int* idx [[buffer(11)]],
+                         device float* act [[buffer(12)]], constant MoeP& p [[buffer(13)]],
+                         uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint r = tg * 8 + sg;
+    if (r >= p.N * p.topk) return;
+    const uint k = r / p.N, n = r % p.N;
+    const uint e = uint(idx[k]);
+    const float2 gu = dot_expert_gu(p.fmt, GW, GS8, GS, GB, UW, US8, US, UB, (ulong)e * p.N + n, p.K, x, lane);
+    if (lane == 0) {
+        float g = gu.x, u = gu.y;
+        if (p.fmt == 1) { g *= GG[e]; u *= UG[e]; }
+        g = rbf(g); u = rbf(u);
+        const float a = metal::precise::tanh(g / p.gcap) * p.gcap * (1.0f / (1.0f + metal::precise::exp(-g)))
+                      * metal::precise::tanh(u / p.ucap) * p.ucap;
+        act[k * p.N + n] = rbf(a);
+    }
+}

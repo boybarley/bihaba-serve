@@ -12,9 +12,9 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-KERNELS = ["qmv8r4", "mv_bf16", "rmsnorm", "ares1", "ctl_pair3", "ctl_down3", "ctl_out3", "ctl_pair", "ctl_down4",
+KERNELS = ["qmv8", "mv_bf16", "rmsnorm", "ares1", "ctl_pair3", "ctl_down3", "ctl_out3", "ctl_pair", "ctl_down4",
            "ctl_out_sg", "sconv", "dconv", "prep_heads", "attend", "gate_mul", "route_scores", "route_topk",
-           "moe_gate_up2", "moe_down2", "copyv", "softcap_argmax1"]
+           "moe_gate_up3", "moe_down2", "copyv", "softcap_argmax1"]
 
 
 def run(model, n, skip):

@@ -318,8 +318,8 @@ struct Enc {
         pipe("copyv"); buf(src, 0, so * 4); buf(dst, 1, dof * 4); bytes(n, 2); threads(n);
     }
     void qmv(const Lin& l, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, size_t yo, bool round) {
-        pipe("qmv8r4"); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, xo * 4); buf(y, 4, yo * 4);
-        QmvP p{l.N, l.K, round ? 1u : 0u, 1.0f}; bytes(p, 5); tgs((l.N + 31) / 32, 256);
+        pipe("qmv8"); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, xo * 4); buf(y, 4, yo * 4);
+        QmvP p{l.N, l.K, round ? 1u : 0u, 1.0f}; bytes(p, 5); tgs((l.N + 7) / 8, 256);
     }
     void mv(id<MTLBuffer> w, uint32_t N, uint32_t K, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, bool round) {
         pipe("mv_bf16"); buf(w, 0); buf(x, 1, xo * 4); buf(y, 2);
@@ -460,7 +460,7 @@ static void forward(Engine& e, int token, uint32_t pos, bool dump) {
             E.pipe("route_topk"); E.buf(e.score, 0); E.buf(l.gate_bias, 1); E.buf(e.idx, 2); E.buf(e.wts, 3);
             E.bytes(rp, 4); E.tgs(1, 256);
             MoeP mp{e.FF, D, e.TOPK, l.eg.fmt, e.gcap, e.ucap};
-            E.pipe("moe_gate_up2");
+            E.pipe("moe_gate_up3");
             E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
             E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
             E.buf(e.hn, 10); E.buf(e.idx, 11); E.buf(e.act, 12); E.bytes(mp, 13);
