@@ -292,18 +292,23 @@ static void init(Engine& e, const std::string& dir) {
 }
 
 // ------------------------------------------------------------------------------------------------ dispatch helpers
+// BIHABA_INK_SKIP=k1,k2: skip the dispatches of these kernels (profiling only; the output is then wrong)
+static std::set<std::string> g_skip;
 struct Enc {
     Engine& e;
     id<MTLComputeCommandEncoder> c;
+    bool skip = false;
     void pipe(const char* n) {
         auto it = e.ps.find(n);
         if (it == e.ps.end()) die(std::string("kernel tidak ada: ") + n);
+        skip = g_skip.count(n) > 0;
         [c setComputePipelineState:it->second];
     }
     void buf(id<MTLBuffer> b, int i, size_t off = 0) { [c setBuffer:b offset:off atIndex:i]; }
     template <class P> void bytes(const P& p, int i) { [c setBytes:&p length:sizeof(P) atIndex:i]; }
-    void tgs(uint32_t n, uint32_t t) { [c dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(t, 1, 1)]; }
+    void tgs(uint32_t n, uint32_t t) { if (skip) return; [c dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(t, 1, 1)]; }
     void threads(uint32_t n) {
+        if (skip) return;
         [c dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(n, 256), 1, 1)];
     }
     void copy(id<MTLBuffer> src, size_t so, id<MTLBuffer> dst, size_t dof, uint32_t n) {
@@ -518,6 +523,11 @@ int main(int argc, char** argv) {
         }
         if (ids.empty()) die("tidak ada token masukan (--ids)");
         if (const char* dv = getenv("BIHABA_INK_DUMP_VISIT")) e.dump_visit = atoi(dv);
+        if (const char* sk = getenv("BIHABA_INK_SKIP")) {
+            std::string s = sk; size_t a = 0;
+            while (a <= s.size()) { size_t b = s.find(',', a); if (b == std::string::npos) b = s.size();
+                if (b > a) g_skip.insert(s.substr(a, b - a)); a = b + 1; }
+        }
         e.dev = MTLCreateSystemDefaultDevice();
         e.q = [e.dev newCommandQueue];
         // kernels
