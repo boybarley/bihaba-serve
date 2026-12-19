@@ -322,7 +322,7 @@ struct Enc {
         pipe("attn_residual"); buf(states, 0); buf(query, 1, qo * 4); buf(out, 2);
         ResP p{e.D, R, Q, normalize ? 1u : 0u}; bytes(p, 3); tgs(1, 256);
     }
-    void controller(id<MTLBuffer> x, size_t xo, id<MTLBuffer> m, size_t mo, id<MTLBuffer>* w, id<MTLBuffer> out,
+    void controller(id<MTLBuffer> x, size_t xo, id<MTLBuffer> m, size_t mo, id<MTLBuffer> __strong const* w, id<MTLBuffer> out,
                     size_t oo) {
         pipe("msg_controller"); buf(x, 0, xo * 4); buf(m, 1, mo * 4); buf(w[0], 2); buf(w[1], 3); buf(w[2], 4);
         buf(out, 5, oo * 4); CtlP p{e.D, e.rank, e.eps}; bytes(p, 6); tgs(1, 256);
