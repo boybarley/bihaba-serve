@@ -49,7 +49,7 @@ struct MmP { uint32_t N, K, T, ldx, ldy, has_bias; };
 struct LnP { uint32_t D; float eps; };
 struct VEmbP { uint32_t D, M; };
 struct VRopeP { uint32_t N, heads; };
-struct VAttP { uint32_t N, heads; float scale; };
+struct VAttP { uint32_t N, heads; float scale; uint32_t dbg = 0; };
 struct VScP { uint32_t D, n; };
 struct ScatP { uint32_t D, m; };
 struct SumKP { uint32_t N, topk, T; };
@@ -1107,7 +1107,7 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
             if (!getenv("BIHABA_INK_VATTN_MMA")) {   // matrix attention is off until --uji-vattn passes
                 E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.tgs2(e.vH, N, 256);
             } else {
-                E.pipe("vis_attn_mma"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4);
+                E.pipe("vis_attn_mma"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.buf(ao, 5);
                 E.tgs2((N + 31) / 32, e.vH, 128);
             }
             if (k0) keep(ao, ND);
@@ -1167,24 +1167,32 @@ static int argmax(Engine& e) {
 
 // --uji-vattn: ViT attention kernels on random data against a double-precision CPU reference (no model needed)
 static void uji_vattn(Engine& e) {
+    {
+        id<MTLComputePipelineState> ps = e.ps["vis_attn_mma"];
+        fprintf(stderr, "▸ vis_attn_mma: maks %lu thread per threadgroup, memori threadgroup statis %lu byte, SIMD %lu\n",
+                (unsigned long)ps.maxTotalThreadsPerThreadgroup, (unsigned long)ps.staticThreadgroupMemoryLength,
+                (unsigned long)ps.threadExecutionWidth);
+    }
     for (uint32_t N : {77u, 1100u}) {
         const uint32_t H = 2, HD = H * 64;
         const float scale = 0.125f;
         id<MTLBuffer> q = fbuf(e, (size_t)N * HD), k = fbuf(e, (size_t)N * HD), v = fbuf(e, (size_t)N * HD);
         id<MTLBuffer> o1 = fbuf(e, (size_t)N * HD), o2 = fbuf(e, (size_t)N * HD), sb = fbuf(e, 32 * 32);
+        id<MTLBuffer> st2 = fbuf(e, (size_t)N * H * 2);
         uint32_t st = 12345u;
         auto rnd = [&]() { st = st * 1664525u + 1013904223u; return rbf_host(float(st >> 8) / float(1u << 24) * 4.0f - 2.0f); };
         float* Q = (float*)q.contents; float* K = (float*)k.contents; float* V = (float*)v.contents;
         for (size_t i = 0; i < (size_t)N * HD; ++i) { Q[i] = rnd(); K[i] = rnd(); V[i] = rnd(); }
         id<MTLCommandBuffer> cb = [e.q commandBuffer];
         Enc E{e, [cb computeCommandEncoder]};
-        VAttP ap{N, H, scale};
+        VAttP ap{N, H, scale, 1u};
         E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(o1, 3); E.bytes(ap, 4); E.tgs2(H, N, 256);
-        E.pipe("vis_attn_mma"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(o2, 3); E.bytes(ap, 4); E.tgs2((N + 31) / 32, H, 128);
+        E.pipe("vis_attn_mma"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(o2, 3); E.bytes(ap, 4); E.buf(st2, 5);
+        E.tgs2((N + 31) / 32, H, 128);
         E.pipe("uji_mma_s"); E.buf(q, 0); E.buf(k, 1); E.buf(sb, 2); E.bytes(ap, 3); E.tgs(1, 128);
         [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.error) die(std::string("GPU: ") + [[cb.error description] UTF8String]);
-        double ds = 0, d1 = 0, d2 = 0, mag = 0;
+        double ds = 0, d1 = 0, d2 = 0, mag = 0, dm = 0, dl = 0;
         const float* S = (const float*)sb.contents;
         for (uint32_t i = 0; i < 32 && i < N; ++i)
             for (uint32_t j = 0; j < 32 && j < N; ++j) {
@@ -1203,6 +1211,9 @@ static void uji_vattn(Engine& e) {
                 }
                 double z = 0;
                 for (uint32_t j = 0; j < N; ++j) { sc[j] = std::exp(sc[j] - m); z += sc[j]; }
+                const float* stv = (const float*)st2.contents + ((size_t)i * H + h) * 2;
+                dm = std::max(dm, std::fabs(m - stv[0]));
+                dl = std::max(dl, std::fabs(z - stv[1]) / z);
                 for (int d = 0; d < 64; ++d) {
                     double a = 0;
                     for (uint32_t j = 0; j < N; ++j) a += sc[j] * V[(size_t)j * HD + h * 64 + d];
@@ -1213,8 +1224,8 @@ static void uji_vattn(Engine& e) {
                     d2 = std::max(d2, std::fabs(a - ((float*)o2.contents)[o]));
                 }
             }
-        fprintf(stderr, "▸ N %u: S ubin pertama (mma) selisih maks %.3g; attention skalar %.3g, mma %.3g (nilai maks %.3g)\n",
-                N, ds, d1, d2, mag);
+        fprintf(stderr, "▸ N %u: S ubin pertama (mma) selisih maks %.3g; statistik baris mma: max %.3g, jumlah rel %.3g; "
+                "attention skalar %.3g, mma %.3g (nilai maks %.3g)\n", N, ds, dm, dl, d1, d2, mag);
     }
 }
 

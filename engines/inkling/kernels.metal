@@ -2231,7 +2231,7 @@ kernel void vis_rope(device float* q [[buffer(0)]], device float* k [[buffer(1)]
 }
 
 // bidirectional attention per (head, token), head dim 64, keys in blocks of 1024 with a running max
-struct VAttP { uint N; uint heads; float scale; };
+struct VAttP { uint N; uint heads; float scale; uint dbg; };   // dbg: vis_attn_mma writes row max, sum
 kernel void vis_attn(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]],
                      device const float* v [[buffer(2)]], device float* out [[buffer(3)]],
                      constant VAttP& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -2314,7 +2314,8 @@ kernel void scatter_rows(device const float* src [[buffer(0)]], device float* ds
 // as vis_attn (one softmax over all keys), only the order of the sums differs.
 kernel void vis_attn_mma(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]],
                          device const float* v [[buffer(2)]], device float* out [[buffer(3)]],
-                         constant VAttP& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                         constant VAttP& p [[buffer(4)]], device float* dbg [[buffer(5)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float Qs[32 * 64], Ks[32 * 64], Vs[32 * 64], Ss[4 * 8 * 32];
@@ -2356,6 +2357,10 @@ kernel void vis_attn_mma(device const float* q [[buffer(0)]], device const float
         ts += simd_shuffle_xor(ts, 2u);
         l = (m == -INFINITY ? 0.0f : l * metal::precise::exp(m - nm)) + ts;
         m = nm;
+    }
+    if (p.dbg && lane % 4 == 0 && q0 + sg * 8 + rr < p.N) {
+        dbg[((q0 + sg * 8 + rr) * p.heads + h) * 2] = m;
+        dbg[((q0 + sg * 8 + rr) * p.heads + h) * 2 + 1] = l;
     }
     // pass 2
     simdgroup_float8x8 o[8];
