@@ -58,6 +58,20 @@ def main() -> int:
             tanda = "  ✓" if c.min() >= 0.999 else "  ✗ di bawah 0.999"
             ok &= c.min() >= 0.999
         print(f"  {nama:7s} kos min {c.min():.6f} (baris {int(c.argmin())}), rata-rata {c.mean():.6f}, rel maks {rel:.3g}{tanda}")
+    l0 = acuan_dir / "vision_l0.npz"
+    f0 = Path(str(dump) + ".l0")
+    if l0.exists() and f0.exists():   # lapis 0 langkah demi langkah (acuan_vision_dalam.py)
+        z0 = np.load(l0)
+        FF = z0["f1"].shape[1]
+        raw0 = np.fromfile(f0, np.float32)
+        print("▸ lapis 0 langkah demi langkah: kosinus minimum, persis sama")
+        o = 0
+        for nama in ("ln1", "q", "k", "v", "qr", "kr", "att", "o", "x1", "ln2", "f1", "g", "f2", "x2"):
+            d = FF if nama in ("f1", "g") else D
+            e = raw0[o:o + N * d].reshape(N, d)
+            o += N * d
+            c = kos(e, z0[nama])
+            print(f"  {nama:4s} kos min {c.min():.7f} (baris {int(c.argmin())}), persis sama {100 * np.mean(e == z0[nama]):6.2f}%")
     ref = j["token"]
     same = 0
     while same < min(len(toks), len(ref)) and toks[same] == ref[same]:

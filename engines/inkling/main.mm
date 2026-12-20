@@ -972,7 +972,7 @@ static inline float rbf_host(float x) {
 
 // One image through the ViT and the adapter: features [rows*cols, D] written to e.feat at row `at`.
 // dbg (optional): emb, layer 0, last layer [N, vD] each, then the features.
-static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* out_count, FILE* dbg) {
+static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* out_count, FILE* dbg, FILE* dbg0) {
     @autoreleasepool {
         const uint32_t P = e.patch * e.merge, rows = (im.h + P - 1) / P, cols = (im.w + P - 1) / P;
         const uint32_t count = rows * cols, M = count * e.merge * e.merge, N = M + 1, vD = e.vD, F = 3 * e.patch * e.patch;
@@ -1060,8 +1060,13 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
         id<MTLBuffer> ao = fbuf(e, (size_t)N * vD), o = fbuf(e, (size_t)N * vD), m1 = fbuf(e, (size_t)N * e.vFF);
         id<MTLBuffer> a1 = fbuf(e, (size_t)count * e.proj_in.N);
         id<MTLBuffer> dbgb = dbg ? fbuf(e, (size_t)3 * N * vD) : nil;
+        // dbg0: layer 0 step by step: ln1 q k v qr kr att o x1 ln2 [N, vD], f1 g [N, FF], f2 x2 [N, vD]
+        const size_t ND = (size_t)N * vD, NF = (size_t)N * e.vFF;
+        id<MTLBuffer> l0 = dbg0 ? fbuf(e, 12 * ND + 2 * NF) : nil;
+        size_t l0o = 0;
         id<MTLCommandBuffer> cb = [e.q commandBuffer];
         Enc E{e, [cb computeCommandEncoder]};
+        auto keep = [&](id<MTLBuffer> src, size_t n) { if (l0) { E.copy(src, 0, l0, l0o, (uint32_t)n); l0o += n; } };
         auto mmq = [&](const Lin& l, id<MTLBuffer> in, size_t io, id<MTLBuffer> out, id<MTLBuffer> bias, uint32_t T) {
             MmP p{l.N, l.K, T, l.K, l.N, bias ? 1u : 0u};
             E.pipe("qmm8sv"); E.buf(l.w, 0); E.buf(l.s, 1); E.buf(l.b, 2); E.buf(in, 3, io * 4); E.buf(out, 4);
@@ -1083,21 +1088,33 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
         }
         for (size_t li = 0; li < e.vl.size(); ++li) {
             VLayer& L = e.vl[li];
+            const bool k0 = li == 0;
             ln(x, L.ln1w, L.ln1b, h);
+            if (k0) keep(h, ND);
             mmq(L.q, h, 0, q, L.qb, N); mmq(L.k, h, 0, k, L.kb, N); mmq(L.v, h, 0, v, L.vb, N);
+            if (k0) { keep(q, ND); keep(k, ND); keep(v, ND); }
             VRopeP rp{N, e.vH};
             E.pipe("vis_rope"); E.buf(q, 0); E.buf(k, 1); E.buf(cosb, 2); E.buf(sinb, 3); E.bytes(rp, 4);
             E.threads(N * e.vH * 32);
+            if (k0) { keep(q, ND); keep(k, ND); }
             VAttP ap{N, e.vH, 1.0f / sqrtf(float(hd))};
             E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.tgs2(e.vH, N, 256);
+            if (k0) keep(ao, ND);
             mmq(L.o, ao, 0, o, L.ob, N);
+            if (k0) keep(o, ND);
             VScP sp{vD, N * vD};
             E.pipe("vis_scale_add"); E.buf(x, 0); E.buf(o, 1); E.buf(L.lam1, 2); E.bytes(sp, 3); E.threads(N * vD);
+            if (k0) keep(x, ND);
             ln(x, L.ln2w, L.ln2b, h);
+            if (k0) keep(h, ND);
             mmq(L.fc1, h, 0, m1, L.fc1b, N);
+            if (k0) keep(m1, NF);
             gelu(m1, N * e.vFF);
+            if (k0) keep(m1, NF);
             mmq(L.fc2, m1, 0, o, L.fc2b, N);
+            if (k0) keep(o, ND);
             E.pipe("vis_scale_add"); E.buf(x, 0); E.buf(o, 1); E.buf(L.lam2, 2); E.bytes(sp, 3); E.threads(N * vD);
+            if (k0) keep(x, ND);
             if (dbg && li == 0) E.copy(x, 0, dbgb, (size_t)N * vD, N * vD);
         }
         if (dbg) E.copy(x, 0, dbgb, 2 * (size_t)N * vD, N * vD);
@@ -1117,6 +1134,7 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
         const double ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1000;
         fprintf(stderr, "▸ ViT: gambar %dx%d -> grid %ux%u = %u token gambar (N %u), %.0f ms\n", im.w, im.h, rows, cols,
                 count, N, ms);
+        if (dbg0) fwrite(l0.contents, 4, l0o, dbg0);
         if (dbg) {
             fwrite(dbgb.contents, 4, (size_t)3 * N * vD, dbg);
             fwrite((float*)e.feat.contents + (size_t)at * e.D, 4, (size_t)count * e.D, dbg);
@@ -1244,13 +1262,15 @@ int main(int argc, char** argv) {
                     std::to_string(total) + ")");
             e.feat = fbuf(e, (size_t)total * e.D);
             FILE* vf = dump_vision.empty() ? nullptr : fopen(dump_vision.c_str(), "wb");
+            FILE* vf0 = dump_vision.empty() ? nullptr : fopen((dump_vision + ".l0").c_str(), "wb");
             uint32_t at = 0;
             for (size_t i = 0; i < ims.size(); ++i) {
                 uint32_t c = 0;
-                vision_encode(e, ims[i], at, &c, i == 0 ? vf : nullptr);
+                vision_encode(e, ims[i], at, &c, i == 0 ? vf : nullptr, i == 0 ? vf0 : nullptr);
                 at += c;
             }
             if (vf) fclose(vf);
+            if (vf0) fclose(vf0);
         }
         FILE* df = dump_path.empty() ? nullptr : fopen(dump_path.c_str(), "wb");
         int tok = 0;
