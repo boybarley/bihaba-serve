@@ -63,12 +63,15 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
     ap.add_argument("--tokens", type=int, default=512)
+    ap.add_argument("--jeda", type=float, default=0.0, help="detik menunggu setelah engine siap (prefetch bobot)")
     a = ap.parse_args()
     info = detect_model(Path(a.model).expanduser())
     print(f"▸ model {info.path.name}: engine {info.engine}")
     d = EngineDaemon(info, REPO, enable_thinking=False, max_spec=7, default_temp=0.0, max_seq=16384, session_cache=False)
     try:
         ids, _ = d.tok.format_chat_with_prefix([{"role": "user", "content": PROMPT}], enable_thinking=False)
+        if a.jeda > 0:
+            time.sleep(a.jeda)
         run(d, ids, 32, 0.0, 0)   # pemanasan
         if "gpu_ms" not in run(d, ids, 8, 0.0, 0):
             print("✗ engine belum melaporkan gpu_ms — jalankan make dulu")

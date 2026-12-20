@@ -5972,6 +5972,28 @@ int main(int argc, char** argv) {
                    eng.arch_name.c_str(), eng.model_dir.c_str(), eng.top_k, max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk,
                    kisi_vision ? ",\"vision\":true" : "");
             fflush(stdout);
+            // Bobot dipetakan langsung dari berkas: halaman yang belum ada di RAM dibaca dari SSD saat pertama dipakai
+            // (MoE: tiap expert saat pertama dirutekan; tabel PLE Qwen4 per baris acak) → permintaan pertama setelah cache
+            // file terbuang decode ±59–64 vs 71 tok/s (diukur setelah `sudo purge`). Setelah "ready", satu thread QoS
+            // rendah menyentuh tiap halaman sekali, tanpa menunda permintaan. BIHABA_PREFETCH=0 → mati.
+            if (!getenv("BIHABA_PREFETCH") || strcmp(getenv("BIHABA_PREFETCH"), "0") != 0) {
+                std::vector<std::pair<const uint8_t*, size_t>> spans;
+                for (const auto& mf : eng.mapped_files)
+                    if (mf.mapped && mf.mapped != MAP_FAILED && mf.fsize) spans.push_back({(const uint8_t*)mf.mapped, mf.fsize});
+                std::thread([spans] {
+                    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const size_t pg = size_t(getpagesize());
+                    size_t total = 0; volatile uint8_t sink = 0;
+                    for (const auto& sp : spans) {
+                        for (size_t o = 0; o < sp.second; o += pg) sink ^= sp.first[o];
+                        total += sp.second;
+                    }
+                    (void)sink;
+                    fprintf(stderr, "▸ prefetch: %.1f GB bobot di RAM (%.1f s)\n", total / 1e9,
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                }).detach();
+            }
             std::string line;
             // vision (dimuat saat gambar pertama datang); vis_tainted = state engine berisi gambar → permintaan berikut
             // tanpa gambar wajib mulai bersih (token pad sama untuk gambar berbeda → cache prefix tidak boleh dipakai).
