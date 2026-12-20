@@ -3745,7 +3745,8 @@ class TestInkling(unittest.TestCase):
 
     class Tok:
         ids = {"<|message_model|>": 200001, "<|content_thinking|>": 200008, "<|end_message|>": 200010,
-               "<|content_text|>": 200004, "<|content_model_end_sampling|>": 200006, "<|message_user|>": 200000}
+               "<|content_text|>": 200004, "<|content_model_end_sampling|>": 200006, "<|message_user|>": 200000,
+               "<|content_invoke_tool_json|>": 200049}
 
         def token_id(self, t):
             return self.ids.get(t)
@@ -3766,6 +3767,31 @@ class TestInkling(unittest.TestCase):
         self.assertEqual(self._run(False, seq), "[21][22]")                       # pemikiran dibuang
         self.assertEqual(self._run(True, seq), "<think>\n[11][12]\n</think>\n\n[21][22]")
         self.assertEqual(self._run(False, [200001, 7, 200004, 21]), "[21]")       # nama model setelah header dibuang
+
+    def test_tool_call_channel(self):
+        # teks, lalu tool call: header + nama dibuang, kanal JSON → <tool_call>…</tool_call> (dipakai ToolStream server)
+        seq = [200001, 200004, 21, 200010, 200001, 7, 200049, 31, 32, 200010, 200006]
+        self.assertEqual(self._run(False, seq), "[21]<tool_call>\n[31][32]\n</tool_call>")
+
+    def test_tool_call_args_alias(self):
+        from bihaba_serve.tools import parse_tool_calls, ToolStream
+        tools = [{"type": "function", "function": {"name": "cuaca", "parameters": {}}}]
+        txt = 'Sebentar.<tool_call>\n{"name":"cuaca","args":{"kota":"Jakarta"}}\n</tool_call>'
+        content, calls, errs = parse_tool_calls(txt, tools)
+        self.assertEqual(errs, [])
+        self.assertEqual(content, "Sebentar.")
+        self.assertEqual(calls[0]["function"]["name"], "cuaca")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"kota": "Jakarta"})
+        ts = ToolStream(tools)
+        out = ts.feed(txt) + ts.finish()
+        self.assertEqual([o.get("content") for o in out if "content" in o], ["Sebentar."])
+        self.assertEqual(json.loads(out[-1]["tool_call"]["function"]["arguments"]), {"kota": "Jakarta"})
+        # "arguments" tetap diutamakan (model Hermes/Qwen tidak berubah); tanpa keduanya tetap ditolak
+        _, calls, _ = parse_tool_calls('<tool_call>{"name":"cuaca","arguments":{"a":1},"args":{"b":2}}</tool_call>', tools)
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"a": 1})
+        _, calls, errs = parse_tool_calls('<tool_call>{"name":"cuaca"}</tool_call>', tools)
+        self.assertEqual(calls, [])
+        self.assertTrue(errs)
 
     def test_jinja_messages_keep_images(self):
         from bihaba_serve.templates import jinja_messages

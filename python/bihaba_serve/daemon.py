@@ -127,13 +127,16 @@ class InklingChannels:
     """Inkling 2 menjawab dalam kanal: <|message_model|>[nama]<|content_thinking|>…<|end_message|>
     <|message_model|><|content_text|>…<|end_message|><|content_model_end_sampling|>. Diterjemahkan ke konvensi server
     (seperti qwen35): pemikiran → "<think>\n…\n</think>\n\n" bila thinking aktif, selain itu dibuang; nama setelah
-    <|message_model|> dibuang; teks kanal content_text / tool_error / invoke_tool_text diteruskan apa adanya."""
+    <|message_model|> dibuang; teks kanal content_text / tool_error / invoke_tool_text diteruskan apa adanya.
+    Tool call: <|message_model|>nama<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|> →
+    "<tool_call>\n{…}\n</tool_call>" (JSON apa adanya; parse_tool_calls menerima "args"), jadi ToolStream dan
+    parse_tool_calls server dipakai tanpa jalur khusus."""
 
     def __init__(self, tok, show_thinking: bool):
         tid = tok.token_id
         self.model, self.think, self.end = tid("<|message_model|>"), tid("<|content_thinking|>"), tid("<|end_message|>")
-        self.text = {tid(t) for t in ("<|content_text|>", "<|content_tool_error|>", "<|content_invoke_tool_text|>",
-                                      "<|content_invoke_tool_json|>")} - {None}
+        self.text = {tid(t) for t in ("<|content_text|>", "<|content_tool_error|>", "<|content_invoke_tool_text|>")} - {None}
+        self.tool = tid("<|content_invoke_tool_json|>")
         specials = ("<|message_user|>", "<|message_system|>", "<|message_tool|>", "<|content_image|>", "<|content_xml|>",
                     "<|begin_of_text|>", "<|content_model_end_sampling|>", "<|endoftext|>")
         self.skip = {tid(t) for t in specials} - {None}
@@ -151,8 +154,12 @@ class InklingChannels:
         if t in self.text:
             self.mode = "text"
             return "", False
+        if self.tool is not None and t == self.tool:
+            self.mode = "tool"
+            return "<tool_call>\n", False
         if t == self.end:
-            pre = "\n</think>\n\n" if self.mode == "think" and self.show else ""
+            pre = ("\n</think>\n\n" if self.mode == "think" and self.show
+                   else "\n</tool_call>" if self.mode == "tool" else "")
             self.mode = "idle"
             return pre, False
         if t in self.skip:
@@ -949,6 +956,9 @@ class EngineDaemon:
             return
         tools = kwargs.pop("tools", None)
         force = kwargs.pop("tool_force", None) or ""
+        if force and getattr(getattr(self, "info", None), "engine", None) == "inkling":
+            yield {"error": "tool_choice 'required' / fungsi tertentu belum didukung untuk Inkling 2 (pakai 'auto')"}
+            return
         chatml = self.tok.template != "llama3" and self._im_end is not None
         # vision: gambar → tanpa cache sesi & checkpoint (token pad sama untuk gambar berbeda); engine mengekspansi pad.
         try:

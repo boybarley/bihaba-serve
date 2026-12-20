@@ -87,17 +87,34 @@ class ResilientTokenizer:
     def format_chat_with_prefix(self, messages: list[dict], enable_thinking: bool = False,
                                 vision: bool = False, tools=None) -> tuple[list[int], int]:
         if self.jinja is not None and getattr(self, "inkling", False):
-            if tools:
-                raise ValueError("tools belum didukung untuk Inkling 2")
             # tanpa thinking: effort 0 (blok pemikiran dibuang dari keluaran oleh daemon); riwayat asisten tanpa <think>
             msgs = jinja_messages(messages, keep_images=True)
             for m in msgs:
                 if m.get("role") == "assistant" and isinstance(m.get("content"), str):
                     m["content"] = _THINK_BLOCK.sub("", m["content"], count=1)
-            full_str = self.jinja.render(msgs, add_generation_prompt=True, reasoning_effort=0.9 if enable_thinking else 0.0)
-            if not enable_thinking:
+                if m.get("role") == "assistant" and m.get("tool_calls"):
+                    # template Inkling menuntut argumen sebagai objek (OpenAI mengirim string JSON)
+                    calls = []
+                    for tc in m["tool_calls"]:
+                        tc = dict(tc)
+                        fn = dict(tc.get("function") or {})
+                        a = fn.get("arguments")
+                        if isinstance(a, str):
+                            try:
+                                fn["arguments"] = json.loads(a) if a.strip() else {}
+                            except ValueError:
+                                raise ValueError(f"tool_calls: arguments {fn.get('name')!r} bukan JSON yang sah")
+                        tc["function"] = fn
+                        calls.append(tc)
+                    m["tool_calls"] = calls
+                    if not m.get("content"):
+                        m["content"] = None
+            full_str = self.jinja.render(msgs, tools=tools or None, add_generation_prompt=True,
+                                         reasoning_effort=0.9 if enable_thinking else 0.0)
+            if not enable_thinking and not tools:
                 # tanpa thinking: kanal jawaban dibuka langsung (effort 0 saja tetap menghasilkan ±100 token pemikiran
-                # yang tersembunyi → TTFT detik-an); setara blok <think></think> kosong di qwen35
+                # yang tersembunyi → TTFT detik-an); setara blok <think></think> kosong di qwen35. Dengan tools tidak:
+                # kanal teks yang dipaksa membuat model enggan memanggil tool (tool call = pesan model tersendiri)
                 full_str += "<|message_model|><|content_text|>"
             return self.encode_raw(full_str), 0
         if self.jinja is not None:

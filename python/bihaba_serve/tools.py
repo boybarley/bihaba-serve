@@ -59,6 +59,8 @@ def parse_tool_calls(text: str, tools) -> tuple[str | None, list[dict], list[str
         except ValueError as exc:
             errors.append(f"JSON tool_call tidak valid: {exc}")
             continue
+        if isinstance(obj, dict) and "arguments" not in obj and "args" in obj:   # Inkling 2: {"name", "args"}
+            obj = {"name": obj.get("name"), "arguments": obj["args"]}
         if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or not isinstance(obj.get("arguments"), dict):
             errors.append("tool_call harus {\"name\": str, \"arguments\": {…}}")
             continue
