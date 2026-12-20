@@ -53,7 +53,7 @@ struct VAttP { uint32_t N, heads; float scale; uint32_t dbg = 0; };
 struct VScP { uint32_t D, n; };
 struct ScatP { uint32_t D, m; };
 struct SumKP { uint32_t N, topk, T; };
-static constexpr uint32_t TMAX = 128;   // prompt tokens per prefill chunk
+static constexpr uint32_t TMAX = 512;   // prompt tokens per prefill chunk
 struct CtlP { uint32_t D, rank; float eps; };
 struct ConvP { uint32_t C, W; float divisor; uint32_t has_res, round_out; };
 struct DConvP { uint32_t C, W, hd; float divisor; };
@@ -453,9 +453,12 @@ struct Enc {
     void qmm(const Lin& l, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, bool round, uint32_t T) {
         QmmP p{l.N, l.K, round ? 1u : 0u, 1.0f, T, l.K, l.N};
         const bool old = g_old.count("qmm") > 0 || l.K % 32;
-        pipe(old ? "qmm8" : "qmm8s"); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, xo * 4); buf(y, 4); bytes(p, 5);
+        const bool t32 = g_old.count("qmm32") > 0;   // BIHABA_INK_LAMA=qmm32: 32 x 32 tiles (comparison)
+        pipe(old ? "qmm8" : (t32 ? "qmm8s" : "qmm8s64")); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, xo * 4);
+        buf(y, 4); bytes(p, 5);
         if (old) tgs2((l.N + 7) / 8, (T + 7) / 8, 256);
-        else tgs2((l.N + 31) / 32, (T + 31) / 32, 128);
+        else if (t32) tgs2((l.N + 31) / 32, (T + 31) / 32, 128);
+        else tgs2((l.N + 63) / 64, (T + 63) / 64, 128);
     }
     void mvb(id<MTLBuffer> w, uint32_t N, uint32_t K, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, bool round,
              uint32_t T) {
@@ -1083,8 +1086,10 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
         auto keep = [&](id<MTLBuffer> src, size_t n) { if (l0) { E.copy(src, 0, l0, l0o, (uint32_t)n); l0o += n; } };
         auto mmq = [&](const Lin& l, id<MTLBuffer> in, size_t io, id<MTLBuffer> out, id<MTLBuffer> bias, uint32_t T) {
             MmP p{l.N, l.K, T, l.K, l.N, bias ? 1u : 0u};
-            E.pipe("qmm8sv"); E.buf(l.w, 0); E.buf(l.s, 1); E.buf(l.b, 2); E.buf(in, 3, io * 4); E.buf(out, 4);
-            E.buf(bias ? bias : l.s, 5); E.bytes(p, 6); E.tgs2((l.N + 31) / 32, (T + 31) / 32, 128);
+            const bool t32 = g_old.count("qmm32") > 0;
+            E.pipe(t32 ? "qmm8sv" : "qmm8sv64"); E.buf(l.w, 0); E.buf(l.s, 1); E.buf(l.b, 2); E.buf(in, 3, io * 4);
+            E.buf(out, 4); E.buf(bias ? bias : l.s, 5); E.bytes(p, 6);
+            if (t32) E.tgs2((l.N + 31) / 32, (T + 31) / 32, 128); else E.tgs2((l.N + 63) / 64, (T + 63) / 64, 128);
         };
         auto ln = [&](id<MTLBuffer> in, id<MTLBuffer> w, id<MTLBuffer> b_, id<MTLBuffer> out) {
             LnP p{vD, e.v_eps};
@@ -1115,8 +1120,8 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
             if (g_old.count("vattn")) {   // BIHABA_INK_LAMA=vattn: scalar attention (comparison)
                 E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.tgs2(e.vH, N, 256);
             } else {
-                E.pipe("vis_attn_mma"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.buf(ao, 5);
-                E.tgs2((N + 31) / 32, e.vH, 128);
+                E.pipe("vis_attn_1p"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.buf(ao, 5);
+                E.tgs2((N + 63) / 64, e.vH, 256);
             }
             if (k0) keep(ao, ND);
             mmq(L.o, ao, 0, o, L.ob, N);
@@ -1143,8 +1148,8 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
         {
             const Lin& l = e.proj_out;
             MmP p{l.N, l.K, count, l.K, l.N, 0u};
-            E.pipe("qmm8sv"); E.buf(l.w, 0); E.buf(l.s, 1); E.buf(l.b, 2); E.buf(a1, 3); E.buf(e.feat, 4, (size_t)at * e.D * 4);
-            E.buf(l.s, 5); E.bytes(p, 6); E.tgs2((l.N + 31) / 32, (count + 31) / 32, 128);
+            E.pipe("qmm8sv64"); E.buf(l.w, 0); E.buf(l.s, 1); E.buf(l.b, 2); E.buf(a1, 3); E.buf(e.feat, 4, (size_t)at * e.D * 4);
+            E.buf(l.s, 5); E.bytes(p, 6); E.tgs2((l.N + 63) / 64, (count + 63) / 64, 128);
         }
         [E.c endEncoding];
         [cb commit];
@@ -1195,8 +1200,8 @@ static void uji_vattn(Engine& e) {
         Enc E{e, [cb computeCommandEncoder]};
         VAttP ap{N, H, scale, 1u};
         E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(o1, 3); E.bytes(ap, 4); E.tgs2(H, N, 256);
-        E.pipe("vis_attn_mma"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(o2, 3); E.bytes(ap, 4); E.buf(st2, 5);
-        E.tgs2((N + 31) / 32, H, 128);
+        E.pipe("vis_attn_1p"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(o2, 3); E.bytes(ap, 4); E.buf(st2, 5);
+        E.tgs2((N + 63) / 64, H, 256);
         E.pipe("uji_mma_s"); E.buf(q, 0); E.buf(k, 1); E.buf(sb, 2); E.bytes(ap, 3); E.tgs(1, 128);
         [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.error) die(std::string("GPU: ") + [[cb.error description] UTF8String]);
@@ -1232,8 +1237,8 @@ static void uji_vattn(Engine& e) {
                     d2 = std::max(d2, std::fabs(a - ((float*)o2.contents)[o]));
                 }
             }
-        fprintf(stderr, "▸ N %u: S ubin pertama (mma) selisih maks %.3g; statistik baris mma: max %.3g, jumlah rel %.3g; "
-                "attention skalar %.3g, mma %.3g (nilai maks %.3g)\n", N, ds, dm, dl, d1, d2, mag);
+        fprintf(stderr, "▸ N %u: S ubin pertama (mma) selisih maks %.3g; statistik baris satu-lintasan: max %.3g, jumlah rel "
+                "%.3g; attention skalar %.3g, satu-lintasan %.3g (nilai maks %.3g)\n", N, ds, dm, dl, d1, d2, mag);
     }
 }
 
