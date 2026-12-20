@@ -2308,3 +2308,99 @@ kernel void scatter_rows(device const float* src [[buffer(0)]], device float* ds
     const uint d = gi % p.D;
     dst[(ulong)pr.x * p.D + d] = src[(ulong)pr.y * p.D + d];
 }
+
+// Bidirectional attention with simdgroup matrices: 32 queries of one head per threadgroup (4 SIMD groups x 8 rows),
+// keys in tiles of 32. Pass 1: row max and sum of exp; pass 2: P = exp(S - max) (f32) times V. Same probabilities
+// as vis_attn (one softmax over all keys), only the order of the sums differs.
+kernel void vis_attn_mma(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]],
+                         device const float* v [[buffer(2)]], device float* out [[buffer(3)]],
+                         constant VAttP& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float Qs[32 * 64], Ks[32 * 64], Vs[32 * 64], Ss[4 * 8 * 32];
+    const uint q0 = tg.x * 32, h = tg.y, HD = p.heads * 64;
+    for (uint i = tid; i < 32 * 64; i += 128) {
+        const uint r = i / 64, d = i % 64;
+        Qs[i] = q0 + r < p.N ? q[(ulong)(q0 + r) * HD + h * 64 + d] * p.scale : 0.0f;
+    }
+    threadgroup float* S = Ss + sg * 8 * 32;
+    const uint rr = lane / 4, c0 = (lane % 4) * 8;      // this lane: row rr of the SIMD group's 8, columns c0..c0+7
+    float m = -INFINITY, l = 0.0f;
+    // pass 1
+    for (uint k0 = 0; k0 < p.N; k0 += 32) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 32 * 64; i += 128) {
+            const uint r = i / 64, d = i % 64;
+            Ks[i] = k0 + r < p.N ? k[(ulong)(k0 + r) * HD + h * 64 + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 4; ++j) {
+            simdgroup_float8x8 c = simdgroup_float8x8(0.0f);
+            for (uint d = 0; d < 8; ++d) {
+                simdgroup_float8x8 a, b;
+                simdgroup_load(a, Qs + sg * 8 * 64 + d * 8, 64);
+                simdgroup_load(b, Ks + j * 8 * 64 + d * 8, 64, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(c, a, b, c);
+            }
+            simdgroup_store(c, S + j * 8, 32);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float tm = -INFINITY;
+        for (uint e = 0; e < 8; ++e) if (k0 + c0 + e < p.N) tm = max(tm, S[rr * 32 + c0 + e]);
+        tm = max(tm, simd_shuffle_xor(tm, 1u));
+        tm = max(tm, simd_shuffle_xor(tm, 2u));
+        const float nm = max(m, tm);
+        float ts = 0.0f;
+        for (uint e = 0; e < 8; ++e) if (k0 + c0 + e < p.N) ts += metal::precise::exp(S[rr * 32 + c0 + e] - nm);
+        ts += simd_shuffle_xor(ts, 1u);
+        ts += simd_shuffle_xor(ts, 2u);
+        l = (m == -INFINITY ? 0.0f : l * metal::precise::exp(m - nm)) + ts;
+        m = nm;
+    }
+    // pass 2
+    simdgroup_float8x8 o[8];
+    for (uint d = 0; d < 8; ++d) o[d] = simdgroup_float8x8(0.0f);
+    for (uint k0 = 0; k0 < p.N; k0 += 32) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 32 * 64; i += 128) {
+            const uint r = i / 64, d = i % 64;
+            const bool in = k0 + r < p.N;
+            Ks[i] = in ? k[(ulong)(k0 + r) * HD + h * 64 + d] : 0.0f;
+            Vs[i] = in ? v[(ulong)(k0 + r) * HD + h * 64 + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < 4; ++j) {
+            simdgroup_float8x8 c = simdgroup_float8x8(0.0f);
+            for (uint d = 0; d < 8; ++d) {
+                simdgroup_float8x8 a, b;
+                simdgroup_load(a, Qs + sg * 8 * 64 + d * 8, 64);
+                simdgroup_load(b, Ks + j * 8 * 64 + d * 8, 64, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(c, a, b, c);
+            }
+            simdgroup_store(c, S + j * 8, 32);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = 0; e < 8; ++e) {
+            const uint ci = rr * 32 + c0 + e;
+            S[ci] = k0 + c0 + e < p.N ? metal::precise::exp(S[ci] - m) : 0.0f;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint d = 0; d < 8; ++d)
+            for (uint kk = 0; kk < 4; ++kk) {
+                simdgroup_float8x8 a, b;
+                simdgroup_load(a, S + kk * 8, 32);
+                simdgroup_load(b, Vs + kk * 8 * 64 + d * 8, 64);
+                simdgroup_multiply_accumulate(o[d], a, b, o[d]);
+            }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* O = Qs + sg * 8 * 64;               // this SIMD group's 8 query rows, reused for the output
+    for (uint d = 0; d < 8; ++d) simdgroup_store(o[d], O + d * 8, 64);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row = q0 + sg * 8 + rr;
+    if (row < p.N)
+        for (uint e = 0; e < 16; ++e) {
+            const uint d = (lane % 4) * 16 + e;
+            out[(ulong)row * HD + h * 64 + d] = rbf(O[rr * 64 + d] / l);
+        }
+}

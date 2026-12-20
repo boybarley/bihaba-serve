@@ -1054,6 +1054,7 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
                 sb_[n * hd + 2 * j] = sb_[n * hd + 2 * j + 1] = sinf(ang);
             }
         }
+        const double cpu_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1000;
         // GPU: embeddings, 23 layers, adapter
         id<MTLBuffer> xp = fbuf(e, (size_t)M * vD), x = fbuf(e, (size_t)N * vD), h = fbuf(e, (size_t)N * vD);
         id<MTLBuffer> q = fbuf(e, (size_t)N * vD), k = fbuf(e, (size_t)N * vD), v = fbuf(e, (size_t)N * vD);
@@ -1098,7 +1099,12 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
             E.threads(N * e.vH * 32);
             if (k0) { keep(q, ND); keep(k, ND); }
             VAttP ap{N, e.vH, 1.0f / sqrtf(float(hd))};
-            E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.tgs2(e.vH, N, 256);
+            if (g_old.count("vattn")) {   // BIHABA_INK_LAMA=vattn: scalar attention (comparison)
+                E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.tgs2(e.vH, N, 256);
+            } else {
+                E.pipe("vis_attn_mma"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4);
+                E.tgs2((N + 31) / 32, e.vH, 128);
+            }
             if (k0) keep(ao, ND);
             mmq(L.o, ao, 0, o, L.ob, N);
             if (k0) keep(o, ND);
@@ -1132,8 +1138,9 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
         [cb waitUntilCompleted];
         if (cb.error) die(std::string("GPU (vision): ") + [[cb.error description] UTF8String]);
         const double ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1000;
-        fprintf(stderr, "▸ ViT: gambar %dx%d -> grid %ux%u = %u token gambar (N %u), %.0f ms\n", im.w, im.h, rows, cols,
-                count, N, ms);
+        const double gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000;
+        fprintf(stderr, "▸ ViT: gambar %dx%d -> grid %ux%u = %u token gambar (N %u), %.0f ms (CPU %.0f, GPU %.0f)\n", im.w,
+                im.h, rows, cols, count, N, ms, cpu_ms, gpu_ms);
         if (dbg0) fwrite(l0.contents, 4, l0o, dbg0);
         if (dbg) {
             fwrite(dbgb.contents, 4, (size_t)3 * N * vD, dbg);
@@ -1161,6 +1168,7 @@ int main(int argc, char** argv) {
         bool warm = false;   // --panas: one untimed prefill first (GPU warm-up), then state reset
         std::vector<std::string> gambar;   // --gambar PATH (repeatable): images for the image tokens, in order
         std::string dump_vision;           // --dump-vision OUT: ViT internals of the first image (debug)
+        bool only_vision = false;          // --hanya-vision: encode the images (with --panas: twice) and stop
         Engine e;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -1180,9 +1188,10 @@ int main(int argc, char** argv) {
             else if (a == "--panas") warm = true;
             else if (a == "--gambar") gambar.push_back(next());
             else if (a == "--dump-vision") dump_vision = next();
+            else if (a == "--hanya-vision") only_vision = true;
             else die("argumen tidak dikenal: " + a);
         }
-        if (ids.empty()) die("tidak ada token masukan (--ids)");
+        if (ids.empty() && !only_vision) die("tidak ada token masukan (--ids)");
         if (const char* dv = getenv("BIHABA_INK_DUMP_VISIT")) e.dump_visit = atoi(dv);
         if (const char* ol = getenv("BIHABA_INK_LAMA")) {
             std::string s = ol; size_t a = 0;
@@ -1243,6 +1252,21 @@ int main(int argc, char** argv) {
         auto t1 = std::chrono::steady_clock::now();
         fprintf(stderr, "▸ dimuat dalam %.1f s; %zu kunjungan lapis\n",
                 std::chrono::duration<double>(t1 - t0).count(), e.visits.size());
+        if (only_vision) {
+            if (!e.vision || gambar.empty()) die("--hanya-vision butuh --gambar dan model dengan vision_tower");
+            const uint32_t P = e.patch * e.merge;
+            for (auto& g : gambar) {
+                RgbImage im = load_rgb(g);
+                const uint32_t cnt = ((im.h + P - 1) / P) * ((im.w + P - 1) / P);
+                e.feat = fbuf(e, (size_t)cnt * e.D);
+                uint32_t c = 0;
+                if (warm) vision_encode(e, im, 0, &c, nullptr, nullptr);
+                FILE* vf = dump_vision.empty() ? nullptr : fopen(dump_vision.c_str(), "wb");
+                vision_encode(e, im, 0, &c, vf, nullptr);
+                if (vf) fclose(vf);
+            }
+            return 0;
+        }
         if (ids.size() + n > e.max_seq) die("prompt + n melebihi --max-seq");
         if (!gambar.empty()) {
             if (!e.vision) die("model ini tanpa vision_tower");
