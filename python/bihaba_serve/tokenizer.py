@@ -111,6 +111,10 @@ class ResilientTokenizer:
                         m["content"] = None
             full_str = self.jinja.render(msgs, tools=tools or None, add_generation_prompt=True,
                                          reasoning_effort=0.9 if enable_thinking else 0.0)
+            if not enable_thinking and tools and getattr(self, "inkling_tools_empty_think", True):
+                # dengan tools: blok pemikiran kosong ditutup, lalu model memilih sendiri pesan berikutnya (teks atau tool
+                # call). Tanpa ini effort 0 tetap menulis ±80 token pemikiran tersembunyi (TTFT 3–4 s)
+                full_str += "<|message_model|><|content_thinking|><|end_message|>"
             if not enable_thinking and not tools:
                 # tanpa thinking: kanal jawaban dibuka langsung (effort 0 saja tetap menghasilkan ±100 token pemikiran
                 # yang tersembunyi → TTFT detik-an); setara blok <think></think> kosong di qwen35. Dengan tools tidak:
