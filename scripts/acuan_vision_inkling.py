@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Acuan vision Inkling 2 Mini dari mlx-vlm, sebelum engine vision ditulis.
 
-  ~/ink-env/bin/python scripts/acuan_vision_inkling.py ~/models/Inkling-2-Mini-MLX-4bit [--n 64]
+  ~/ink-env/bin/python scripts/acuan_vision_inkling.py ~/models/Inkling-2-Mini-MLX-4bit [--n 64] [--gambar G --nama X]
+
+--gambar G --nama X: gambar lain; keluaran vision_X.json / vision_X.npz (gambar uji bawaan tidak dibuat ulang).
 
 Gambar uji dibuat sendiri (deterministik, 300x220: ukuran yang tidak habis dibagi 40, jadi tepi berisi padding),
 disimpan sebagai ~/bihaba-acuan/inkling/<model>/gambar_uji.png. Dicatat:
@@ -51,8 +53,13 @@ def main() -> int:
     n = int(args[args.index("--n") + 1]) if "--n" in args else 64
     keluar = Path.home() / "bihaba-acuan" / "inkling" / model_dir.name
     keluar.mkdir(parents=True, exist_ok=True)
-    gambar = keluar / "gambar_uji.png"
-    buat_gambar(gambar)
+    nama = args[args.index("--nama") + 1] if "--nama" in args else ""
+    if "--gambar" in args:
+        gambar = Path(args[args.index("--gambar") + 1]).expanduser()
+    else:
+        gambar = keluar / "gambar_uji.png"
+        buat_gambar(gambar)
+    akhiran = f"_{nama}" if nama else ""
     model, processor = load(str(model_dir))
     config = load_config(str(model_dir))
     fmt = apply_chat_template(processor, config, TEKS, num_images=1)
@@ -110,14 +117,14 @@ def main() -> int:
     teks = processor.tokenizer.decode(toks)
     print(f"▸ {len(toks)} token; prefill {last.prompt_tps:.0f} tok/s, decode {last.generation_tps:.1f} tok/s")
     print(f"  {teks[:160]!r}")
-    np.savez(keluar / "vision.npz", pixel_values=f32(pv), pos=f32(pos), emb=f32(emb), lapis0=f32(lapis0),
+    np.savez(keluar / f"vision{akhiran}.npz", pixel_values=f32(pv), pos=f32(pos), emb=f32(emb), lapis0=f32(lapis0),
              akhir=f32(akhir), fitur=f32(fitur))
-    (keluar / "vision.json").write_text(json.dumps({
+    (keluar / f"vision{akhiran}.json").write_text(json.dumps({
         "gambar": str(gambar), "teks": TEKS, "input_ids": ids, "grid": [1, rows, cols],
         "image_token_id": int(model.config.image_token_id), "token": toks, "keluaran": teks,
         "vit_ms": round(vit_ms, 1), "prefill_tps": round(last.prompt_tps, 1),
         "decode_tps": round(last.generation_tps, 1)}, indent=1))
-    print(f"▸ disimpan di {keluar}/vision.json dan vision.npz")
+    print(f"▸ disimpan di {keluar}/vision{akhiran}.json dan vision{akhiran}.npz")
     return 0
 
 

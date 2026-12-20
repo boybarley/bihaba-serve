@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Cek vision engine bihaba-inkling terhadap acuan mlx-vlm (scripts/acuan_vision_inkling.py).
 
-  ~/ink-env/bin/python scripts/cek_vision_inkling.py ~/models/Inkling-2-Mini-MLX-4bit
+  ~/ink-env/bin/python scripts/cek_vision_inkling.py ~/models/Inkling-2-Mini-MLX-4bit [--nama X]
+
+--nama X: acuan vision_X (acuan_vision_inkling.py --gambar G --nama X); ambangnya greedy 64 token identik
+(fitur hanya dilaporkan: pada gambar besar derau mlx sendiri sudah di bawah 0.999, lihat banding_vit.py).
 
 Engine dijalankan dengan input_ids acuan (sudah berisi token gambar) dan gambar uji yang sama. Dibandingkan per baris:
 emb (setelah pre_layernorm), lapis0, akhir (setelah semua lapis ViT), fitur (yang disisipkan ke model teks); lalu
@@ -29,8 +32,11 @@ def kos(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 def main() -> int:
     model = Path(sys.argv[1]).expanduser()
     acuan_dir = Path.home() / "bihaba-acuan" / "inkling" / model.name
-    j = json.loads((acuan_dir / "vision.json").read_text())
-    z = np.load(acuan_dir / "vision.npz")
+    nama = sys.argv[sys.argv.index("--nama") + 1] if "--nama" in sys.argv else ""
+    akhiran = f"_{nama}" if nama else ""
+    j = json.loads((acuan_dir / f"vision{akhiran}.json").read_text())
+    z = np.load(acuan_dir / f"vision{akhiran}.npz")
+    ambang_fitur = 0.999 if not nama else 0.0   # gambar lain: fitur hanya dilaporkan (ambang = greedy)
     dump = Path("/tmp/inkling_vision_dump.bin")
     cmd = [str(REPO / "build" / "bihaba-inkling"), str(model), "--ids", " ".join(map(str, j["input_ids"])),
            "--n", str(N_GREEDY), "--gambar", j["gambar"], "--dump-vision", str(dump)]
@@ -56,10 +62,11 @@ def main() -> int:
         rel = np.abs(e - z[nama]).max() / (np.abs(z[nama]).max() + 1e-30)
         tanda = ""
         if nama == "fitur":
-            tanda = "  ✓" if c.min() >= 0.999 else "  ✗ di bawah 0.999"
-            ok &= c.min() >= 0.999
+            if ambang_fitur:
+                tanda = "  ✓" if c.min() >= ambang_fitur else f"  ✗ di bawah {ambang_fitur}"
+                ok &= c.min() >= ambang_fitur
         print(f"  {nama:7s} kos min {c.min():.6f} (baris {int(c.argmin())}), rata-rata {c.mean():.6f}, rel maks {rel:.3g}{tanda}")
-    l0 = acuan_dir / "vision_l0.npz"
+    l0 = acuan_dir / ("vision_l0.npz" if not nama else "tidak_ada")
     f0 = Path(str(dump) + ".l0")
     if l0.exists() and f0.exists():   # lapis 0 langkah demi langkah (acuan_vision_dalam.py)
         z0 = np.load(l0)
