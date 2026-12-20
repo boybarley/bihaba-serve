@@ -5,11 +5,14 @@
 // (prefill); BIHABA_INK_LAMA=prefill feeds the prompt token by token instead. Reference: mlx-vlm models/inkling2 (ec9a754); rounding points as noted in kernels.metal.
 //
 //   bihaba-inkling MODEL_DIR --ids "1 2 3" | --ids-file F  [--n 64] [--max-seq 8192] [--dump OUT.bin]
+//                  [--gambar IMG ...] [--dump-vision OUT]   (image tokens 200054 in the ids take the image features)
 //
 // --dump writes, for every prompt token, the state entering each of the 48 layer visits and the final normalized
 // state (f32 [T, 49, D]); scripts/cek_inkling.py compares it with scripts/dump_inkling.py.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -42,6 +45,13 @@ struct PrepBP { uint32_t heads, kv; float clip, rel_clip, eps; uint32_t global_;
 struct AttBP { uint32_t heads, kv, pos0, cap, extent; float scale; uint32_t sliding, win; };
 struct RouteBP { uint32_t E, D, topk; float route_scale; uint32_t T; };
 struct GrpP { uint32_t E, T, topk; };
+struct MmP { uint32_t N, K, T, ldx, ldy, has_bias; };
+struct LnP { uint32_t D; float eps; };
+struct VEmbP { uint32_t D, M; };
+struct VRopeP { uint32_t N, heads; };
+struct VAttP { uint32_t N, heads; float scale; };
+struct VScP { uint32_t D, n; };
+struct ScatP { uint32_t D, m; };
 struct SumKP { uint32_t N, topk, T; };
 static constexpr uint32_t TMAX = 128;   // prompt tokens per prefill chunk
 struct CtlP { uint32_t D, rank; float eps; };
@@ -97,7 +107,8 @@ static void load_weights(id<MTLDevice> dev, const std::string& dir, Weights& W) 
         for (NSString* k in h) {
             if ([k isEqualToString:@"__metadata__"]) continue;
             std::string name = [k UTF8String];
-            if (name.rfind("language_model.", 0) != 0) continue;   // stage 1: text only
+            const bool vis = name.rfind("vision_tower.", 0) == 0;
+            if (!vis && name.rfind("language_model.", 0) != 0) continue;   // text model and vision tower
             NSDictionary* v = h[k];
             Tensor T;
             T.dtype = [v[@"dtype"] UTF8String];
@@ -106,16 +117,20 @@ static void load_weights(id<MTLDevice> dev, const std::string& dir, Weights& W) 
             const size_t a = [off[0] unsignedLongLongValue], b = [off[1] unsignedLongLongValue];
             T.buf = [dev newBufferWithBytes:base + a length:(b > a ? b - a : 4) options:MTLResourceStorageModeShared];
             total += b - a;
-            W.t[name.substr(strlen("language_model."))] = T;
+            W.t[vis ? name : name.substr(strlen("language_model."))] = T;
         }
         munmap(m, st.st_size);
     }
-    fprintf(stderr, "▸ %zu tensor teks, %.2f GB\n", W.t.size(), total / 1e9);
+    fprintf(stderr, "▸ %zu tensor (teks + vision), %.2f GB\n", W.t.size(), total / 1e9);
 }
 
 // ------------------------------------------------------------------------------------------------ engine
 struct Lin { id<MTLBuffer> w, s, b; uint32_t N, K; };   // affine 8-bit linear
 struct Expert { uint32_t fmt; id<MTLBuffer> w, s, b, g; };  // g: per-expert global scale (NVFP4)
+struct VLayer {                                              // vision encoder layer
+    id<MTLBuffer> ln1w, ln1b, ln2w, ln2b, lam1, lam2, qb, kb, vb, ob, fc1b, fc2b;
+    Lin q, k, v, o, fc1, fc2;
+};
 struct Layer {
     bool sliding, boundary, core;
     id<MTLBuffer> q_in_norm, k_in_norm, v_in_norm, post_norm;   // input_layernorm when sliding (q_in_norm)
@@ -161,10 +176,19 @@ struct Engine {
     id<MTLBuffer> x, xprelude, stack, bank, mixed, parts, xn, qb, kb, vb, rb, gb, sinkb, kk, vv, dynk, dynv, ao, ag,
         attn, resid, hidden, hidden2, hn, mo, xnew, msgs, idx, wts, act, sc, logits, amv, ami, dump, ctlo, inner,
         pair, hid, score, sw;
+    // vision tower (Inkling ViT)
+    bool vision = false;
+    uint32_t vD = 1024, vH = 16, vFF = 4096, merge = 2, patch = 20, pgrid = 32, img_token = 200054;
+    float v_eps = 1e-5f, v_theta = 10000.0f;
+    std::vector<VLayer> vl;
+    id<MTLBuffer> patch_w, pos_emb, cls_e, cls_pos, pre_w, pre_b;
+    Lin proj_in, proj_out;
+    id<MTLBuffer> feat = nil;            // image features [total, D] for the prompt
+    std::vector<int> fidx;               // per prompt position: feature row or -1
     // prefill chunk buffers ([TMAX] rows; stack/bank [8][TMAX][D], mixed/parts/xn [3][TMAX][D], msgs [4][TMAX][D])
     struct {
         id<MTLBuffer> ids, h, x, xpre, stack, bank, mixed, parts, xn, q, k, v, r, g, sink, kk, vv, dynk, dynv, ao, ag,
-            attn, resid, hidden, hidden2, hn, mo, xnew, msgs, pair, hid, score, idx, wts, act, dump, inner, off, list, dk;
+            attn, resid, hidden, hidden2, hn, mo, xnew, msgs, pair, hid, score, idx, wts, act, dump, inner, off, list, dk, pairs;
     } b;
 };
 
@@ -334,6 +358,46 @@ static void init(Engine& e, const std::string& dir) {
     b.act = fbuf(e, (size_t)TMAX * e.TOPK * e.FF);
     b.off = fbuf(e, e.E + 1); b.list = fbuf(e, (size_t)TMAX * e.TOPK + e.E);
     b.dk = fbuf(e, (size_t)TMAX * e.TOPK * D);
+    b.pairs = fbuf(e, 2 * (size_t)TMAX);
+    // vision tower
+    if (e.W.has("vision_tower.pre_layernorm.weight")) {
+        NSDictionary* vc = cfg[@"vision_config"];
+        if (vc[@"hidden_size"]) e.vD = [vc[@"hidden_size"] unsignedIntValue];
+        if (vc[@"num_attention_heads"]) e.vH = [vc[@"num_attention_heads"] unsignedIntValue];
+        if (vc[@"adapter_merge_size"]) e.merge = [vc[@"adapter_merge_size"] unsignedIntValue];
+        if (vc[@"native_patch_size"]) e.patch = [vc[@"native_patch_size"] unsignedIntValue];
+        if (vc[@"posemb_grid_size"]) e.pgrid = [vc[@"posemb_grid_size"] unsignedIntValue];
+        if (vc[@"layer_norm_eps"]) e.v_eps = [vc[@"layer_norm_eps"] floatValue];
+        if (vc[@"rope_theta"]) e.v_theta = [vc[@"rope_theta"] floatValue];
+        if (cfg[@"image_token_id"]) e.img_token = [cfg[@"image_token_id"] unsignedIntValue];
+        const uint32_t nl = vc[@"num_hidden_layers"] ? [vc[@"num_hidden_layers"] unsignedIntValue] : 23;
+        if (e.vD / e.vH != 64) die("vision: head_dim harus 64");
+        e.patch_w = T(e, "vision_tower.embeddings.patch_embedding.weight");
+        e.pos_emb = T(e, "vision_tower.embeddings.position_embedding");
+        e.cls_e = T(e, "vision_tower.embeddings.class_embedding");
+        e.cls_pos = T(e, "vision_tower.embeddings.cls_position_embedding");
+        e.pre_w = T(e, "vision_tower.pre_layernorm.weight");
+        e.pre_b = T(e, "vision_tower.pre_layernorm.bias");
+        e.proj_in = lin(e, "vision_tower.proj_in");
+        e.proj_out = lin(e, "vision_tower.proj_out");
+        for (uint32_t i = 0; i < nl; ++i) {
+            const std::string p = "vision_tower.layers." + std::to_string(i) + ".";
+            VLayer v;
+            v.ln1w = T(e, p + "layernorm_before.weight"); v.ln1b = T(e, p + "layernorm_before.bias");
+            v.ln2w = T(e, p + "layernorm_after.weight"); v.ln2b = T(e, p + "layernorm_after.bias");
+            v.lam1 = T(e, p + "lambda_1"); v.lam2 = T(e, p + "lambda_2");
+            v.q = lin(e, p + "self_attn.q_proj"); v.qb = T(e, p + "self_attn.q_proj.bias");
+            v.k = lin(e, p + "self_attn.k_proj"); v.kb = T(e, p + "self_attn.k_proj.bias");
+            v.v = lin(e, p + "self_attn.v_proj"); v.vb = T(e, p + "self_attn.v_proj.bias");
+            v.o = lin(e, p + "self_attn.out_proj"); v.ob = T(e, p + "self_attn.out_proj.bias");
+            v.fc1 = lin(e, p + "mlp.fc1"); v.fc1b = T(e, p + "mlp.fc1.bias");
+            v.fc2 = lin(e, p + "mlp.fc2"); v.fc2b = T(e, p + "mlp.fc2.bias");
+            e.vl.push_back(v);
+        }
+        e.vD = e.vl.empty() ? e.vD : e.vl[0].q.K;
+        e.vFF = e.vl.empty() ? e.vFF : e.vl[0].fc1.N;
+        e.vision = true;
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ dispatch helpers
@@ -637,6 +701,16 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
         E.pipe("embed8b"); E.buf(e.embed.w, 0); E.buf(e.embed.s, 1); E.buf(e.embed.b, 2); E.buf(b.ids, 3);
         E.buf(b.h, 4); EmbBP ep{D, T}; E.bytes(ep, 5); E.threads(TD);
         E.norm(b.h, 0, e.embed_norm, b.x, 0, T, true, e.eps);
+        if (e.feat && !e.fidx.empty()) {   // image tokens take the vision features (after embed_norm, as mlx-vlm)
+            int32_t* pr = (int32_t*)b.pairs.contents;
+            uint32_t m = 0;
+            for (uint32_t t = 0; t < T; ++t)
+                if (e.fidx[pos0 + t] >= 0) { pr[2 * m] = (int32_t)t; pr[2 * m + 1] = e.fidx[pos0 + t]; ++m; }
+            if (m) {
+                ScatP sp{D, m};
+                E.pipe("scatter_rows"); E.buf(e.feat, 0); E.buf(b.x, 1); E.buf(b.pairs, 2); E.bytes(sp, 3); E.threads(m * D);
+            }
+        }
         uint32_t nb = 0, prelude_nb = 0, nbank = 0;
         bool have_bank = false;
         for (size_t vi = 0; vi < e.visits.size(); ++vi) {
@@ -846,6 +920,210 @@ id<MTLCounterSampleBuffer> Timing::buffer(size_t i, Engine& e) {
     return sbs[i];
 }
 
+// ------------------------------------------------------------------------------------------------ vision
+// Image -> RGB 8-bit as PIL: own RGB colour space (no profile conversion), no EXIF rotation; transparency composited
+// on mlx-vlm's 8-pixel checkerboard (204/153).
+struct RgbImage { int w = 0, h = 0; std::vector<uint8_t> px; };
+static RgbImage load_rgb(const std::string& path) {
+    RgbImage o;
+    @autoreleasepool {
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+        if (!src) die("gambar tidak bisa dibuka: " + path);
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+        CFRelease(src);
+        if (!img) die("format gambar tidak didukung: " + path);
+        o.w = int(CGImageGetWidth(img)); o.h = int(CGImageGetHeight(img));
+        const CGImageAlphaInfo ai = CGImageGetAlphaInfo(img);
+        const bool alpha = !(ai == kCGImageAlphaNone || ai == kCGImageAlphaNoneSkipLast || ai == kCGImageAlphaNoneSkipFirst);
+        CGColorSpaceRef cs = CGImageGetColorSpace(img);
+        const bool rgb_cs = cs && CGColorSpaceGetModel(cs) == kCGColorSpaceModelRGB;
+        CGColorSpaceRef use = rgb_cs ? CGColorSpaceRetain(cs) : CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        std::vector<uint8_t> rgba(size_t(o.w) * o.h * 4, 0);
+        CGContextRef ctx = CGBitmapContextCreate(rgba.data(), o.w, o.h, 8, size_t(o.w) * 4, use,
+            (alpha ? kCGImageAlphaPremultipliedLast : kCGImageAlphaNoneSkipLast) | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(use);
+        if (!ctx) { CGImageRelease(img); die("CGBitmapContextCreate gagal"); }
+        CGContextDrawImage(ctx, CGRectMake(0, 0, o.w, o.h), img);
+        CGContextRelease(ctx);
+        CGImageRelease(img);
+        o.px.resize(size_t(o.w) * o.h * 3);
+        for (int y = 0; y < o.h; ++y)
+            for (int x = 0; x < o.w; ++x) {
+                const size_t i = size_t(y) * o.w + x;
+                const int a = alpha ? rgba[i * 4 + 3] : 255;
+                const int bg = ((y / 8 + x / 8) % 2 == 0) ? 204 : 153;
+                for (int c = 0; c < 3; ++c) {
+                    const int p = rgba[i * 4 + c];   // premultiplied: p ~ v * a / 255, so v * a ~ p * 255
+                    o.px[i * 3 + c] = alpha ? uint8_t((p * 255 + bg * (255 - a) + 127) / 255) : uint8_t(p);
+                }
+            }
+    }
+    return o;
+}
+
+static inline float bf16f(uint16_t b) { uint32_t u = uint32_t(b) << 16; float f; memcpy(&f, &u, 4); return f; }
+static inline float rbf_host(float x) {
+    uint32_t u; memcpy(&u, &x, 4);
+    if ((u & 0x7f800000u) == 0x7f800000u) return x;
+    u += 0x7fffu + ((u >> 16) & 1u); u &= 0xffff0000u;
+    float f; memcpy(&f, &u, 4); return f;
+}
+
+// One image through the ViT and the adapter: features [rows*cols, D] written to e.feat at row `at`.
+// dbg (optional): emb, layer 0, last layer [N, vD] each, then the features.
+static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* out_count, FILE* dbg) {
+    @autoreleasepool {
+        const uint32_t P = e.patch * e.merge, rows = (im.h + P - 1) / P, cols = (im.w + P - 1) / P;
+        const uint32_t count = rows * cols, M = count * e.merge * e.merge, N = M + 1, vD = e.vD, F = 3 * e.patch * e.patch;
+        *out_count = count;
+        auto t0 = std::chrono::steady_clock::now();
+        // patches [M][F]: (py, px, c) per 20x20 sub-patch, token order (row, col, my, mx); bf16 like mlx-vlm
+        id<MTLBuffer> pix = fbuf(e, (size_t)M * F);
+        float* pp = (float*)pix.contents;
+        const float rs = float(1.0 / 255.0);
+        for (uint32_t r = 0; r < rows; ++r)
+            for (uint32_t c = 0; c < cols; ++c)
+                for (uint32_t my = 0; my < e.merge; ++my)
+                    for (uint32_t mx = 0; mx < e.merge; ++mx) {
+                        const size_t row = ((size_t)(r * cols + c) * e.merge + my) * e.merge + mx;
+                        for (uint32_t py = 0; py < e.patch; ++py)
+                            for (uint32_t px = 0; px < e.patch; ++px) {
+                                const int y = int(r * P + my * e.patch + py), x = int(c * P + mx * e.patch + px);
+                                for (int ch = 0; ch < 3; ++ch) {
+                                    const float v = (y < im.h && x < im.w) ? float(im.px[(size_t(y) * im.w + x) * 3 + ch]) : -1.0f;
+                                    pp[row * F + (py * e.patch + px) * 3 + ch] = rbf_host((v * rs - 0.5f) / 0.5f);
+                                }
+                            }
+                    }
+        // position table resized (ATen bilinear, align_corners=False, no antialias), token order, bf16
+        const uint32_t G = e.pgrid, H2 = rows * e.merge, W2 = cols * e.merge;
+        const uint16_t* pe = (const uint16_t*)e.pos_emb.contents;
+        auto taps = [](uint32_t in, uint32_t out, std::vector<int>& i0, std::vector<int>& i1, std::vector<float>& f) {
+            const float scale = float(double(in) / double(out));
+            i0.resize(out); i1.resize(out); f.resize(out);
+            for (uint32_t o = 0; o < out; ++o) {
+                float src = (float(o) + 0.5f) * scale - 0.5f;
+                src = std::max(src, 0.0f);
+                const float base = std::floor(src);
+                f[o] = src - base;
+                i0[o] = std::min<int>(int(base), int(in) - 1);
+                i1[o] = std::min<int>(int(base) + 1, int(in) - 1);
+            }
+        };
+        std::vector<int> y0, y1, x0, x1; std::vector<float> fy, fx;
+        taps(G, H2, y0, y1, fy); taps(G, W2, x0, x1, fx);
+        id<MTLBuffer> posb = fbuf(e, (size_t)M * vD);
+        float* pb = (float*)posb.contents;
+        for (uint32_t yy = 0; yy < H2; ++yy)
+            for (uint32_t xx = 0; xx < W2; ++xx) {
+                const uint32_t r = yy / e.merge, my = yy % e.merge, c = xx / e.merge, mx = xx % e.merge;
+                const size_t row = ((size_t)(r * cols + c) * e.merge + my) * e.merge + mx;
+                const bool same = (H2 == G && W2 == G);
+                for (uint32_t d = 0; d < vD; ++d) {
+                    float v;
+                    if (same) v = bf16f(pe[((size_t)yy * G + xx) * vD + d]);
+                    else {
+                        auto at2 = [&](int a, int b_) { return bf16f(pe[((size_t)a * G + b_) * vD + d]); };
+                        const float top = (1.0f - fx[xx]) * at2(y0[yy], x0[xx]) + fx[xx] * at2(y0[yy], x1[xx]);
+                        const float bot = (1.0f - fx[xx]) * at2(y1[yy], x0[xx]) + fx[xx] * at2(y1[yy], x1[xx]);
+                        v = (1.0f - fy[yy]) * top + fy[yy] * bot;
+                    }
+                    pb[row * vD + d] = rbf_host(v);
+                }
+            }
+        // class token, RoPE tables
+        id<MTLBuffer> cls = fbuf(e, vD);
+        const uint16_t* ce = (const uint16_t*)e.cls_e.contents;
+        const uint16_t* cp = (const uint16_t*)e.cls_pos.contents;
+        for (uint32_t d = 0; d < vD; ++d) ((float*)cls.contents)[d] = rbf_host(bf16f(ce[d]) + bf16f(cp[d]));
+        const uint32_t hd = vD / e.vH, sd = hd / 2, nf = sd / 2;   // 64, 32, 16
+        std::vector<float> inv(nf);
+        for (uint32_t j = 0; j < nf; ++j) inv[j] = powf(e.v_theta, -float(2 * j) / float(sd));
+        id<MTLBuffer> cosb = fbuf(e, (size_t)N * hd), sinb = fbuf(e, (size_t)N * hd);
+        float* cb_ = (float*)cosb.contents; float* sb_ = (float*)sinb.contents;
+        for (uint32_t n = 0; n < N; ++n) {
+            float px = 0.0f, py = 0.0f;
+            if (n > 0) {
+                const uint32_t i = n - 1, mx = i % e.merge, my = (i / e.merge) % e.merge, rc = i / (e.merge * e.merge);
+                px = float((rc % cols) * e.merge + mx + 1); py = float((rc / cols) * e.merge + my + 1);
+            }
+            for (uint32_t j = 0; j < 2 * nf; ++j) {
+                const float ang = (j < nf ? px : py) * inv[j % nf];
+                cb_[n * hd + 2 * j] = cb_[n * hd + 2 * j + 1] = cosf(ang);
+                sb_[n * hd + 2 * j] = sb_[n * hd + 2 * j + 1] = sinf(ang);
+            }
+        }
+        // GPU: embeddings, 23 layers, adapter
+        id<MTLBuffer> xp = fbuf(e, (size_t)M * vD), x = fbuf(e, (size_t)N * vD), h = fbuf(e, (size_t)N * vD);
+        id<MTLBuffer> q = fbuf(e, (size_t)N * vD), k = fbuf(e, (size_t)N * vD), v = fbuf(e, (size_t)N * vD);
+        id<MTLBuffer> ao = fbuf(e, (size_t)N * vD), o = fbuf(e, (size_t)N * vD), m1 = fbuf(e, (size_t)N * e.vFF);
+        id<MTLBuffer> a1 = fbuf(e, (size_t)count * e.proj_in.N);
+        id<MTLBuffer> dbgb = dbg ? fbuf(e, (size_t)3 * N * vD) : nil;
+        id<MTLCommandBuffer> cb = [e.q commandBuffer];
+        Enc E{e, [cb computeCommandEncoder]};
+        auto mmq = [&](const Lin& l, id<MTLBuffer> in, size_t io, id<MTLBuffer> out, id<MTLBuffer> bias, uint32_t T) {
+            MmP p{l.N, l.K, T, l.K, l.N, bias ? 1u : 0u};
+            E.pipe("qmm8sv"); E.buf(l.w, 0); E.buf(l.s, 1); E.buf(l.b, 2); E.buf(in, 3, io * 4); E.buf(out, 4);
+            E.buf(bias ? bias : l.s, 5); E.bytes(p, 6); E.tgs2((l.N + 31) / 32, (T + 31) / 32, 128);
+        };
+        auto ln = [&](id<MTLBuffer> in, id<MTLBuffer> w, id<MTLBuffer> b_, id<MTLBuffer> out) {
+            LnP p{vD, e.v_eps};
+            E.pipe("layernorm"); E.buf(in, 0); E.buf(w, 1); E.buf(b_, 2); E.buf(out, 3); E.bytes(p, 4); E.tgs(N, 256);
+        };
+        auto gelu = [&](id<MTLBuffer> buf, uint32_t n) { E.pipe("gelu_bf16"); E.buf(buf, 0); E.bytes(n, 1); E.threads(n); };
+        {
+            MmP p{vD, F, M, F, vD, 0u};
+            E.pipe("mmb_bf16"); E.buf(e.patch_w, 0); E.buf(pix, 1); E.buf(xp, 2); E.buf(e.patch_w, 3); E.bytes(p, 4);
+            E.tgs2((vD + 31) / 32, (M + 31) / 32, 128);
+            VEmbP ep{vD, M};
+            E.pipe("vis_embed"); E.buf(xp, 0); E.buf(posb, 1); E.buf(cls, 2); E.buf(h, 3); E.bytes(ep, 4); E.threads(N * vD);
+            ln(h, e.pre_w, e.pre_b, x);
+            if (dbg) E.copy(x, 0, dbgb, 0, N * vD);
+        }
+        for (size_t li = 0; li < e.vl.size(); ++li) {
+            VLayer& L = e.vl[li];
+            ln(x, L.ln1w, L.ln1b, h);
+            mmq(L.q, h, 0, q, L.qb, N); mmq(L.k, h, 0, k, L.kb, N); mmq(L.v, h, 0, v, L.vb, N);
+            VRopeP rp{N, e.vH};
+            E.pipe("vis_rope"); E.buf(q, 0); E.buf(k, 1); E.buf(cosb, 2); E.buf(sinb, 3); E.bytes(rp, 4);
+            E.threads(N * e.vH * 32);
+            VAttP ap{N, e.vH, 1.0f / sqrtf(float(hd))};
+            E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.tgs2(e.vH, N, 256);
+            mmq(L.o, ao, 0, o, L.ob, N);
+            VScP sp{vD, N * vD};
+            E.pipe("vis_scale_add"); E.buf(x, 0); E.buf(o, 1); E.buf(L.lam1, 2); E.bytes(sp, 3); E.threads(N * vD);
+            ln(x, L.ln2w, L.ln2b, h);
+            mmq(L.fc1, h, 0, m1, L.fc1b, N);
+            gelu(m1, N * e.vFF);
+            mmq(L.fc2, m1, 0, o, L.fc2b, N);
+            E.pipe("vis_scale_add"); E.buf(x, 0); E.buf(o, 1); E.buf(L.lam2, 2); E.bytes(sp, 3); E.threads(N * vD);
+            if (dbg && li == 0) E.copy(x, 0, dbgb, (size_t)N * vD, N * vD);
+        }
+        if (dbg) E.copy(x, 0, dbgb, 2 * (size_t)N * vD, N * vD);
+        // adapter: rows 1.. as [count, merge^2 * vD] -> proj_in -> gelu -> proj_out (features into e.feat)
+        mmq(e.proj_in, x, vD, a1, nil, count);
+        gelu(a1, count * e.proj_in.N);
+        {
+            const Lin& l = e.proj_out;
+            MmP p{l.N, l.K, count, l.K, l.N, 0u};
+            E.pipe("qmm8sv"); E.buf(l.w, 0); E.buf(l.s, 1); E.buf(l.b, 2); E.buf(a1, 3); E.buf(e.feat, 4, (size_t)at * e.D * 4);
+            E.buf(l.s, 5); E.bytes(p, 6); E.tgs2((l.N + 31) / 32, (count + 31) / 32, 128);
+        }
+        [E.c endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) die(std::string("GPU (vision): ") + [[cb.error description] UTF8String]);
+        const double ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1000;
+        fprintf(stderr, "▸ ViT: gambar %dx%d -> grid %ux%u = %u token gambar (N %u), %.0f ms\n", im.w, im.h, rows, cols,
+                count, N, ms);
+        if (dbg) {
+            fwrite(dbgb.contents, 4, (size_t)3 * N * vD, dbg);
+            fwrite((float*)e.feat.contents + (size_t)at * e.D, 4, (size_t)count * e.D, dbg);
+        }
+    }
+}
+
 static int argmax(Engine& e) {
     const uint32_t n = (e.Vu + 1023) / 1024;
     const float* v = (const float*)e.amv.contents;
@@ -863,6 +1141,8 @@ int main(int argc, char** argv) {
         std::vector<int> ids;
         int n = 64;
         bool warm = false;   // --panas: one untimed prefill first (GPU warm-up), then state reset
+        std::vector<std::string> gambar;   // --gambar PATH (repeatable): images for the image tokens, in order
+        std::string dump_vision;           // --dump-vision OUT: ViT internals of the first image (debug)
         Engine e;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -880,6 +1160,8 @@ int main(int argc, char** argv) {
             else if (a == "--max-seq") e.max_seq = (uint32_t)atoi(next().c_str());
             else if (a == "--dump") dump_path = next();
             else if (a == "--panas") warm = true;
+            else if (a == "--gambar") gambar.push_back(next());
+            else if (a == "--dump-vision") dump_vision = next();
             else die("argumen tidak dikenal: " + a);
         }
         if (ids.empty()) die("tidak ada token masukan (--ids)");
@@ -944,6 +1226,32 @@ int main(int argc, char** argv) {
         fprintf(stderr, "▸ dimuat dalam %.1f s; %zu kunjungan lapis\n",
                 std::chrono::duration<double>(t1 - t0).count(), e.visits.size());
         if (ids.size() + n > e.max_seq) die("prompt + n melebihi --max-seq");
+        if (!gambar.empty()) {
+            if (!e.vision) die("model ini tanpa vision_tower");
+            if (g_old.count("prefill")) die("gambar butuh prefill per potongan (tanpa BIHABA_INK_LAMA=prefill)");
+            std::vector<RgbImage> ims;
+            uint32_t total = 0;
+            const uint32_t P = e.patch * e.merge;
+            for (auto& g : gambar) {
+                ims.push_back(load_rgb(g));
+                total += ((ims.back().h + P - 1) / P) * ((ims.back().w + P - 1) / P);
+            }
+            e.fidx.assign(ids.size(), -1);
+            uint32_t slots = 0;
+            for (size_t i = 0; i < ids.size(); ++i) if ((uint32_t)ids[i] == e.img_token) e.fidx[i] = (int)slots++;
+            if (slots != total)
+                die("token gambar di prompt (" + std::to_string(slots) + ") tidak sama dengan fitur gambar (" +
+                    std::to_string(total) + ")");
+            e.feat = fbuf(e, (size_t)total * e.D);
+            FILE* vf = dump_vision.empty() ? nullptr : fopen(dump_vision.c_str(), "wb");
+            uint32_t at = 0;
+            for (size_t i = 0; i < ims.size(); ++i) {
+                uint32_t c = 0;
+                vision_encode(e, ims[i], at, &c, i == 0 ? vf : nullptr);
+                at += c;
+            }
+            if (vf) fclose(vf);
+        }
         FILE* df = dump_path.empty() ? nullptr : fopen(dump_path.c_str(), "wb");
         int tok = 0;
         if (warm) {
