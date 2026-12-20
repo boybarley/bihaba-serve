@@ -3777,6 +3777,12 @@ class TestInkling(unittest.TestCase):
         self.assertEqual(k[1]["content"], "a\nb")                                 # tanpa gambar: diratakan seperti biasa
         self.assertEqual(jinja_messages(m)[0]["content"], "apa ini?")            # perilaku lama tidak berubah
 
+    def test_generation_tag(self):
+        from bihaba_serve.templates import JinjaChatTemplate
+        t = JinjaChatTemplate("{%- for m in messages -%}{%- if m.role == 'assistant' -%}{%- generation -%}"
+                              "[{{ m.content }}]{%- endgeneration -%}{%- else -%}<{{ m.content }}>{%- endif -%}{%- endfor -%}")
+        self.assertEqual(t.render([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]), "<a>[b]")
+
     def test_detector(self):
         import json as _json, tempfile
         from bihaba_serve.detector import detect_model
