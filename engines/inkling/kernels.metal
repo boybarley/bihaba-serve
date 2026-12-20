@@ -2430,3 +2430,81 @@ kernel void uji_mma_s(device const float* q [[buffer(0)]], device const float* k
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < 32 * 32; i += 128) out[i] = Ss[(i / 32) * 32 + i % 32];
 }
+
+// ---------------------------------------------------------------------------------------------- decode attention, split
+// Keys of one head in parts of 256, one threadgroup per (head, part): part max, sum of exp, and exp-weighted values
+// (part[(h * P + c) * 130]: max, sum, 128 values). attend_comb merges the parts with the sink logit.
+kernel void attend_part(device const float* q [[buffer(0)]], device const float* r [[buffer(1)]],
+                        device const ushort* kc [[buffer(2)]], device const ushort* vc [[buffer(3)]],
+                        device const ushort* relp [[buffer(4)]], device float* part [[buffer(5)]],
+                        constant AttP& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float qs[128];
+    threadgroup float rv[16];
+    threadgroup float red[8];
+    threadgroup float s[256];
+    const uint h = tg.x, c = tg.y;
+    const uint kvh = h / (p.heads / p.kv);
+    const uint n = p.pos - p.start + 1, P = (n + 255) / 256;
+    const uint i0 = c * 256, nb = min(256u, n - i0);
+    if (t < 128) qs[t] = p.scale * q[h * 128 + t];
+    if (t < 16) rv[t] = r[h * 16 + t];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m = -INFINITY;
+    if (t < nb) {
+        const uint pos = p.start + i0 + t;
+        device const ushort* kr = kc + ((ulong)(pos % p.cap) * p.kv + kvh) * 128;
+        float d = 0.0f;
+        for (uint j = 0; j < 128; ++j) d += qs[j] * bf(kr[j]);
+        const uint dist = p.pos - pos;
+        if (dist < p.extent) {
+            float acc = 0.0f;
+            for (uint j = 0; j < 16; ++j) acc += rv[j] * bf(relp[j * p.extent + dist]);
+            d += rbf(acc);
+        }
+        s[t] = d;
+        m = d;
+    }
+    m = simd_max(m);
+    if (lane == 0) red[sg] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = red[0];
+    for (uint i = 1; i < 8; ++i) m = max(m, red[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float e = 0.0f;
+    if (t < nb) { e = metal::precise::exp(s[t] - m); s[t] = e; }
+    float z = simd_sum(e);
+    if (lane == 0) red[sg] = z;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float* out = part + ((ulong)h * P + c) * 130;
+    if (t == 0) {
+        float tot = 0.0f;
+        for (uint i = 0; i < 8; ++i) tot += red[i];
+        out[0] = m;
+        out[1] = tot;
+    }
+    if (t < 128) {
+        float acc = 0.0f;
+        for (uint i = 0; i < nb; ++i) {
+            const uint pos = p.start + i0 + i;
+            acc += s[i] * bf(vc[((ulong)(pos % p.cap) * p.kv + kvh) * 128 + t]);
+        }
+        out[2 + t] = acc;
+    }
+}
+kernel void attend_comb(device const float* part [[buffer(0)]], device const float* sink [[buffer(1)]],
+                        device float* outp [[buffer(2)]], constant AttP& p [[buffer(3)]],
+                        uint h [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    const uint n = p.pos - p.start + 1, P = (n + 255) / 256;
+    device const float* pp = part + (ulong)h * P * 130;
+    float m = sink[h];
+    for (uint c = 0; c < P; ++c) m = max(m, pp[c * 130]);
+    float tot = metal::precise::exp(sink[h] - m), acc = 0.0f;
+    for (uint c = 0; c < P; ++c) {
+        const float f = metal::precise::exp(pp[c * 130] - m);
+        tot += pp[c * 130 + 1] * f;
+        acc += pp[c * 130 + 2 + t] * f;
+    }
+    outp[h * 128 + t] = rbf(acc / tot);
+}

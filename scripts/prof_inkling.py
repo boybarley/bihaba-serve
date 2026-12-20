@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-KERNELS = ["qmv8", "mv_bf16", "rmsnorm", "ares1", "ctl_pair3", "ctl_down3", "ctl_out3", "ctl_pair", "ctl_down4",
+KERNELS = ["attend_part", "attend_comb", "qmv8", "mv_bf16", "rmsnorm", "ares1", "ctl_pair3", "ctl_down3", "ctl_out3", "ctl_pair", "ctl_down4",
            "ctl_out_sg", "sconv", "dconv", "prep_heads", "attend", "gate_mul", "route_scores", "route_topk",
            "moe_gate_up3", "moe_down2", "copyv", "softcap_argmax1"]
 
@@ -61,11 +61,14 @@ def prefill(model, N):
         print(f"  {k:16s} {100 * v / s:5.1f} %  ~{base * v / s:7.1f} ms")
 
 
+KONTEKS = ["200000", "9906", "11"]
+
+
 def run(model, n, skip):
     env = {"BIHABA_SHADER_DIR": str(REPO / "build"), "PATH": "/usr/bin:/bin"}
     if skip:
         env["BIHABA_INK_SKIP"] = skip
-    r = subprocess.run([str(REPO / "build" / "bihaba-inkling"), model, "--ids", "200000 9906 11", "--n", str(n)],
+    r = subprocess.run([str(REPO / "build" / "bihaba-inkling"), model, "--ids", " ".join(KONTEKS), "--n", str(n)],
                        capture_output=True, text=True, env=env)
     m = re.search(r"decode \d+ token, ([\d.]+) tok/s", r.stderr)
     return float(m.group(1)) if m else None
@@ -77,6 +80,12 @@ def main():
         prefill(model, int(sys.argv[sys.argv.index("--prefill") + 1]))
         return
     n = int(sys.argv[sys.argv.index("--n") + 1]) if "--n" in sys.argv else 24
+    if "--konteks" in sys.argv:   # decode after a prompt of this many tokens (prompt prosa acuan repeated)
+        k = int(sys.argv[sys.argv.index("--konteks") + 1])
+        acuan = Path.home() / "bihaba-acuan" / "inkling" / Path(model).name / "acuan.json"
+        base = json.loads(acuan.read_text())["prompt"]["prosa"]["input_ids"]
+        KONTEKS[:] = [str(i) for i in (base * (k // len(base) + 1))[:k]]
+        print(f"▸ decode setelah konteks {k} token")
     run(model, 4, "")
     base = run(model, n, "")
     print(f"▸ penuh: {base:.1f} tok/s = {1000 / base:.1f} ms/token")

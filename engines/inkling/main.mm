@@ -175,7 +175,7 @@ struct Engine {
     // scratch
     id<MTLBuffer> x, xprelude, stack, bank, mixed, parts, xn, qb, kb, vb, rb, gb, sinkb, kk, vv, dynk, dynv, ao, ag,
         attn, resid, hidden, hidden2, hn, mo, xnew, msgs, idx, wts, act, sc, logits, amv, ami, dump, ctlo, inner,
-        pair, hid, score, sw;
+        pair, hid, score, sw, apart;
     // vision tower (Inkling ViT)
     bool vision = false;
     uint32_t vD = 1024, vH = 16, vFF = 4096, merge = 2, patch = 20, pgrid = 32, img_token = 200054;
@@ -335,6 +335,7 @@ static void init(Engine& e, const std::string& dir) {
     e.pair = fbuf(e, 6 * D); e.hid = fbuf(e, 3 * 128); e.score = fbuf(e, 256); e.sw = fbuf(e, 64);
     e.idx = fbuf(e, 16); e.wts = fbuf(e, 16); e.act = fbuf(e, e.TOPK * e.FF);
     e.sc = fbuf(e, (size_t)e.H * e.max_seq); e.logits = fbuf(e, e.V);
+    e.apart = fbuf(e, (size_t)e.H * ((e.max_seq + 255) / 256) * 130);
     e.amv = fbuf(e, (e.V + 1023) / 1024); e.ami = fbuf(e, (e.V + 1023) / 1024);
     e.dump = fbuf(e, (size_t)(e.visit_layer.size() + 1) * D);
     // internals of one visit: xq, q, k, v, r (after preparation), attn (o_proj), resid, moe in, moe out, ids, weights
@@ -623,8 +624,15 @@ static void forward(Engine& e, int token, uint32_t pos, bool dump) {
             E.tgs(e.H + 2 * e.KV + e.H, 32);
             const uint32_t start = l.sliding ? (pos + 1 > e.WIN ? pos + 1 - e.WIN : 0) : 0;
             AttP ap{e.H, e.KV, pos, start, v.cap, l.sliding ? e.WIN : e.EXT, 1.0f / sqrtf(float(e.HD))};
-            E.pipe("attend"); E.buf(e.qb, 0); E.buf(e.rb, 1); E.buf(v.kc, 2); E.buf(v.vc, 3); E.buf(l.rel_proj, 4);
-            E.buf(e.sinkb, 5); E.buf(e.sc, 6); E.buf(e.ao, 7); E.bytes(ap, 8); E.tgs(e.H, 256);
+            if (g_old.count("attend")) {   // BIHABA_INK_LAMA=attend: one threadgroup per head (comparison)
+                E.pipe("attend"); E.buf(e.qb, 0); E.buf(e.rb, 1); E.buf(v.kc, 2); E.buf(v.vc, 3); E.buf(l.rel_proj, 4);
+                E.buf(e.sinkb, 5); E.buf(e.sc, 6); E.buf(e.ao, 7); E.bytes(ap, 8); E.tgs(e.H, 256);
+            } else {   // keys split in parts of 256 over (head, part) threadgroups, then merged with the sink
+                const uint32_t parts = (pos - start + 1 + 255) / 256;
+                E.pipe("attend_part"); E.buf(e.qb, 0); E.buf(e.rb, 1); E.buf(v.kc, 2); E.buf(v.vc, 3); E.buf(l.rel_proj, 4);
+                E.buf(e.apart, 5); E.bytes(ap, 6); E.tgs2(e.H, parts, 256);
+                E.pipe("attend_comb"); E.buf(e.apart, 0); E.buf(e.sinkb, 1); E.buf(e.ao, 2); E.bytes(ap, 3); E.tgs(e.H, 128);
+            }
             uint32_t n = e.H * e.HD;
             E.pipe("gate_mul"); E.buf(e.ao, 0); E.buf(e.gb, 1); E.buf(e.ag, 2); E.bytes(n, 3); E.threads(n);
             E.qmv(l.o, e.ag, 0, e.attn, 0, true);
