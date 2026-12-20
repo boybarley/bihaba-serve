@@ -2084,10 +2084,6 @@ inline float erf_mlx(float a) {
 // rounding (MLX: bf16 matmul, then + bias). qmm8sv: affine 8-bit weights (K % 32 == 0); mmb_bf16: bf16 weights,
 // any K % 4 == 0 (tail zero-filled).
 struct MmP { uint N; uint K; uint T; uint ldx; uint ldy; uint has_bias; };
-inline void mm_tile_finish(threadgroup float* Cs, simdgroup_float8x8 acc[2][2], uint sm, uint sn) {
-    for (uint i = 0; i < 2; ++i)
-        for (uint j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Cs + (sm * 16 + i * 8) * 32 + sn * 16 + j * 8, 32);
-}
 kernel void qmm8sv(device const uint* W [[buffer(0)]], device const ushort* S [[buffer(1)]],
                    device const ushort* B [[buffer(2)]], device const float* X [[buffer(3)]],
                    device float* Y [[buffer(4)]], device const ushort* bias [[buffer(5)]],
@@ -2121,7 +2117,8 @@ kernel void qmm8sv(device const uint* W [[buffer(0)]], device const ushort* S [[
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    mm_tile_finish(Xs, acc, sm, sn);
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Xs + (sm * 16 + i * 8) * 32 + sn * 16 + j * 8, 32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint j = 0; j < 8; ++j) {
         const uint t = t0 + lr, n = n0 + lc + j;
@@ -2157,7 +2154,8 @@ kernel void mmb_bf16(device const ushort* W [[buffer(0)]], device const float* X
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    mm_tile_finish(Xs, acc, sm, sn);
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Xs + (sm * 16 + i * 8) * 32 + sn * 16 + j * 8, 32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint j = 0; j < 8; ++j) {
         const uint t = t0 + lr, n = n0 + lc + j;
