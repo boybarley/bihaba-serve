@@ -2,7 +2,7 @@
 """Satu perintah untuk siklus dev: terapkan patch baru → build → uji → (opsional) naik ke stable.
 
   python3 scripts/dev.py            terapkan + build + uji cepat              (sedang)
-  python3 scripts/dev.py --model    + uji model (Inkling server, decode KISI)  (berat)
+  python3 scripts/dev.py --model    + uji model (Inkling: server, sesi, tools; decode KISI)  (berat)
   python3 scripts/dev.py --naik     + stable: fetch, merge, make, uji_semua, push (berat)
 
 Patch: semua ~/Downloads/bihaba-serve-*.patch, urut waktu berkas; yang subjeknya sudah ada di git log dilewati.
@@ -67,7 +67,9 @@ def main() -> int:
     if ok and a.model:
         ink = MODELS / "Inkling-2-Mini-MLX-4bit"
         if ink.exists():
-            ok = jalan("Inkling lewat server", [sys.executable, "scripts/cek_inkling_server.py", str(ink)]) and ok
+            for judul, skrip in (("Inkling lewat server", "cek_inkling_server.py"), ("Inkling cache sesi", "cek_inkling_sesi.py"),
+                                 ("Inkling tools", "cek_inkling_tools.py")):
+                ok = ok and jalan(judul, [sys.executable, f"scripts/{skrip}", str(ink)])
         q4 = MODELS / "Qwen4-35B-A3B-kisi-4bit.kisi4"
         if ok and q4.exists():
             ok = jalan("decode KISI lewat server", [sys.executable, "scripts/prof_decode_server.py", str(q4), "--jeda", "30"]) and ok
