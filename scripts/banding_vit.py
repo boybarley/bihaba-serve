@@ -113,6 +113,26 @@ def main() -> int:
         w = np.argsort(cc)[:3]
         print(f"  {nama:6s} kos min {cc.min():.6f}, rata-rata {cc.mean():.6f}; terburuk baris {w.tolist()} "
               f"(posisi x,y {[positions_np[i].astype(int).tolist() for i in w]})")
+    # derau mlx sendiri: attention yang sama secara matematis (float32 manual) di tempat mx.fast sdpa
+    import mlx_vlm.models.inkling2.vision as V
+
+    asli_sdpa = mx.fast.scaled_dot_product_attention
+
+    def sdpa_manual(q, k, v, scale=1.0, mask=None):
+        s_ = (q.astype(mx.float32) * scale) @ k.astype(mx.float32).swapaxes(-1, -2)
+        return (mx.softmax(s_, axis=-1) @ v.astype(mx.float32)).astype(q.dtype)
+
+    V.mx.fast.scaled_dot_product_attention = sdpa_manual
+    try:
+        f2 = vt(pv, image_grid_thw=grid)
+        mx.eval(f2)
+    finally:
+        V.mx.fast.scaled_dot_product_attention = asli_sdpa
+    m2 = np.array(f2.astype(mx.float32)).astype(np.float64)
+    c2 = (m2 * ref).sum(-1) / (np.linalg.norm(m2, axis=-1) * np.linalg.norm(ref, axis=-1) + 1e-30)
+    print(f"▸ derau mlx sendiri (sdpa cepat vs attention float32 manual): fitur kos min {c2.min():.6f} "
+          f"(token {int(c2.argmin())}), rata-rata {c2.mean():.6f}")
+    print(f"  engine vs mlx:                                           fitur kos min {c.min():.6f}, rata-rata {c.mean():.6f}")
     return 0
 
 
