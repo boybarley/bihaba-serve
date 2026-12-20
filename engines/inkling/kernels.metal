@@ -2362,10 +2362,11 @@ kernel void vis_attn_mma(device const float* q [[buffer(0)]], device const float
         dbg[((q0 + sg * 8 + rr) * p.heads + h) * 2] = m;
         dbg[((q0 + sg * 8 + rr) * p.heads + h) * 2 + 1] = l;
     }
-    // pass 2
-    simdgroup_float8x8 o[8];
-    _Pragma("clang loop unroll(full)")
-    for (uint d = 0; d < 8; ++d) o[d] = simdgroup_float8x8(0.0f);
+    // pass 2: S again (simdgroup products), P = exp(S - max) in f32, then P V per lane from threadgroup memory:
+    // lane = row rr of the SIMD group's 8, output dims (lane % 4) * 16 .. + 16
+    float acc[16];
+    for (uint e = 0; e < 16; ++e) acc[e] = 0.0f;
+    const uint d0 = (lane % 4) * 16;
     for (uint k0 = 0; k0 < p.N; k0 += 32) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = tid; i < 32 * 64; i += 128) {
@@ -2391,27 +2392,15 @@ kernel void vis_attn_mma(device const float* q [[buffer(0)]], device const float
             S[ci] = k0 + c0 + e < p.N ? metal::precise::exp(S[ci] - m) : 0.0f;
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        _Pragma("clang loop unroll(full)")
-        for (uint d = 0; d < 8; ++d)
-            _Pragma("clang loop unroll(full)")
-            for (uint kk = 0; kk < 4; ++kk) {
-                simdgroup_float8x8 a, b;
-                simdgroup_load(a, S + kk * 8, 32);
-                simdgroup_load(b, Vs + kk * 8 * 64 + d * 8, 64);
-                simdgroup_multiply_accumulate(o[d], a, b, o[d]);
-            }
+        for (uint key = 0; key < 32; ++key) {
+            const float pw = S[rr * 32 + key];
+            threadgroup const float* vr = Vs + key * 64 + d0;
+            for (uint e = 0; e < 16; ++e) acc[e] += pw * vr[e];
+        }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup float* O = Qs + sg * 8 * 64;               // this SIMD group's 8 query rows, reused for the output
-    _Pragma("clang loop unroll(full)")
-    for (uint d = 0; d < 8; ++d) simdgroup_store(o[d], O + d * 8, 64);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = q0 + sg * 8 + rr;
     if (row < p.N)
-        for (uint e = 0; e < 16; ++e) {
-            const uint d = (lane % 4) * 16 + e;
-            out[(ulong)row * HD + h * 64 + d] = rbf(O[rr * 64 + d] / l);
-        }
+        for (uint e = 0; e < 16; ++e) out[(ulong)row * HD + h * 64 + d0 + e] = rbf(acc[e] / l);
 }
 
 // test only (--uji-vattn): S = (scale * Q) K^T of the first 32 queries x 32 keys of head 0, with the same loads and
