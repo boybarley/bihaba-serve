@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <array>
 #include <cstring>
 #include <map>
 #include <set>
@@ -1269,9 +1270,74 @@ static void uji_vattn(Engine& e) {
 
 // ------------------------------------------------------------------------------------------------ daemon (server)
 // NDJSON protocol of bihaba-serve (daemon.py): one ready line, then per request one JSON line in and {"tok": id}
-// lines out, closed by {"done": true, ...}. SIGUSR1 cancels the running generation. No session cache yet: each
-// request prefills its whole prompt (conv states reset; KV slots are rewritten in order before they are read).
+// lines out, closed by {"done": true, ...}. SIGUSR1 cancels the running generation.
+//
+// Session cache (engine-side, automatic; Python sends the full prompt every turn). Time state per layer visit is the
+// KV cache (global visits: every position; sliding visits: a ring of the last WIN + TMAX positions), four short conv
+// states and, for the next token, the logits. Two reuse points:
+//   live: the state after the last request (prompt + the generated tokens already forwarded). A new prompt that
+//         starts with all of it continues from there.
+//   snap: copy of the sliding rings, conv states and logits taken right after the last prompt was prefilled. A new
+//         prompt that starts with that prompt restores the copy and prefills from its end (the usual chat turn: the
+//         old prompt, the answer re-rendered by the template, the new message). Global KV below that point is never
+//         rewritten by later positions, so it needs no copy.
+// Images: the reused prefix must carry the same image paths in the same order (the server stores uploads by
+// content). Images that end before the reuse point are not encoded again. BIHABA_INK_SESI=0 turns the cache off.
 static volatile sig_atomic_t g_cancel = 0;
+
+struct Session {
+    bool on = true;
+    std::vector<int> live_ids, snap_ids;          // expanded ids (image placeholders expanded)
+    std::vector<std::string> live_imgs, snap_imgs;
+    bool live_ok = false, snap_ok = false;
+    std::vector<id<MTLBuffer>> kc, vc;            // sliding visits only (nil for global visits)
+    std::vector<std::array<id<MTLBuffer>, 4>> st;
+    id<MTLBuffer> logits = nil;
+};
+static Session g_sess;
+
+static void sess_copy(Engine& e, bool take) {
+    Session& S = g_sess;
+    if (S.kc.empty()) {
+        S.kc.resize(e.visits.size(), nil); S.vc.resize(e.visits.size(), nil); S.st.resize(e.visits.size());
+        for (size_t i = 0; i < e.visits.size(); ++i) {
+            Visit& v = e.visits[i];
+            if (e.layers[v.layer].sliding) {
+                S.kc[i] = [e.dev newBufferWithLength:v.kc.length options:MTLResourceStorageModePrivate];
+                S.vc[i] = [e.dev newBufferWithLength:v.vc.length options:MTLResourceStorageModePrivate];
+            }
+            for (int j = 0; j < 4; ++j) S.st[i][j] = [e.dev newBufferWithLength:v.st[j].length options:MTLResourceStorageModeShared];
+        }
+        S.logits = [e.dev newBufferWithLength:e.logits.length options:MTLResourceStorageModeShared];
+    }
+    id<MTLCommandBuffer> cb = [e.q commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    for (size_t i = 0; i < e.visits.size(); ++i) {
+        Visit& v = e.visits[i];
+        if (S.kc[i]) {
+            [bl copyFromBuffer:(take ? v.kc : S.kc[i]) sourceOffset:0 toBuffer:(take ? S.kc[i] : v.kc) destinationOffset:0 size:v.kc.length];
+            [bl copyFromBuffer:(take ? v.vc : S.vc[i]) sourceOffset:0 toBuffer:(take ? S.vc[i] : v.vc) destinationOffset:0 size:v.vc.length];
+        }
+        for (int j = 0; j < 4; ++j)
+            [bl copyFromBuffer:(take ? v.st[j] : S.st[i][j]) sourceOffset:0 toBuffer:(take ? S.st[i][j] : v.st[j]) destinationOffset:0 size:v.st[j].length];
+    }
+    [bl copyFromBuffer:(take ? e.logits : S.logits) sourceOffset:0 toBuffer:(take ? S.logits : e.logits) destinationOffset:0 size:e.logits.length];
+    [bl endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+}
+
+static size_t common_prefix(const std::vector<int>& a, const std::vector<int>& b) {
+    size_t n = std::min(a.size(), b.size()), i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
+static bool imgs_prefix(const std::vector<std::string>& have, const std::vector<std::string>& now) {
+    if (have.size() > now.size()) return false;
+    for (size_t i = 0; i < have.size(); ++i) if (have[i] != now[i]) return false;
+    return true;
+}
 static void on_cancel(int) { g_cancel = 1; }
 
 static void emit_json(NSDictionary* d) {
@@ -1335,33 +1401,32 @@ static void daemon_request(Engine& e, NSDictionary* q) {
     const float rp = (float)num(@"rep_penalty", 1.0);
     std::mt19937_64 rng(q[@"seed"] ? (uint64_t)[q[@"seed"] longLongValue] : std::random_device{}());
     g_cancel = 0;
-    for (auto& v : e.visits) for (auto& st : v.st) memset(st.contents, 0, st.length);
     e.feat = nil;
     e.fidx.clear();
     double vision_ms = 0;
     NSArray* imgs = q[@"images"];
+    std::vector<std::string> paths;
+    std::vector<RgbImage> ims;
+    std::vector<size_t> img_end;   // per image: position just after its last image token
     if ([imgs isKindOfClass:[NSArray class]] && imgs.count) {
         if (!e.vision) { emit_json(@{@"done": @YES, @"error": @"model ini tanpa vision_tower"}); return; }
-        std::vector<RgbImage> ims;
         std::vector<uint32_t> cnt;
         const uint32_t P = e.patch * e.merge;
-        uint32_t total = 0;
         for (id pth in imgs) {
             std::string err;
             if (![pth isKindOfClass:[NSString class]]) err = "path gambar bukan teks";
-            else ims.push_back(load_rgb([pth UTF8String], &err));
+            else { paths.push_back([pth UTF8String]); ims.push_back(load_rgb(paths.back(), &err)); }
             if (!err.empty() || ims.back().w <= 0) {
                 emit_json(@{@"done": @YES, @"error": [NSString stringWithUTF8String:(err.empty() ? "gambar kosong" : err).c_str()]});
                 return;
             }
             cnt.push_back(((ims.back().h + P - 1) / P) * ((ims.back().w + P - 1) / P));
-            total += cnt.back();
         }
         // each image placeholder (one token from the chat template) becomes its count of image tokens
         std::vector<int> out;
         size_t img = 0;
         for (int t : ids) {
-            if ((uint32_t)t == e.img_token && img < cnt.size()) { out.insert(out.end(), cnt[img], t); ++img; }
+            if ((uint32_t)t == e.img_token && img < cnt.size()) { out.insert(out.end(), cnt[img], t); ++img; img_end.push_back(out.size()); }
             else out.push_back(t);
         }
         if (img != cnt.size()) {
@@ -1369,30 +1434,71 @@ static void daemon_request(Engine& e, NSDictionary* q) {
             return;
         }
         ids.swap(out);
-        e.fidx.assign(ids.size(), -1);
-        int f = 0;
-        for (size_t i = 0; i < ids.size(); ++i) if ((uint32_t)ids[i] == e.img_token) e.fidx[i] = f++;
-        e.feat = fbuf(e, (size_t)total * e.D);
-        auto tv = std::chrono::steady_clock::now();
-        uint32_t at = 0;
-        for (size_t i = 0; i < ims.size(); ++i) { uint32_t c = 0; vision_encode(e, ims[i], at, &c, nullptr, nullptr); at += c; }
-        vision_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count() * 1000;
     }
     if (ids.size() + 1 >= e.max_seq) {
         emit_json(@{@"done": @YES, @"error": [NSString stringWithFormat:@"prompt %zu token melebihi max_seq %u", ids.size(), e.max_seq]});
         return;
     }
+    // reuse point (see Session above); start == ids.size() only with logits for exactly this prompt
+    Session& S = g_sess;
+    size_t start = 0;
+    bool restore = false;
+    if (S.on && S.live_ok && imgs_prefix(S.live_imgs, paths) && common_prefix(S.live_ids, ids) == S.live_ids.size()
+        && !S.live_ids.empty())
+        start = S.live_ids.size();
+    else if (S.on && S.snap_ok && imgs_prefix(S.snap_imgs, paths) && common_prefix(S.snap_ids, ids) == S.snap_ids.size()
+             && !S.snap_ids.empty()) {
+        start = S.snap_ids.size();
+        restore = true;
+    }
+    if (start == 0) {
+        for (auto& v : e.visits) for (auto& st : v.st) memset(st.contents, 0, st.length);
+        S.snap_ok = false;   // global KV below the old snapshot point is rewritten from position 0
+    }
+    S.live_ok = false;
+    if (!ims.empty()) {   // features only for images that end after the reuse point
+        uint32_t total = 0;
+        std::vector<char> need(ims.size(), 0);
+        for (size_t i = 0; i < ims.size(); ++i) if (img_end[i] > start) need[i] = 1;
+        e.fidx.assign(ids.size(), -1);
+        size_t img = 0;
+        int f = 0;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if ((uint32_t)ids[i] != e.img_token) continue;
+            while (img < img_end.size() && i >= img_end[img]) ++img;
+            if (img < need.size() && need[img]) e.fidx[i] = f++;
+        }
+        total = (uint32_t)f;
+        if (total) {
+            e.feat = fbuf(e, (size_t)total * e.D);
+            auto tv = std::chrono::steady_clock::now();
+            uint32_t at = 0;
+            for (size_t i = 0; i < ims.size(); ++i) {
+                if (!need[i]) continue;
+                uint32_t c = 0;
+                vision_encode(e, ims[i], at, &c, nullptr, nullptr);
+                at += c;
+            }
+            vision_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count() * 1000;
+        }
+    }
     max_tokens = std::max(1, std::min<int>(max_tokens, (int)(e.max_seq - ids.size() - 1)));
     auto t0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < ids.size(); i += TMAX) {
+    if (restore) sess_copy(e, false);
+    for (size_t i = start; i < ids.size(); i += TMAX) {
         const uint32_t T = (uint32_t)std::min<size_t>(TMAX, ids.size() - i);
         prefill(e, ids.data() + i, T, (uint32_t)i, false);
         if (g_cancel) break;
     }
+    bool cancelled = g_cancel != 0;
+    if (!cancelled && S.on) {   // snapshot at the end of this prompt (rings, conv states, logits)
+        sess_copy(e, true);
+        S.snap_ids = ids; S.snap_imgs = paths; S.snap_ok = true;
+    }
     auto t1 = std::chrono::steady_clock::now();
     std::vector<int> hist(ids);
     int n = 0;
-    bool cancelled = g_cancel != 0;
+    std::vector<int> fwd(ids);   // ids whose state has been computed (live)
     if (!cancelled) {
         int tok = pick_token(e, temp, top_p, top_k, min_p, rp, hist, rng);
         while (true) {
@@ -1403,14 +1509,16 @@ static void daemon_request(Engine& e, NSDictionary* q) {
             if (tok == 200006 || tok == 199999 || n >= max_tokens) break;
             if (g_cancel) { cancelled = true; break; }
             forward(e, tok, (uint32_t)(ids.size() + n - 1), false);
+            fwd.push_back(tok);
             tok = pick_token(e, temp, top_p, top_k, min_p, rp, hist, rng);
         }
+        S.live_ids.swap(fwd); S.live_imgs = paths; S.live_ok = S.on;
     }
     auto t2 = std::chrono::steady_clock::now();
     const double pf = std::chrono::duration<double>(t1 - t0).count(), dc = std::chrono::duration<double>(t2 - t1).count();
     NSMutableDictionary* d = [@{@"done": @YES, @"prompt_toks": @(ids.size()), @"tokens": @(std::max(0, n - 1)),
                                 @"prefill_ms": @(pf * 1000), @"prefill_tps": @(ids.size() / std::max(pf, 1e-9)),
-                                @"decode_tps": @(n > 1 ? (n - 1) / std::max(dc, 1e-9) : 0.0)} mutableCopy];
+                                @"decode_tps": @(n > 1 ? (n - 1) / std::max(dc, 1e-9) : 0.0), @"reused": @(start)} mutableCopy];
     if (vision_ms > 0) d[@"vision_ms"] = @(vision_ms);
     if (cancelled) d[@"cancelled"] = @YES;
     emit_json(d);
@@ -1418,6 +1526,7 @@ static void daemon_request(Engine& e, NSDictionary* q) {
 
 static int run_daemon(Engine& e, const std::string& dir) {
     signal(SIGUSR1, on_cancel);
+    if (const char* sv = getenv("BIHABA_INK_SESI")) g_sess.on = strcmp(sv, "0") != 0;
     {   // warm-up before "ready": the first request would otherwise pay for a cold GPU (869 vs ~450 ms on 23 tokens)
         const int w[8] = {200002, 200004, 200010, 200000, 200004, 200010, 200001, 200004};
         prefill(e, w, 8, 0, false);
@@ -1434,7 +1543,11 @@ static int run_daemon(Engine& e, const std::string& dir) {
             id q = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             if (![q isKindOfClass:[NSDictionary class]]) { emit_json(@{@"done": @YES, @"error": @"JSON tidak sah"}); continue; }
             NSString* cmd = q[@"cmd"];
-            if ([cmd isEqualToString:@"clear_state"]) { emit_json(@{@"cleared": @YES}); continue; }
+            if ([cmd isEqualToString:@"clear_state"]) {
+                g_sess.live_ok = g_sess.snap_ok = false;
+                emit_json(@{@"cleared": @YES});
+                continue;
+            }
             if ([cmd isEqualToString:@"bake"]) { emit_json(@{@"baked": @NO, @"error": @"belum didukung engine inkling"}); continue; }
             daemon_request(e, q);
         }
