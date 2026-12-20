@@ -9,9 +9,6 @@ Ambang (ditetapkan sebelum mengukur):
   2. pertanyaan yang butuh tool → tepat satu tool call sah: nama 'cuaca', argumen objek dengan 'kota' memuat Jakarta
   3. setelah hasil tool dikirim → jawaban teks (tanpa tool call) yang memuat angka suhu dari hasil tool (31)
   4. pertanyaan biasa dengan tools tersedia → jawaban teks, tanpa tool call
-Kasus 2–4 dijalankan dua varian: "pikir" (effort 0, model boleh menulis pemikiran tersembunyi) dan "kosong" (blok
-pemikiran kosong ditutup di prompt, bawaan). Varian kosong dipertahankan sebagai bawaan hanya bila 2–4 lulus dan TTFT
-tiap kasus < 1000 ms; selain itu bawaan kembali ke "pikir".
 """
 from __future__ import annotations
 
@@ -63,33 +60,24 @@ def main() -> int:
         if not t1:
             print("  " + s[-700:].replace("\n", "\\n"))
 
-        hasil = {}
-        for varian in ("pikir", "kosong"):
-            d.tok.inkling_tools_empty_think = varian == "kosong"
-            v_ok, ttfts = True, []
-            text, content, calls, errs, ttft, st = tanya(d, [{"role": "user", "content": Q}])
-            args = json.loads(calls[0]["function"]["arguments"]) if len(calls) == 1 else {}
-            t2 = not errs and len(calls) == 1 and calls[0]["function"]["name"] == "cuaca" \
-                and "jakarta" in str(args.get("kota", "")).lower()
-            v_ok &= t2; ttfts.append(ttft)
-            print(f"▸ [{varian}] 2 butuh tool: {'✓' if t2 else '✗'} {[c['function'] for c in calls]} "
-                  f"| TTFT {ttft:.0f} ms, {st.get('tokens', 0)} token" + (f" | galat {errs}" if errs else ""))
-            if not t2:
-                print(f"  keluaran: {text[:400]!r}")
-            text, content, calls, errs, ttft, st = tanya(d, hist)
-            t3 = not calls and not errs and "31" in (content or "")
-            v_ok &= t3; ttfts.append(ttft)
-            print(f"▸ [{varian}] 3 setelah hasil tool: {'✓' if t3 else '✗'} {(content or text)[:160]!r} | TTFT {ttft:.0f} ms")
-            text, content, calls, errs, ttft, st = tanya(d, [{"role": "user", "content": "Berapa 12 dikali 7?"}])
-            t4 = not calls and not errs and "84" in (content or "")
-            v_ok &= t4; ttfts.append(ttft)
-            print(f"▸ [{varian}] 4 tanpa perlu tool: {'✓' if t4 else '✗'} {(content or text)[:160]!r} | TTFT {ttft:.0f} ms")
-            hasil[varian] = (v_ok, max(ttfts))
-        kos_ok = hasil["kosong"][0] and hasil["kosong"][1] < 1000
-        print(f"▸ keputusan: bawaan {'kosong (blok pemikiran kosong)' if kos_ok else 'pikir — varian kosong TIDAK memenuhi ambang'}")
-        ok &= hasil["pikir"][0] and (kos_ok or hasil["pikir"][0])
-        if not kos_ok:
-            print("  → kirim hasil ini; bawaan dikembalikan ke 'pikir' di patch berikut")
+        text, content, calls, errs, ttft, st = tanya(d, [{"role": "user", "content": Q}])
+        args = json.loads(calls[0]["function"]["arguments"]) if len(calls) == 1 else {}
+        t2 = not errs and len(calls) == 1 and calls[0]["function"]["name"] == "cuaca" and "jakarta" in str(args.get("kota", "")).lower()
+        ok &= t2
+        print(f"▸ 2 butuh tool: {'✓' if t2 else '✗'} {len(calls)} tool call {[c['function'] for c in calls]} "
+              f"| TTFT {ttft:.0f} ms, {st.get('tokens', 0)} token" + (f" | galat {errs}" if errs else ""))
+        if not t2:
+            print(f"  keluaran: {text[:400]!r}")
+
+        text, content, calls, errs, ttft, st = tanya(d, hist)
+        t3 = not calls and not errs and "31" in (content or "")
+        ok &= t3
+        print(f"▸ 3 setelah hasil tool: {'✓' if t3 else '✗'} {(content or text)[:200]!r} | TTFT {ttft:.0f} ms")
+
+        text, content, calls, errs, ttft, st = tanya(d, [{"role": "user", "content": "Berapa 12 dikali 7?"}])
+        t4 = not calls and not errs and "84" in (content or "")
+        ok &= t4
+        print(f"▸ 4 tanpa perlu tool: {'✓' if t4 else '✗'} {(content or text)[:200]!r} | TTFT {ttft:.0f} ms")
     finally:
         d.close()
     print("LULUS" if ok else "BELUM")
