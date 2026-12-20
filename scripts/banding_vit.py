@@ -8,6 +8,7 @@ hangat. Engine: --hanya-vision --panas (jalan kedua). Ketepatan: fitur kosinus m
 """
 from __future__ import annotations
 
+import os
 import re
 import statistics
 import subprocess
@@ -54,7 +55,8 @@ def main() -> int:
     dump = Path("/tmp/inkling_vit_banding.bin")
     r = subprocess.run([str(REPO / "build" / "bihaba-inkling"), str(model_dir), "--gambar", str(gambar),
                         "--hanya-vision", "--panas", "--dump-vision", str(dump)], capture_output=True, text=True,
-                       env={"BIHABA_SHADER_DIR": str(REPO / "build"), "PATH": "/usr/bin:/bin"})
+                       env={"BIHABA_SHADER_DIR": str(REPO / "build"), "PATH": "/usr/bin:/bin",
+                            "BIHABA_INK_LAMA": os.environ.get("BIHABA_INK_LAMA", "")})
     lines = re.findall(r"▸ ViT:.*", r.stderr)
     if r.returncode != 0 or not lines:
         print(r.stderr)
