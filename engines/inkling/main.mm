@@ -1292,7 +1292,7 @@ struct Session {
     bool live_ok = false, snap_ok = false;
     std::vector<id<MTLBuffer>> kc, vc;            // sliding visits only (nil for global visits)
     std::vector<std::array<id<MTLBuffer>, 4>> st;
-    id<MTLBuffer> logits = nil;
+    id<MTLBuffer> logits = nil, amv = nil, ami = nil;   // logits + GPU argmax partials of the last position
 };
 static Session g_sess;
 
@@ -1309,6 +1309,8 @@ static void sess_copy(Engine& e, bool take) {
             for (int j = 0; j < 4; ++j) S.st[i][j] = [e.dev newBufferWithLength:v.st[j].length options:MTLResourceStorageModeShared];
         }
         S.logits = [e.dev newBufferWithLength:e.logits.length options:MTLResourceStorageModeShared];
+        S.amv = [e.dev newBufferWithLength:e.amv.length options:MTLResourceStorageModeShared];
+        S.ami = [e.dev newBufferWithLength:e.ami.length options:MTLResourceStorageModeShared];
     }
     id<MTLCommandBuffer> cb = [e.q commandBuffer];
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -1322,6 +1324,8 @@ static void sess_copy(Engine& e, bool take) {
             [bl copyFromBuffer:(take ? v.st[j] : S.st[i][j]) sourceOffset:0 toBuffer:(take ? S.st[i][j] : v.st[j]) destinationOffset:0 size:v.st[j].length];
     }
     [bl copyFromBuffer:(take ? e.logits : S.logits) sourceOffset:0 toBuffer:(take ? S.logits : e.logits) destinationOffset:0 size:e.logits.length];
+    [bl copyFromBuffer:(take ? e.amv : S.amv) sourceOffset:0 toBuffer:(take ? S.amv : e.amv) destinationOffset:0 size:e.amv.length];
+    [bl copyFromBuffer:(take ? e.ami : S.ami) sourceOffset:0 toBuffer:(take ? S.ami : e.ami) destinationOffset:0 size:e.ami.length];
     [bl endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -1400,6 +1404,7 @@ static void daemon_request(Engine& e, NSDictionary* q) {
     const int top_k = (int)num(@"top_k", 40);
     const float rp = (float)num(@"rep_penalty", 1.0);
     std::mt19937_64 rng(q[@"seed"] ? (uint64_t)[q[@"seed"] longLongValue] : std::random_device{}());
+    const bool gaps = [q[@"gaps"] boolValue];   // debug: softcapped top1 - top2 logit per emitted token
     g_cancel = 0;
     e.feat = nil;
     e.fidx.clear();
@@ -1502,7 +1507,15 @@ static void daemon_request(Engine& e, NSDictionary* q) {
     if (!cancelled) {
         int tok = pick_token(e, temp, top_p, top_k, min_p, rp, hist, rng);
         while (true) {
-            printf("{\"tok\":%d}\n", tok);
+            if (gaps) {
+                const float* raw = (const float*)e.logits.contents;
+                float a = -1e30f, b = -1e30f;
+                for (uint32_t i = 0; i < e.Vu; ++i) {
+                    const float c = std::tanh(raw[i] / e.cap) * e.cap;
+                    if (c > a) { b = a; a = c; } else if (c > b) b = c;
+                }
+                printf("{\"tok\":%d,\"gap\":%.4f}\n", tok, a - b);
+            } else printf("{\"tok\":%d}\n", tok);
             fflush(stdout);
             ++n;
             hist.push_back(tok);
