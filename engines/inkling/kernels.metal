@@ -2081,7 +2081,8 @@ inline float erf_mlx(float a) {
 }
 
 // Products with simdgroup matrices (tile 32 x 32, K steps of 32), bf16 output, optional bf16 bias added after the
-// rounding (MLX: bf16 matmul, then + bias). qmm8sv: affine 8-bit weights (K % 32 == 0); mmb_bf16: bf16 weights,
+// rounding (MLX: bf16 matmul, then + bias). qmm8sv: affine 8-bit weights dequantized to bf16 as MLX's qmm does
+// (uji_vision_ops: 100% equal), K % 32 == 0; mmb_bf16: bf16 weights,
 // any K % 4 == 0 (tail zero-filled).
 struct MmP { uint N; uint K; uint T; uint ldx; uint ldy; uint has_bias; };
 kernel void qmm8sv(device const uint* W [[buffer(0)]], device const ushort* S [[buffer(1)]],
@@ -2102,7 +2103,7 @@ kernel void qmm8sv(device const uint* W [[buffer(0)]], device const ushort* S [[
             const float sc = bf(S[(ulong)n * groups + g]), bi = bf(B[(ulong)n * groups + g]);
             for (uint h = 0; h < 2; ++h) {
                 const uint q = W[(ulong)n * words + (k0 + lc) / 4 + h];
-                for (uint j = 0; j < 4; ++j) Ws[lr * 32 + lc + h * 4 + j] = sc * float((q >> (8 * j)) & 0xff) + bi;
+                for (uint j = 0; j < 4; ++j) Ws[lr * 32 + lc + h * 4 + j] = rbf(sc * float((q >> (8 * j)) & 0xff) + bi);
             }
         } else {
             for (uint j = 0; j < 8; ++j) Ws[lr * 32 + lc + j] = 0.0f;
