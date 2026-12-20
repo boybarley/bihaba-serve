@@ -862,11 +862,12 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
                     E.tgs2((e.FF + 7) / 8, e.E, 256);
                 }
                 const bool m32 = g_old.count("moe32") > 0;   // BIHABA_INK_LAMA=moe32: 32 x 32 expert tiles
-                // gate/up variant: BIHABA_INK_MOE=64 (32x64, K 32) or 64b (32x64, K 16); default 32x32 (fastest so far)
+                // gate/up variant (512 tokens: 32x32 1185 ms, 32x64 K32 1527 ms, 32x64 K16 1106 ms): default 64b;
+                // BIHABA_INK_MOE=32 or 64 for the others
                 const char* mv = getenv("BIHABA_INK_MOE");
-                const std::string gv = mv ? mv : "";
-                const char* gk = gv == "64" ? "moe_gate_ups64" : (gv == "64b" ? "moe_gate_ups64b" : "moe_gate_ups");
-                const bool g64 = gv == "64" || gv == "64b";
+                const std::string gv = mv && *mv ? mv : "64b";
+                const char* gk = gv == "64" ? "moe_gate_ups64" : (gv == "32" ? "moe_gate_ups" : "moe_gate_ups64b");
+                const bool g64 = gv != "32";
                 if (!og) {
                     E.pipe(gk);
                     E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
