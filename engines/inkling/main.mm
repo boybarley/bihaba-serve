@@ -862,12 +862,17 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
                     E.tgs2((e.FF + 7) / 8, e.E, 256);
                 }
                 const bool m32 = g_old.count("moe32") > 0;   // BIHABA_INK_LAMA=moe32: 32 x 32 expert tiles
+                // gate/up variant: BIHABA_INK_MOE=64 (32x64, K 32) or 64b (32x64, K 16); default 32x32 (fastest so far)
+                const char* mv = getenv("BIHABA_INK_MOE");
+                const std::string gv = mv ? mv : "";
+                const char* gk = gv == "64" ? "moe_gate_ups64" : (gv == "64b" ? "moe_gate_ups64b" : "moe_gate_ups");
+                const bool g64 = gv == "64" || gv == "64b";
                 if (!og) {
-                    E.pipe(m32 ? "moe_gate_ups" : "moe_gate_ups64");
+                    E.pipe(gk);
                     E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
                     E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
                     E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
-                    if (m32) E.tgs2((e.FF + 31) / 32, e.E, 128); else E.tgs2((e.FF + 63) / 64, e.E, 128);
+                    if (g64) E.tgs2((e.FF + 63) / 64, e.E, 128); else E.tgs2((e.FF + 31) / 32, e.E, 128);
                 }
                 if (!os) {
                     E.pipe("moe_downg");
