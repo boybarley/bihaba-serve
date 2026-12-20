@@ -1134,8 +1134,9 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
             if (g_old.count("vattn")) {   // BIHABA_INK_LAMA=vattn: scalar attention (comparison)
                 E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.tgs2(e.vH, N, 256);
             } else {
-                E.pipe("vis_attn_1p"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.buf(ao, 5);
-                E.tgs2((N + 63) / 64, e.vH, 256);
+                const bool pvm = getenv("BIHABA_INK_VATTN_PVM") != nullptr;   // P V on matrices (until --uji-vattn passes)
+                E.pipe(pvm ? "vis_attn_1pm" : "vis_attn_1p"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4);
+                E.buf(ao, 5); E.tgs2((N + 63) / 64, e.vH, 256);
             }
             if (k0) keep(ao, ND);
             mmq(L.o, ao, 0, o, L.ob, N);
@@ -1205,7 +1206,7 @@ static void uji_vattn(Engine& e) {
         const float scale = 0.125f;
         id<MTLBuffer> q = fbuf(e, (size_t)N * HD), k = fbuf(e, (size_t)N * HD), v = fbuf(e, (size_t)N * HD);
         id<MTLBuffer> o1 = fbuf(e, (size_t)N * HD), o2 = fbuf(e, (size_t)N * HD), sb = fbuf(e, 32 * 32);
-        id<MTLBuffer> st2 = fbuf(e, (size_t)N * H * 2);
+        id<MTLBuffer> st2 = fbuf(e, (size_t)N * H * 2), o3 = fbuf(e, (size_t)N * HD), st3 = fbuf(e, (size_t)N * H * 2);
         uint32_t st = 12345u;
         auto rnd = [&]() { st = st * 1664525u + 1013904223u; return rbf_host(float(st >> 8) / float(1u << 24) * 4.0f - 2.0f); };
         float* Q = (float*)q.contents; float* K = (float*)k.contents; float* V = (float*)v.contents;
@@ -1217,9 +1218,11 @@ static void uji_vattn(Engine& e) {
         E.pipe("vis_attn_1p"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(o2, 3); E.bytes(ap, 4); E.buf(st2, 5);
         E.tgs2((N + 63) / 64, H, 256);
         E.pipe("uji_mma_s"); E.buf(q, 0); E.buf(k, 1); E.buf(sb, 2); E.bytes(ap, 3); E.tgs(1, 128);
+        E.pipe("vis_attn_1pm"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(o3, 3); E.bytes(ap, 4); E.buf(st3, 5);
+        E.tgs2((N + 63) / 64, H, 256);
         [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.error) die(std::string("GPU: ") + [[cb.error description] UTF8String]);
-        double ds = 0, d1 = 0, d2 = 0, mag = 0, dm = 0, dl = 0;
+        double ds = 0, d1 = 0, d2 = 0, d3 = 0, mag = 0, dm = 0, dl = 0;
         const float* S = (const float*)sb.contents;
         for (uint32_t i = 0; i < 32 && i < N; ++i)
             for (uint32_t j = 0; j < 32 && j < N; ++j) {
@@ -1249,10 +1252,12 @@ static void uji_vattn(Engine& e) {
                     mag = std::max(mag, std::fabs(a));
                     d1 = std::max(d1, std::fabs(a - ((float*)o1.contents)[o]));
                     d2 = std::max(d2, std::fabs(a - ((float*)o2.contents)[o]));
+                    d3 = std::max(d3, std::fabs(a - ((float*)o3.contents)[o]));
                 }
             }
         fprintf(stderr, "▸ N %u: S ubin pertama (mma) selisih maks %.3g; statistik baris satu-lintasan: max %.3g, jumlah rel "
-                "%.3g; attention skalar %.3g, satu-lintasan %.3g (nilai maks %.3g)\n", N, ds, dm, dl, d1, d2, mag);
+                "%.3g; attention skalar %.3g, satu-lintasan %.3g, satu-lintasan P.V matriks %.3g (nilai maks %.3g)\n", N, ds,
+                dm, dl, d1, d2, d3, mag);
     }
 }
 
