@@ -1104,7 +1104,7 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
             E.threads(N * e.vH * 32);
             if (k0) { keep(q, ND); keep(k, ND); }
             VAttP ap{N, e.vH, 1.0f / sqrtf(float(hd))};
-            if (!getenv("BIHABA_INK_VATTN_MMA")) {   // matrix attention is off until --uji-vattn passes
+            if (g_old.count("vattn")) {   // BIHABA_INK_LAMA=vattn: scalar attention (comparison)
                 E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.tgs2(e.vH, N, 256);
             } else {
                 E.pipe("vis_attn_mma"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.buf(ao, 5);
