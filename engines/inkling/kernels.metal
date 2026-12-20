@@ -2364,6 +2364,7 @@ kernel void vis_attn_mma(device const float* q [[buffer(0)]], device const float
     }
     // pass 2
     simdgroup_float8x8 o[8];
+    _Pragma("clang loop unroll(full)")
     for (uint d = 0; d < 8; ++d) o[d] = simdgroup_float8x8(0.0f);
     for (uint k0 = 0; k0 < p.N; k0 += 32) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2390,7 +2391,9 @@ kernel void vis_attn_mma(device const float* q [[buffer(0)]], device const float
             S[ci] = k0 + c0 + e < p.N ? metal::precise::exp(S[ci] - m) : 0.0f;
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)")
         for (uint d = 0; d < 8; ++d)
+            _Pragma("clang loop unroll(full)")
             for (uint kk = 0; kk < 4; ++kk) {
                 simdgroup_float8x8 a, b;
                 simdgroup_load(a, S + kk * 8, 32);
@@ -2400,6 +2403,7 @@ kernel void vis_attn_mma(device const float* q [[buffer(0)]], device const float
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float* O = Qs + sg * 8 * 64;               // this SIMD group's 8 query rows, reused for the output
+    _Pragma("clang loop unroll(full)")
     for (uint d = 0; d < 8; ++d) simdgroup_store(o[d], O + d * 8, 64);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const uint row = q0 + sg * 8 + rr;
