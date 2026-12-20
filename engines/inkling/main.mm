@@ -1134,7 +1134,7 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
             if (g_old.count("vattn")) {   // BIHABA_INK_LAMA=vattn: scalar attention (comparison)
                 E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.tgs2(e.vH, N, 256);
             } else {
-                const bool pvm = getenv("BIHABA_INK_VATTN_PVM") != nullptr;   // P V on matrices (until --uji-vattn passes)
+                const bool pvm = g_old.count("vattn1p") == 0;   // BIHABA_INK_LAMA=vattn1p: per-lane P V (comparison)
                 E.pipe(pvm ? "vis_attn_1pm" : "vis_attn_1p"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4);
                 E.buf(ao, 5); E.tgs2((N + 63) / 64, e.vH, 256);
             }
