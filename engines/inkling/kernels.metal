@@ -2167,7 +2167,7 @@ kernel void mmb_bf16(device const ushort* W [[buffer(0)]], device const float* X
     }
 }
 
-// LayerNorm (MLX: normalized value cast to bf16, times weight in bf16, plus bias in bf16), one threadgroup per row
+// LayerNorm (MLX: normalized value cast to bf16, then w * n + b rounded once), one threadgroup per row
 struct LnP { uint D; float eps; };
 kernel void layernorm(device const float* x [[buffer(0)]], device const ushort* w [[buffer(1)]],
                       device const ushort* b [[buffer(2)]], device float* y [[buffer(3)]],
@@ -2196,7 +2196,7 @@ kernel void layernorm(device const float* x [[buffer(0)]], device const ushort* 
     const float inv = metal::precise::rsqrt(tot / float(p.D) + p.eps);
     for (uint i = t; i < p.D; i += 256) {
         const float nrm = rbf((xr[i] - mean) * inv);
-        yr[i] = rbf(rbf(bf(w[i]) * nrm) + bf(b[i]));
+        yr[i] = rbf(bf(w[i]) * nrm + bf(b[i]));   // one rounding after w * n + b (100% equal to MLX, uji_layernorm.py)
     }
 }
 
