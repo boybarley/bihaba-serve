@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
+N_GREEDY = 64   # ambang: 64 token greedy identik (acuan mlx-vlm menyimpan satu token lebih, token itu tidak dinilai)
 
 
 def kos(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -32,7 +33,7 @@ def main() -> int:
     z = np.load(acuan_dir / "vision.npz")
     dump = Path("/tmp/inkling_vision_dump.bin")
     cmd = [str(REPO / "build" / "bihaba-inkling"), str(model), "--ids", " ".join(map(str, j["input_ids"])),
-           "--n", str(len(j["token"])), "--gambar", j["gambar"], "--dump-vision", str(dump)]
+           "--n", str(N_GREEDY), "--gambar", j["gambar"], "--dump-vision", str(dump)]
     env = {"BIHABA_SHADER_DIR": str(REPO / "build"), "PATH": "/usr/bin:/bin"}
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     print(r.stderr.strip())
@@ -72,7 +73,7 @@ def main() -> int:
             o += N * d
             c = kos(e, z0[nama])
             print(f"  {nama:4s} kos min {c.min():.7f} (baris {int(c.argmin())}), persis sama {100 * np.mean(e == z0[nama]):6.2f}%")
-    ref = j["token"]
+    ref = j["token"][:N_GREEDY]
     same = 0
     while same < min(len(toks), len(ref)) and toks[same] == ref[same]:
         same += 1
