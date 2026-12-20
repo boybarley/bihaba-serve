@@ -686,6 +686,24 @@ static void forward(Engine& e, int token, uint32_t pos, bool dump) {
     }
 }
 
+static void report_timing() {
+    if (g_time && !g_time->names.empty()) {
+        const size_t n = g_time->names.size(), half = g_time->per / 2;
+        std::map<std::string, double> tot;
+        for (size_t bi = 0; bi * half < n; ++bi) {
+            const size_t cnt = std::min(half, n - bi * half);
+            NSData* d = [g_time->sbs[bi] resolveCounterRange:NSMakeRange(0, 2 * cnt)];
+            if (!d) continue;
+            const MTLCounterResultTimestamp* r = (const MTLCounterResultTimestamp*)d.bytes;
+            for (size_t k = 0; k < cnt; ++k)
+                if (r[2 * k + 1].timestamp > r[2 * k].timestamp && r[2 * k].timestamp != MTLCounterErrorValue)
+                    tot[g_time->names[bi * half + k]] += double(r[2 * k + 1].timestamp - r[2 * k].timestamp);
+        }
+        for (auto& kv : tot) fprintf(stderr, "▸ waktu %s %.0f\n", kv.first.c_str(), kv.second);
+        fprintf(stderr, "▸ waktu-dispatch %zu\n", n);
+    }
+}
+
 // A chunk of T prompt tokens (T <= TMAX) at positions pos0.., layer by layer: the same operations as forward() for
 // each token, with the weights of the dense products read once per 8 tokens and one command buffer per chunk.
 // Leaves the argmax of the last token in amv/ami. dump: visit states into b.dump [T][visits+1][D], internals of
@@ -892,21 +910,7 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) die(std::string("GPU: ") + [[cb.error description] UTF8String]);
-        if (g_time && !g_time->names.empty()) {
-            const size_t n = g_time->names.size(), half = g_time->per / 2;
-            std::map<std::string, double> tot;
-            for (size_t bi = 0; bi * half < n; ++bi) {
-                const size_t cnt = std::min(half, n - bi * half);
-                NSData* d = [g_time->sbs[bi] resolveCounterRange:NSMakeRange(0, 2 * cnt)];
-                if (!d) continue;
-                const MTLCounterResultTimestamp* r = (const MTLCounterResultTimestamp*)d.bytes;
-                for (size_t k = 0; k < cnt; ++k)
-                    if (r[2 * k + 1].timestamp > r[2 * k].timestamp && r[2 * k].timestamp != MTLCounterErrorValue)
-                        tot[g_time->names[bi * half + k]] += double(r[2 * k + 1].timestamp - r[2 * k].timestamp);
-            }
-            for (auto& kv : tot) fprintf(stderr, "▸ waktu %s %.0f\n", kv.first.c_str(), kv.second);
-            fprintf(stderr, "▸ waktu-dispatch %zu\n", n);
-        }
+        report_timing();
     }
 }
 
@@ -1067,6 +1071,7 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
         size_t l0o = 0;
         id<MTLCommandBuffer> cb = [e.q commandBuffer];
         Enc E{e, [cb computeCommandEncoder]};
+        if (g_time) { E.cb = cb; g_time->names.clear(); }
         auto keep = [&](id<MTLBuffer> src, size_t n) { if (l0) { E.copy(src, 0, l0, l0o, (uint32_t)n); l0o += n; } };
         auto mmq = [&](const Lin& l, id<MTLBuffer> in, size_t io, id<MTLBuffer> out, id<MTLBuffer> bias, uint32_t T) {
             MmP p{l.N, l.K, T, l.K, l.N, bias ? 1u : 0u};
@@ -1099,7 +1104,7 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
             E.threads(N * e.vH * 32);
             if (k0) { keep(q, ND); keep(k, ND); }
             VAttP ap{N, e.vH, 1.0f / sqrtf(float(hd))};
-            if (g_old.count("vattn")) {   // BIHABA_INK_LAMA=vattn: scalar attention (comparison)
+            if (!getenv("BIHABA_INK_VATTN_MMA")) {   // matrix attention is off until --uji-vattn passes
                 E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4); E.tgs2(e.vH, N, 256);
             } else {
                 E.pipe("vis_attn_mma"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(ao, 3); E.bytes(ap, 4);
@@ -1137,6 +1142,7 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) die(std::string("GPU (vision): ") + [[cb.error description] UTF8String]);
+        report_timing();
         const double ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1000;
         const double gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000;
         fprintf(stderr, "▸ ViT: gambar %dx%d -> grid %ux%u = %u token gambar (N %u), %.0f ms (CPU %.0f, GPU %.0f)\n", im.w,
@@ -1159,6 +1165,59 @@ static int argmax(Engine& e) {
     return i[best];
 }
 
+// --uji-vattn: ViT attention kernels on random data against a double-precision CPU reference (no model needed)
+static void uji_vattn(Engine& e) {
+    for (uint32_t N : {77u, 1100u}) {
+        const uint32_t H = 2, HD = H * 64;
+        const float scale = 0.125f;
+        id<MTLBuffer> q = fbuf(e, (size_t)N * HD), k = fbuf(e, (size_t)N * HD), v = fbuf(e, (size_t)N * HD);
+        id<MTLBuffer> o1 = fbuf(e, (size_t)N * HD), o2 = fbuf(e, (size_t)N * HD), sb = fbuf(e, 32 * 32);
+        uint32_t st = 12345u;
+        auto rnd = [&]() { st = st * 1664525u + 1013904223u; return rbf_host(float(st >> 8) / float(1u << 24) * 4.0f - 2.0f); };
+        float* Q = (float*)q.contents; float* K = (float*)k.contents; float* V = (float*)v.contents;
+        for (size_t i = 0; i < (size_t)N * HD; ++i) { Q[i] = rnd(); K[i] = rnd(); V[i] = rnd(); }
+        id<MTLCommandBuffer> cb = [e.q commandBuffer];
+        Enc E{e, [cb computeCommandEncoder]};
+        VAttP ap{N, H, scale};
+        E.pipe("vis_attn"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(o1, 3); E.bytes(ap, 4); E.tgs2(H, N, 256);
+        E.pipe("vis_attn_mma"); E.buf(q, 0); E.buf(k, 1); E.buf(v, 2); E.buf(o2, 3); E.bytes(ap, 4); E.tgs2((N + 31) / 32, H, 128);
+        E.pipe("uji_mma_s"); E.buf(q, 0); E.buf(k, 1); E.buf(sb, 2); E.bytes(ap, 3); E.tgs(1, 128);
+        [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.error) die(std::string("GPU: ") + [[cb.error description] UTF8String]);
+        double ds = 0, d1 = 0, d2 = 0, mag = 0;
+        const float* S = (const float*)sb.contents;
+        for (uint32_t i = 0; i < 32 && i < N; ++i)
+            for (uint32_t j = 0; j < 32 && j < N; ++j) {
+                double r = 0;
+                for (int d = 0; d < 64; ++d) r += double(Q[(size_t)i * HD + d] * scale) * K[(size_t)j * HD + d];
+                ds = std::max(ds, std::fabs(r - S[i * 32 + j]));
+            }
+        std::vector<double> sc(N);
+        for (uint32_t h = 0; h < H; ++h)
+            for (uint32_t i = 0; i < N; ++i) {
+                double m = -1e300;
+                for (uint32_t j = 0; j < N; ++j) {
+                    double r = 0;
+                    for (int d = 0; d < 64; ++d) r += double(Q[(size_t)i * HD + h * 64 + d] * scale) * K[(size_t)j * HD + h * 64 + d];
+                    sc[j] = r; m = std::max(m, r);
+                }
+                double z = 0;
+                for (uint32_t j = 0; j < N; ++j) { sc[j] = std::exp(sc[j] - m); z += sc[j]; }
+                for (int d = 0; d < 64; ++d) {
+                    double a = 0;
+                    for (uint32_t j = 0; j < N; ++j) a += sc[j] * V[(size_t)j * HD + h * 64 + d];
+                    a /= z;
+                    const size_t o = (size_t)i * HD + h * 64 + d;
+                    mag = std::max(mag, std::fabs(a));
+                    d1 = std::max(d1, std::fabs(a - ((float*)o1.contents)[o]));
+                    d2 = std::max(d2, std::fabs(a - ((float*)o2.contents)[o]));
+                }
+            }
+        fprintf(stderr, "▸ N %u: S ubin pertama (mma) selisih maks %.3g; attention skalar %.3g, mma %.3g (nilai maks %.3g)\n",
+                N, ds, d1, d2, mag);
+    }
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 2) die("pakai: bihaba-inkling MODEL_DIR --ids \"1 2 3\" [--n 64] [--max-seq N] [--dump OUT]");
@@ -1169,6 +1228,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> gambar;   // --gambar PATH (repeatable): images for the image tokens, in order
         std::string dump_vision;           // --dump-vision OUT: ViT internals of the first image (debug)
         bool only_vision = false;          // --hanya-vision: encode the images (with --panas: twice) and stop
+        bool uji = false;                  // --uji-vattn: attention kernel test on random data, then stop
         Engine e;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -1189,9 +1249,10 @@ int main(int argc, char** argv) {
             else if (a == "--gambar") gambar.push_back(next());
             else if (a == "--dump-vision") dump_vision = next();
             else if (a == "--hanya-vision") only_vision = true;
+            else if (a == "--uji-vattn") uji = true;
             else die("argumen tidak dikenal: " + a);
         }
-        if (ids.empty() && !only_vision) die("tidak ada token masukan (--ids)");
+        if (ids.empty() && !only_vision && !uji) die("tidak ada token masukan (--ids)");
         if (const char* dv = getenv("BIHABA_INK_DUMP_VISIT")) e.dump_visit = atoi(dv);
         if (const char* ol = getenv("BIHABA_INK_LAMA")) {
             std::string s = ol; size_t a = 0;
@@ -1247,6 +1308,7 @@ int main(int argc, char** argv) {
             if (!p) die(std::string("pipeline ") + [fn UTF8String]);
             e.ps[[fn UTF8String]] = p;
         }
+        if (uji) { uji_vattn(e); return 0; }
         auto t0 = std::chrono::steady_clock::now();
         init(e, dir);
         auto t1 = std::chrono::steady_clock::now();

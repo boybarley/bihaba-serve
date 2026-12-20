@@ -2404,3 +2404,31 @@ kernel void vis_attn_mma(device const float* q [[buffer(0)]], device const float
             out[(ulong)row * HD + h * 64 + d] = rbf(O[rr * 64 + d] / l);
         }
 }
+
+// test only (--uji-vattn): S = (scale * Q) K^T of the first 32 queries x 32 keys of head 0, with the same loads and
+// simdgroup products as vis_attn_mma pass 1; out [32][32]
+kernel void uji_mma_s(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]],
+                      device float* out [[buffer(2)]], constant VAttP& p [[buffer(3)]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float Qs[32 * 64], Ks[32 * 64], Ss[4 * 8 * 32];
+    const uint HD = p.heads * 64;
+    for (uint i = tid; i < 32 * 64; i += 128) {
+        const uint r = i / 64, d = i % 64;
+        Qs[i] = r < p.N ? q[(ulong)r * HD + d] * p.scale : 0.0f;
+        Ks[i] = r < p.N ? k[(ulong)r * HD + d] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* S = Ss + sg * 8 * 32;
+    for (uint j = 0; j < 4; ++j) {
+        simdgroup_float8x8 c = simdgroup_float8x8(0.0f);
+        for (uint d = 0; d < 8; ++d) {
+            simdgroup_float8x8 a, b;
+            simdgroup_load(a, Qs + sg * 8 * 64 + d * 8, 64);
+            simdgroup_load(b, Ks + j * 8 * 64 + d * 8, 64, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(c, a, b, c);
+        }
+        simdgroup_store(c, S + j * 8, 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 32 * 32; i += 128) out[i] = Ss[(i / 32) * 32 + i % 32];
+}
