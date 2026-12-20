@@ -4581,6 +4581,7 @@ struct Qwen35Engine {
 struct SpecStats {
     std::vector<int32_t> tokens;
     double prefill_ms = 0.0, decode_ms = 0.0;
+    double gpu_ms = 0.0, enc_ms = 0.0;   // decode: jumlah durasi GPU command buffer + waktu CPU encode per langkah
     int reused = 0, steps = 0, proposed = 0, accepted = 0;
 };
 
@@ -4786,7 +4787,7 @@ static SpecStats generate_adaptive(
                 const bool chain = int(st.tokens.size()) + 1 < max_tokens && pos + 1 < eng.max_seq - 9;
                 if (chain) eng.pipe_submit(nullptr, slot, pos + 1, slot ^ 1);
                 const int32_t tok = eng.pipe_wait(slot);
-                st.steps++;
+                st.steps++; st.gpu_ms += eng.last_gpu_ms; st.enc_ms += eng.last_enc_ms;
                 eng.cached_ids.push_back(nxt); pos += 1;
                 st.tokens.push_back(tok); sfx.push(tok); nxt = tok;
                 if (stream_stdout) { printf("{\"tok\":%d}\n", tok); fflush(stdout); }
@@ -4798,7 +4799,7 @@ static SpecStats generate_adaptive(
                 slot ^= 1;
                 if (draft_next) {                                    // selesaikan langkah yang sedang jalan, lalu ke loop biasa
                     const int32_t t2 = eng.pipe_wait(slot);
-                    st.steps++;
+                    st.steps++; st.gpu_ms += eng.last_gpu_ms; st.enc_ms += eng.last_enc_ms;
                     eng.cached_ids.push_back(nxt); pos += 1;
                     st.tokens.push_back(t2); sfx.push(t2); nxt = t2;
                     if (stream_stdout) { printf("{\"tok\":%d}\n", t2); fflush(stdout); }
@@ -4808,7 +4809,7 @@ static SpecStats generate_adaptive(
             continue;
         }
         eng.run_step_m(batch, M, pos, out_ids, true, rp, nullptr, do_sample, t64_ids, t64_vals);
-        st.steps++;
+        st.steps++; st.gpu_ms += eng.last_gpu_ms; st.enc_ms += eng.last_enc_ms;
 
         std::vector<int32_t> emitted;
         int acc = 0;
@@ -6123,10 +6124,10 @@ int main(int argc, char** argv) {
                 SpecStats st = generate_adaptive(eng, pids, prefix_len, mt, sp_k, sc, cost, true);
                 int n_dec = std::max(0, int(st.tokens.size()) - 1);
                 double tps = (st.decode_ms > 0.0) ? (n_dec * 1000.0 / st.decode_ms) : 0.0;
-                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"proposed\":%d,\"accepted\":%d,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"ckpt_disk\":%d,\"vit_ms\":%.1f,\"prompt_toks\":%zu,\"vis_reuse\":%s,\"cancelled\":%s}\n",
+                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"proposed\":%d,\"accepted\":%d,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"ckpt_disk\":%d,\"vit_ms\":%.1f,\"prompt_toks\":%zu,\"vis_reuse\":%s,\"cancelled\":%s,\"gpu_ms\":%.1f,\"enc_ms\":%.1f,\"steps\":%d}\n",
                        n_dec, st.decode_ms, st.prefill_ms, st.reused, eng.ram_snap.pos, tps, double(n_dec) / std::max(st.steps, 1),
                        st.proposed, st.accepted, eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6, eng.last_dk_hit, vit_ms, pids.size(), vis_compat ? "true" : "false",
-                       g_cancel.load(std::memory_order_relaxed) ? "true" : "false");
+                       g_cancel.load(std::memory_order_relaxed) ? "true" : "false", st.gpu_ms, st.enc_ms, st.steps);
                 fflush(stdout);
                 // setelah "done" terkirim (tidak menambah latensi klien); tidak untuk gambar (token pad sama untuk gambar berbeda)
                 if ((([req[@"snap_end"] boolValue] && !g_cancel.load(std::memory_order_relaxed)) ||

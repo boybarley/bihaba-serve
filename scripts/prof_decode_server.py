@@ -3,11 +3,15 @@
 
   python3 scripts/prof_decode_server.py ~/models/Qwen4-35B-A3B-kisi-4bit.kisi4 [--tokens 512]
 
-Empat konfigurasi pada prompt nyata yang sama: spekulasi k7 / mati × greedy / sampling (suhu 0.6, seed tetap).
-Tiap konfigurasi: satu pemanasan pendek lalu satu pengukuran. Dilaporkan:
-  engine  = token / (ms engine − prefill_ms)   (waktu di dalam engine)
-  klien   = token / (token terakhir − token pertama) diterima Python
-plus langkah, token per langkah, draf diusulkan/diterima. Server memakai --max-seq 16384, jadi di sini juga.
+Satu proses engine (--max-seq 16384 seperti server), prompt nyata yang sama, permintaan diselang-seling
+(spekulasi k7 / mati per permintaan × greedy / sampling suhu 0.6 seed tetap, dua putaran) → urutan dan suhu GPU
+tidak berat sebelah. Per permintaan (angka engine):
+  tok/s        = token / waktu decode
+  GPU/langkah  = rata-rata durasi command buffer
+  CPU/langkah  = rata-rata waktu encode
+  celah        = (waktu decode − GPU − encode) / langkah: GPU menganggur menunggu CPU (baca token, sampling, cetak)
+  klien        = kecepatan teks sampai di Python
+Pembanding: bench engine 'Live Decode Bench' ±72 tok/s ≈ 13.9 ms per token.
 """
 from __future__ import annotations
 
@@ -24,20 +28,34 @@ from bihaba_serve.detector import detect_model  # noqa: E402
 PROMPT = "Tulis esai panjang tentang sejarah komputer."
 
 
-def run(d: EngineDaemon, ids: list, n: int, temp: float) -> dict:
+def run(d: EngineDaemon, ids: list, n: int, temp: float, spec: int) -> dict:
+    orig = d._payload
+
+    def payload(*a, **k):
+        p, err = orig(*a, **k)
+        if p:
+            p = dict(p, max_spec=spec)
+        return p, err
+    d._payload = payload
     first = last = None
     st: dict = {}
-    for ev in d.stream_prompt_ids(ids, max_tokens=n, temperature=temp, seed=7):
-        now = time.monotonic()
-        if "stats" in ev:
-            st = ev["stats"]
-        else:
-            first = first or now
-            last = now
-    tok = int(st.get("tokens", 0))
-    dec_ms = float(st.get("ms", 0)) - float(st.get("prefill_ms", 0))
-    st["engine_tps"] = tok * 1000.0 / dec_ms if dec_ms > 0 else 0.0
-    st["klien_tps"] = (tok - 1) / (last - first) if first and last and last > first else 0.0
+    try:
+        for ev in d.stream_prompt_ids(ids, max_tokens=n, temperature=temp, seed=7):
+            now = time.monotonic()
+            if "stats" in ev:
+                st = ev["stats"]
+            elif ev.get("delta"):
+                first = first or now
+                last = now
+    finally:
+        d._payload = orig
+    tok, ms = int(st.get("tokens", 0)), float(st.get("ms", 0))
+    steps = max(1, int(st.get("steps", 0) or 0))
+    gpu, enc = float(st.get("gpu_ms", 0)), float(st.get("enc_ms", 0))
+    st["tps"] = tok * 1000.0 / ms if ms > 0 else 0.0
+    st["gpu_l"], st["enc_l"] = gpu / steps, enc / steps
+    st["celah_l"] = (ms - gpu - enc) / steps
+    st["klien"] = (tok - 1) / (last - first) if first and last and last > first else 0.0
     return st
 
 
@@ -48,21 +66,24 @@ def main() -> int:
     a = ap.parse_args()
     info = detect_model(Path(a.model).expanduser())
     print(f"▸ model {info.path.name}: engine {info.engine}")
-    for spec in (7, 0):
-        d = EngineDaemon(info, REPO, enable_thinking=False, max_spec=spec, default_temp=0.0, max_seq=16384,
-                         session_cache=False)
-        try:
-            ids, _ = d.tok.format_chat_with_prefix([{"role": "user", "content": PROMPT}], enable_thinking=False)
-            run(d, ids, 32, 0.0)   # pemanasan
+    d = EngineDaemon(info, REPO, enable_thinking=False, max_spec=7, default_temp=0.0, max_seq=16384, session_cache=False)
+    try:
+        ids, _ = d.tok.format_chat_with_prefix([{"role": "user", "content": PROMPT}], enable_thinking=False)
+        run(d, ids, 32, 0.0, 0)   # pemanasan
+        if "gpu_ms" not in run(d, ids, 8, 0.0, 0):
+            print("✗ engine belum melaporkan gpu_ms — jalankan make dulu")
+            return 1
+        for putaran in (1, 2):
             for temp in (0.0, 0.6):
-                s = run(d, ids, a.tokens, temp)
-                print(f"▸ spek {'k7 ' if spec else 'mati'} | {'greedy  ' if temp == 0 else 'sampling'}: "
-                      f"engine {s['engine_tps']:5.1f} tok/s | klien {s['klien_tps']:5.1f} tok/s | "
-                      f"{s.get('tokens')} token, {s.get('tok_per_step', 0)} tok/langkah, "
-                      f"draf {s.get('proposed', 0)}/{s.get('accepted', 0)} | prefill {float(s.get('prefill_ms', 0)):.0f} ms")
-        finally:
-            d.close()
-    print("▸ pembanding: bench engine 'Live Decode Bench' (greedy, tanpa server) ±72 tok/s")
+                for spec in (7, 0):
+                    s = run(d, ids, a.tokens, temp, spec)
+                    print(f"▸ #{putaran} spek {'k7 ' if spec else 'mati'} | {'greedy  ' if temp == 0 else 'sampling'}: "
+                          f"{s['tps']:5.1f} tok/s | GPU {s['gpu_l']:5.2f} | CPU {s['enc_l']:4.2f} | celah {s['celah_l']:5.2f} "
+                          f"ms/langkah | {s.get('tok_per_step', 0)} tok/langkah, draf {s.get('proposed', 0)}/{s.get('accepted', 0)} "
+                          f"| klien {s['klien']:5.1f}")
+    finally:
+        d.close()
+    print("▸ pembanding: bench engine 'Live Decode Bench' (greedy, tanpa server) ±72 tok/s ≈ 13.9 ms/token")
     return 0
 
 
