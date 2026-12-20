@@ -70,6 +70,49 @@ def main() -> int:
     c = (e * ref).sum(-1) / (np.linalg.norm(e, axis=-1) * np.linalg.norm(ref, axis=-1) + 1e-30)
     print(f"▸ fitur: kos min {c.min():.6f} (token {int(c.argmin())}), rata-rata {c.mean():.6f}"
           f" -> {'lulus' if c.min() >= 0.999 else 'DI BAWAH 0.999'}")
+    # tahap-tahap ViT (salinan VisionModel.__call__) untuk melacak di mana penyimpangan dimulai
+    cfg = vt.config
+    merge, patch = cfg.adapter_merge_size, cfg.native_patch_size
+    px = pv.astype(vt.pre_layernorm.weight.dtype)
+    M = rows * cols * merge * merge
+    x = vt.embeddings.patch_embedding(px.reshape(rows * cols, merge, patch, merge, patch, 3)
+                                      .transpose(0, 1, 3, 2, 4, 5).reshape(M, -1))
+    pos = vt.embeddings.position_embedding.reshape(1, cfg.posemb_grid_size, cfg.posemb_grid_size, cfg.hidden_size)
+    from mlx_vlm.models.interpolate import resize_bilinear_nhwc
+    pos = resize_bilinear_nhwc(pos.astype(mx.float32), (rows * merge, cols * merge), align_corners=False)
+    pos = pos.reshape(rows, merge, cols, merge, cfg.hidden_size).transpose(0, 2, 1, 3, 4).reshape(x.shape)
+    x = x + pos.astype(x.dtype)
+    cls = (vt.embeddings.class_embedding + vt.embeddings.cls_position_embedding).astype(x.dtype)
+    x = vt.pre_layernorm(mx.concatenate([cls[None], x], axis=0))
+    yy, xx = np.meshgrid(np.arange(rows * merge), np.arange(cols * merge), indexing="ij")
+    positions = (np.stack([xx, yy], axis=-1).reshape(rows, merge, cols, merge, 2).transpose(0, 2, 1, 3, 4)
+                 .reshape(-1, 2) + 1)
+    positions_np = np.concatenate([np.zeros((1, 2)), positions])
+    positions = mx.array(positions_np, mx.float32)
+    sd = cfg.hidden_size // cfg.num_attention_heads // 2
+    inv = cfg.rope_theta ** (-mx.arange(0, sd, 2) / sd)
+    angles = mx.repeat((positions[..., None] * inv).reshape(x.shape[0], -1), 2, axis=-1)
+    cos, sin = mx.cos(angles), mx.sin(angles)
+    ang64 = np.array(angles.astype(mx.float32)).astype(np.float64)
+    print(f"▸ RoPE: sudut maks {ang64.max():.1f} rad; mx.cos vs cos float64 selisih maks "
+          f"{np.abs(np.array(cos) - np.cos(ang64)).max():.3g}, mx.sin {np.abs(np.array(sin) - np.sin(ang64)).max():.3g}")
+    emb = x
+    l0 = None
+    for i, layer in enumerate(vt.layers):
+        x = layer(x, cos, sin)
+        if i == 0:
+            l0 = x
+    mx.eval(emb, l0, x)
+    N = emb.shape[0]
+    o = 0
+    for nama, r_ in (("emb", emb), ("lapis0", l0), ("akhir", x)):
+        rr = np.array(r_.astype(mx.float32)).astype(np.float64)
+        ee = raw[o:o + N * cfg.hidden_size].reshape(N, -1).astype(np.float64)
+        o += N * cfg.hidden_size
+        cc = (ee * rr).sum(-1) / (np.linalg.norm(ee, axis=-1) * np.linalg.norm(rr, axis=-1) + 1e-30)
+        w = np.argsort(cc)[:3]
+        print(f"  {nama:6s} kos min {cc.min():.6f}, rata-rata {cc.mean():.6f}; terburuk baris {w.tolist()} "
+              f"(posisi x,y {[positions_np[i].astype(int).tolist() for i in w]})")
     return 0
 
 
