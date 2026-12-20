@@ -2664,3 +2664,202 @@ kernel void vis_attn_1p(device const float* q [[buffer(0)]], device const float*
     if (row < p.N)
         for (uint e = 0; e < 16; ++e) out[(ulong)row * HD + h * 64 + d0 + e] = rbf(acc[e] / l);
 }
+
+// MoE per expert with 32 assignments x 64 rows per tile: SIMD group sg owns rows sg*16..+16 for all 32 assignments.
+kernel void moe_gate_ups64(device const uint* GW [[buffer(0)]], device const uchar* GS8 [[buffer(1)]],
+                           device const ushort* GS [[buffer(2)]], device const ushort* GB [[buffer(3)]],
+                           device const float* GG [[buffer(4)]],
+                           device const uint* UW [[buffer(5)]], device const uchar* US8 [[buffer(6)]],
+                           device const ushort* US [[buffer(7)]], device const ushort* UB [[buffer(8)]],
+                           device const float* UG [[buffer(9)]],
+                           device const float* X [[buffer(10)]], device const int* off [[buffer(11)]],
+                           device const int* list [[buffer(12)]], device float* act [[buffer(13)]],
+                           constant MoeP& p [[buffer(14)]], uint2 tg [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float Xs[32 * 32], Wg[64 * 32], Wu[64 * 32];
+    threadgroup int ra[32];
+    const uint e = tg.y, n0 = tg.x * 64;
+    const int a0 = off[e], cnt = off[e + 1] - a0;
+    if (uint(cnt) <= p.cut) return;
+    const uint xr_ = tid / 4, xc_ = (tid % 4) * 8;      // X loads: row, 8 columns
+    const uint wr_ = tid / 2, wc_ = (tid % 2) * 16;     // W loads: row, 16 columns
+    const ulong row = (ulong)e * p.N + n0 + wr_;
+    const bool rok = n0 + wr_ < p.N;
+    for (int c0 = 0; c0 < cnt; c0 += 32) {
+        if (tid < 32) ra[tid] = c0 + int(tid) < cnt ? list[a0 + c0 + tid] : -1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 cg[4][2], cu[4][2];
+        U_FULL for (uint i = 0; i < 4; ++i) U_FULL for (uint j = 0; j < 2; ++j) {
+            cg[i][j] = simdgroup_float8x8(0.0f); cu[i][j] = simdgroup_float8x8(0.0f);
+        }
+        const int my = ra[xr_];
+        device const float* xr = X + (ulong)(my < 0 ? 0 : uint(my) / p.topk) * p.K;
+        for (uint k0 = 0; k0 < p.K; k0 += 32) {
+            for (uint j = 0; j < 8; ++j) Xs[xr_ * 32 + xc_ + j] = my < 0 ? 0.0f : xr[k0 + xc_ + j];
+            if (rok) {
+                deq8(p.fmt, GW, GS8, GS, GB, row, p.K, k0 + wc_, Wg + wr_ * 32 + wc_);
+                deq8(p.fmt, GW, GS8, GS, GB, row, p.K, k0 + wc_ + 8, Wg + wr_ * 32 + wc_ + 8);
+                deq8(p.fmt, UW, US8, US, UB, row, p.K, k0 + wc_, Wu + wr_ * 32 + wc_);
+                deq8(p.fmt, UW, US8, US, UB, row, p.K, k0 + wc_ + 8, Wu + wr_ * 32 + wc_ + 8);
+            } else {
+                for (uint j = 0; j < 16; ++j) { Wg[wr_ * 32 + wc_ + j] = 0.0f; Wu[wr_ * 32 + wc_ + j] = 0.0f; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            U_FULL for (uint kk = 0; kk < 32; kk += 8) {
+                simdgroup_float8x8 a[4], bg[2], bu[2];
+                U_FULL for (uint i = 0; i < 4; ++i) simdgroup_load(a[i], Xs + (i * 8) * 32 + kk, 32);
+                U_FULL for (uint j = 0; j < 2; ++j) {
+                    simdgroup_load(bg[j], Wg + (sg * 16 + j * 8) * 32 + kk, 32, ulong2(0, 0), true);
+                    simdgroup_load(bu[j], Wu + (sg * 16 + j * 8) * 32 + kk, 32, ulong2(0, 0), true);
+                }
+                U_FULL for (uint i = 0; i < 4; ++i)
+                    U_FULL for (uint j = 0; j < 2; ++j) {
+                        simdgroup_multiply_accumulate(cg[i][j], a[i], bg[j], cg[i][j]);
+                        simdgroup_multiply_accumulate(cu[i][j], a[i], bu[j], cu[i][j]);
+                    }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        // Wg / Wu reused as [32 assignments][64 rows]
+        U_FULL for (uint i = 0; i < 4; ++i)
+            U_FULL for (uint j = 0; j < 2; ++j) {
+                simdgroup_store(cg[i][j], Wg + (i * 8) * 64 + sg * 16 + j * 8, 64);
+                simdgroup_store(cu[i][j], Wu + (i * 8) * 64 + sg * 16 + j * 8, 64);
+            }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint ot = tid / 4, oc = (tid % 4) * 16;
+        const int mo = ra[ot];
+        if (mo >= 0)
+            for (uint j = 0; j < 16; ++j) {
+                const uint n = n0 + oc + j;
+                if (n >= p.N) break;
+                float g = Wg[ot * 64 + oc + j], u = Wu[ot * 64 + oc + j];
+                if (p.fmt == 1) { g *= GG[e]; u *= UG[e]; }
+                g = rbf(g); u = rbf(u);
+                const float v = metal::precise::tanh(g / p.gcap) * p.gcap * (1.0f / (1.0f + metal::precise::exp(-g)))
+                              * metal::precise::tanh(u / p.ucap) * p.ucap;
+                act[(ulong)mo * p.N + n] = rbf(v);
+            }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+kernel void moe_downs64(device const uint* DW [[buffer(0)]], device const uchar* DS8 [[buffer(1)]],
+                        device const ushort* DS [[buffer(2)]], device const ushort* DB [[buffer(3)]],
+                        device const float* DG [[buffer(4)]], device const float* act [[buffer(5)]],
+                        device const int* off [[buffer(6)]], device const int* list [[buffer(7)]],
+                        device const float* wts [[buffer(8)]], device float* dk [[buffer(9)]],
+                        constant MoeP& p [[buffer(10)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float Xs[32 * 32], Ws[64 * 32];
+    threadgroup int ra[32];
+    const uint e = tg.y, n0 = tg.x * 64;
+    const int a0 = off[e], cnt = off[e + 1] - a0;
+    if (uint(cnt) <= p.cut) return;
+    const uint xr_ = tid / 4, xc_ = (tid % 4) * 8, wr_ = tid / 2, wc_ = (tid % 2) * 16;
+    const ulong row = (ulong)e * p.N + n0 + wr_;
+    const bool rok = n0 + wr_ < p.N;
+    for (int c0 = 0; c0 < cnt; c0 += 32) {
+        if (tid < 32) ra[tid] = c0 + int(tid) < cnt ? list[a0 + c0 + tid] : -1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 c[4][2];
+        U_FULL for (uint i = 0; i < 4; ++i) U_FULL for (uint j = 0; j < 2; ++j) c[i][j] = simdgroup_float8x8(0.0f);
+        const int my = ra[xr_];
+        device const float* xr = act + (ulong)(my < 0 ? 0 : uint(my)) * p.K;
+        for (uint k0 = 0; k0 < p.K; k0 += 32) {
+            for (uint j = 0; j < 8; ++j) Xs[xr_ * 32 + xc_ + j] = my < 0 ? 0.0f : xr[k0 + xc_ + j];
+            if (rok) {
+                deq8(p.fmt, DW, DS8, DS, DB, row, p.K, k0 + wc_, Ws + wr_ * 32 + wc_);
+                deq8(p.fmt, DW, DS8, DS, DB, row, p.K, k0 + wc_ + 8, Ws + wr_ * 32 + wc_ + 8);
+            } else {
+                for (uint j = 0; j < 16; ++j) Ws[wr_ * 32 + wc_ + j] = 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            U_FULL for (uint kk = 0; kk < 32; kk += 8) {
+                simdgroup_float8x8 a[4], b[2];
+                U_FULL for (uint i = 0; i < 4; ++i) simdgroup_load(a[i], Xs + (i * 8) * 32 + kk, 32);
+                U_FULL for (uint j = 0; j < 2; ++j) simdgroup_load(b[j], Ws + (sg * 16 + j * 8) * 32 + kk, 32, ulong2(0, 0), true);
+                U_FULL for (uint i = 0; i < 4; ++i)
+                    U_FULL for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(c[i][j], a[i], b[j], c[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        U_FULL for (uint i = 0; i < 4; ++i)
+            U_FULL for (uint j = 0; j < 2; ++j) simdgroup_store(c[i][j], Ws + (i * 8) * 64 + sg * 16 + j * 8, 64);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint ot = tid / 4, oc = (tid % 4) * 16;
+        const int mo = ra[ot];
+        if (mo >= 0) {
+            const uint t = uint(mo) / p.topk, kx = uint(mo) % p.topk;
+            const float w = wts[t * 16 + kx];
+            for (uint j = 0; j < 16; ++j) {
+                const uint n = n0 + oc + j;
+                if (n >= p.N) break;
+                float d = Ws[ot * 64 + oc + j];
+                if (p.fmt == 1) d *= DG[e];
+                dk[(ulong)mo * p.N + n] = rbf(d) * w;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// message controller output as a product: F = hid [T, rank] x forget^T, G = hid x gain^T (f32, rank = 64),
+// out = (1 - tanh(F)) * x + tanh(G) * m. Tile 32 tokens x 32 outputs, 4 SIMD groups of 16 x 16. grid (n * D/32, T/32)
+kernel void ctl_outm(device const float* x [[buffer(0)]], device const float* m [[buffer(1)]],
+                     device const float* hid [[buffer(2)]], device const ushort* f0 [[buffer(3)]],
+                     device const ushort* f1 [[buffer(4)]], device const ushort* f2 [[buffer(5)]],
+                     device const ushort* g0 [[buffer(6)]], device const ushort* g1 [[buffer(7)]],
+                     device const ushort* g2 [[buffer(8)]], device float* out [[buffer(9)]],
+                     constant CtlBP& p [[buffer(10)]], uint2 tg [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float Hs[32 * 32], Fs[32 * 32], Gs[32 * 32];
+    const uint per = (p.D + 31) / 32, c = tg.x / per, i0 = (tg.x % per) * 32, t0 = tg.y * 32;
+    device const ushort* fw = c == 0 ? f0 : c == 1 ? f1 : f2;
+    device const ushort* gw = c == 0 ? g0 : c == 1 ? g1 : g2;
+    const uint sm = sg / 2, sn = sg % 2, lr = tid / 4, lc = (tid % 4) * 8;
+    simdgroup_float8x8 af[2][2], ag[2][2];
+    U_FULL for (uint a = 0; a < 2; ++a) U_FULL for (uint b = 0; b < 2; ++b) {
+        af[a][b] = simdgroup_float8x8(0.0f); ag[a][b] = simdgroup_float8x8(0.0f);
+    }
+    for (uint k0 = 0; k0 < p.rank; k0 += 32) {
+        const uint t = t0 + lr, i = i0 + lr;
+        for (uint j = 0; j < 8; ++j) {
+            const uint k = k0 + lc + j;
+            Hs[lr * 32 + lc + j] = (t < p.T && k < p.rank) ? hid[((ulong)c * p.T + t) * 128 + k] : 0.0f;
+            Fs[lr * 32 + lc + j] = (i < p.D && k < p.rank) ? bf(fw[(ulong)i * p.rank + k]) : 0.0f;
+            Gs[lr * 32 + lc + j] = (i < p.D && k < p.rank) ? bf(gw[(ulong)i * p.rank + k]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        U_FULL for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_float8x8 a[2], bf_[2], bg[2];
+            U_FULL for (uint q = 0; q < 2; ++q) simdgroup_load(a[q], Hs + (sm * 16 + q * 8) * 32 + kk, 32);
+            U_FULL for (uint q = 0; q < 2; ++q) {
+                simdgroup_load(bf_[q], Fs + (sn * 16 + q * 8) * 32 + kk, 32, ulong2(0, 0), true);
+                simdgroup_load(bg[q], Gs + (sn * 16 + q * 8) * 32 + kk, 32, ulong2(0, 0), true);
+            }
+            U_FULL for (uint a2 = 0; a2 < 2; ++a2)
+                U_FULL for (uint b2 = 0; b2 < 2; ++b2) {
+                    simdgroup_multiply_accumulate(af[a2][b2], a[a2], bf_[b2], af[a2][b2]);
+                    simdgroup_multiply_accumulate(ag[a2][b2], a[a2], bg[b2], ag[a2][b2]);
+                }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    U_FULL for (uint a2 = 0; a2 < 2; ++a2)
+        U_FULL for (uint b2 = 0; b2 < 2; ++b2) {
+            simdgroup_store(af[a2][b2], Fs + (sm * 16 + a2 * 8) * 32 + sn * 16 + b2 * 8, 32);
+            simdgroup_store(ag[a2][b2], Gs + (sm * 16 + a2 * 8) * 32 + sn * 16 + b2 * 8, 32);
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint t = t0 + lr;
+    if (t < p.T) {
+        device const float* xc = x + (c == 0 ? p.xo0 : c == 1 ? p.xo1 : p.xo2) + (ulong)t * p.D;
+        device const float* mc = m + ((ulong)c * p.T + t) * p.D;
+        for (uint j = 0; j < 8; ++j) {
+            const uint i = i0 + lc + j;
+            if (i >= p.D) break;
+            const float f = Fs[lr * 32 + lc + j], g = Gs[lr * 32 + lc + j];
+            out[((ulong)c * p.T + t) * p.D + i] = (1.0f - metal::precise::tanh(f)) * xc[i] + metal::precise::tanh(g) * mc[i];
+        }
+    }
+}

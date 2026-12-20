@@ -478,9 +478,11 @@ struct Enc {
         pipe("ctl_pairb"); buf(x, 0); buf(m, 1, mo * 4); buf(e.b.pair, 2); bytes(p, 3); tgs2(n, T, 256);
         pipe("ctl_downb"); buf(e.b.pair, 0); buf(W(0, 0), 1); buf(W(1, 0), 2); buf(W(2, 0), 3); buf(e.b.hid, 4);
         bytes(p, 5); tgs2(n * ((e.rank + 1) / 2), T, 256);
-        pipe("ctl_outb"); buf(x, 0); buf(m, 1, mo * 4); buf(e.b.hid, 2);
+        const bool oc = g_old.count("ctl") > 0;   // BIHABA_INK_LAMA=ctl: one SIMD group per output and token
+        pipe(oc ? "ctl_outb" : "ctl_outm"); buf(x, 0); buf(m, 1, mo * 4); buf(e.b.hid, 2);
         buf(W(0, 1), 3); buf(W(1, 1), 4); buf(W(2, 1), 5); buf(W(0, 2), 6); buf(W(1, 2), 7); buf(W(2, 2), 8);
-        buf(out, 9); bytes(p, 10); tgs2(n * ((e.D + 7) / 8), T, 256);
+        buf(out, 9); bytes(p, 10);
+        if (oc) tgs2(n * ((e.D + 7) / 8), T, 256); else tgs2(n * ((e.D + 31) / 32), (T + 31) / 32, 128);
     }
     void sconvb(id<MTLBuffer> st, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> res, id<MTLBuffer> out, uint32_t C,
                 bool round, uint32_t T) {
@@ -859,12 +861,13 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
                     E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
                     E.tgs2((e.FF + 7) / 8, e.E, 256);
                 }
+                const bool m32 = g_old.count("moe32") > 0;   // BIHABA_INK_LAMA=moe32: 32 x 32 expert tiles
                 if (!og) {
-                    E.pipe("moe_gate_ups");
+                    E.pipe(m32 ? "moe_gate_ups" : "moe_gate_ups64");
                     E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
                     E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
                     E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
-                    E.tgs2((e.FF + 31) / 32, e.E, 128);
+                    if (m32) E.tgs2((e.FF + 31) / 32, e.E, 128); else E.tgs2((e.FF + 63) / 64, e.E, 128);
                 }
                 if (!os) {
                     E.pipe("moe_downg");
@@ -873,10 +876,10 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
                     E.tgs2((D + 7) / 8, e.E, 256);
                 }
                 if (!og) {
-                    E.pipe("moe_downs");
+                    E.pipe(m32 ? "moe_downs" : "moe_downs64");
                     E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
                     E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
-                    E.tgs2((D + 31) / 32, e.E, 128);
+                    if (m32) E.tgs2((D + 31) / 32, e.E, 128); else E.tgs2((D + 63) / 64, e.E, 128);
                 }
                 SumKP sp{D, e.TOPK, T};
                 E.pipe("moe_sumk"); E.buf(b.dk, 0); E.buf(b.mo, 1); E.bytes(sp, 2); E.threads(T * D);
