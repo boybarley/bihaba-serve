@@ -95,6 +95,10 @@ class ResilientTokenizer:
                 if m.get("role") == "assistant" and isinstance(m.get("content"), str):
                     m["content"] = _THINK_BLOCK.sub("", m["content"], count=1)
             full_str = self.jinja.render(msgs, add_generation_prompt=True, reasoning_effort=0.9 if enable_thinking else 0.0)
+            if not enable_thinking:
+                # tanpa thinking: kanal jawaban dibuka langsung (effort 0 saja tetap menghasilkan ±100 token pemikiran
+                # yang tersembunyi → TTFT detik-an); setara blok <think></think> kosong di qwen35
+                full_str += "<|message_model|><|content_text|>"
             return self.encode_raw(full_str), 0
         if self.jinja is not None:
             full_str = self.jinja.render(jinja_messages(messages), tools=tools, add_generation_prompt=True,

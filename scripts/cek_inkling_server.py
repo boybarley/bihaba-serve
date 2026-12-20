@@ -60,11 +60,22 @@ def main() -> int:
         ok &= k >= 64 and st.get("prompt_toks") == len(v["input_ids"])
         print(f"▸ greedy vision lewat daemon: {k}/64 token sama; prompt_toks {st.get('prompt_toks')} "
               f"(acuan {len(v['input_ids'])}); ViT {st.get('vision_ms', 0):.0f} ms")
+        import time
         for think in (False, True):
             d.enable_thinking = think
-            txt = "".join(e.get("delta", "") for e in d.stream_tokens(
-                [{"role": "user", "content": "Sebutkan ibu kota Indonesia dalam satu kata."}], max_tokens=400, temperature=0.0))
-            print(f"▸ stream_tokens thinking={'hidup' if think else 'mati'}: {txt.strip()[:300]!r}")
+            t0, first, parts, st = time.monotonic(), None, [], {}
+            for e in d.stream_tokens([{"role": "user", "content": "Jelaskan singkat apa itu fotosintesis."}],
+                                     max_tokens=400, temperature=0.0):
+                if e.get("delta"):
+                    first = first or time.monotonic()
+                    parts.append(e["delta"])
+                st = e.get("stats", st)
+            t1 = time.monotonic()
+            txt = "".join(parts)
+            ttft = (first - t0) * 1000 if first else -1
+            print(f"▸ stream_tokens thinking={'hidup' if think else 'mati'}: TTFT {ttft:.0f} ms, {st.get('tokens', 0)} token "
+                  f"keluar, decode {st.get('decode_tps', 0):.1f} tok/s, prefill {st.get('prefill_ms', 0):.0f} ms")
+            print(f"  {txt.strip()[:240]!r}")
     finally:
         d.close()
     print("LULUS" if ok else "BELUM")

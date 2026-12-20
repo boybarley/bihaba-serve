@@ -1418,6 +1418,12 @@ static void daemon_request(Engine& e, NSDictionary* q) {
 
 static int run_daemon(Engine& e, const std::string& dir) {
     signal(SIGUSR1, on_cancel);
+    {   // warm-up before "ready": the first request would otherwise pay for a cold GPU (869 vs ~450 ms on 23 tokens)
+        const int w[8] = {200002, 200004, 200010, 200000, 200004, 200010, 200001, 200004};
+        prefill(e, w, 8, 0, false);
+        forward(e, w[7], 8, false);
+        for (auto& v : e.visits) for (auto& st : v.st) memset(st.contents, 0, st.length);
+    }
     emit_json(@{@"ready": @YES, @"arch": @"inkling2_loop", @"model_dir": [NSString stringWithUTF8String:dir.c_str()],
                 @"max_seq": @(e.max_seq), @"vision": @(e.vision), @"cancel": @YES});
     std::string line;
