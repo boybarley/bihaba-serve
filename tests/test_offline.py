@@ -555,7 +555,9 @@ class TestPreemptDaemon(unittest.TestCase):
         tv = threading.Thread(target=voice, daemon=True); tv.start()
         tv.join(5); ta.join(5)
         self.assertFalse(tv.is_alive() or ta.is_alive(), "macet (deadlock)")
-        self.assertLess(out["V_t"] - t_in, 0.1)                     # suara masuk di batas token, tidak menunggu chat
+        # Suara masuk di batas token, tidak menunggu chat: dibuktikan oleh hitungan preempted di bawah. Batas waktu
+        # hanya menangkap tunggu kasar; runner CI GitHub berisik (terukur 0.1035 s pada batas lama 0.1 s).
+        self.assertLess(out["V_t"] - t_in, 0.5)
         self.assertTrue(out["V"][-1]["done"])
         self.assertEqual("".join(e.get("delta", "") for e in out["A"]), ref)
         self.assertEqual(out["A"][-1]["stats"]["preempted"], 1)
