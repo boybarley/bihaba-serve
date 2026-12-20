@@ -26,6 +26,10 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <csignal>
+#include <iostream>
+#include <random>
+#include <algorithm>
 
 // ------------------------------------------------------------------------------------------------ parameter structs
 struct QmvP { uint32_t N, K, round_out; float mul; };
@@ -953,15 +957,17 @@ id<MTLCounterSampleBuffer> Timing::buffer(size_t i, Engine& e) {
 // Image -> RGB 8-bit as PIL: own RGB colour space (no profile conversion), no EXIF rotation; transparency composited
 // on mlx-vlm's 8-pixel checkerboard (204/153).
 struct RgbImage { int w = 0, h = 0; std::vector<uint8_t> px; };
-static RgbImage load_rgb(const std::string& path) {
+// err: on failure set *err and return an empty image instead of stopping the process (daemon)
+static RgbImage load_rgb(const std::string& path, std::string* err = nullptr) {
     RgbImage o;
+    auto fail = [&](const std::string& m) { if (!err) die(m); *err = m; };
     @autoreleasepool {
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
         CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
-        if (!src) die("gambar tidak bisa dibuka: " + path);
+        if (!src) { fail("gambar tidak bisa dibuka: " + path); return o; }
         CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
         CFRelease(src);
-        if (!img) die("format gambar tidak didukung: " + path);
+        if (!img) { fail("format gambar tidak didukung: " + path); return o; }
         o.w = int(CGImageGetWidth(img)); o.h = int(CGImageGetHeight(img));
         const CGImageAlphaInfo ai = CGImageGetAlphaInfo(img);
         const bool alpha = !(ai == kCGImageAlphaNone || ai == kCGImageAlphaNoneSkipLast || ai == kCGImageAlphaNoneSkipFirst);
@@ -972,7 +978,7 @@ static RgbImage load_rgb(const std::string& path) {
         CGContextRef ctx = CGBitmapContextCreate(rgba.data(), o.w, o.h, 8, size_t(o.w) * 4, use,
             (alpha ? kCGImageAlphaPremultipliedLast : kCGImageAlphaNoneSkipLast) | kCGBitmapByteOrder32Big);
         CGColorSpaceRelease(use);
-        if (!ctx) { CGImageRelease(img); die("CGBitmapContextCreate gagal"); }
+        if (!ctx) { CGImageRelease(img); fail("CGBitmapContextCreate gagal"); o.w = o.h = 0; return o; }
         CGContextDrawImage(ctx, CGRectMake(0, 0, o.w, o.h), img);
         CGContextRelease(ctx);
         CGImageRelease(img);
@@ -1261,6 +1267,175 @@ static void uji_vattn(Engine& e) {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ daemon (server)
+// NDJSON protocol of bihaba-serve (daemon.py): one ready line, then per request one JSON line in and {"tok": id}
+// lines out, closed by {"done": true, ...}. SIGUSR1 cancels the running generation. No session cache yet: each
+// request prefills its whole prompt (conv states reset; KV slots are rewritten in order before they are read).
+static volatile sig_atomic_t g_cancel = 0;
+static void on_cancel(int) { g_cancel = 1; }
+
+static void emit_json(NSDictionary* d) {
+    NSData* j = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+    fwrite(j.bytes, 1, j.length, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+}
+
+// next token: GPU argmax when greedy without penalty, otherwise softcapped logits on the CPU with repetition
+// penalty, temperature, top-k, top-p and min-p
+static int pick_token(Engine& e, float temp, float top_p, int top_k, float min_p, float rp,
+                      const std::vector<int>& hist, std::mt19937_64& rng) {
+    if (temp <= 0.0f && std::fabs(rp - 1.0f) < 1e-6f) return argmax(e);
+    const float* raw = (const float*)e.logits.contents;
+    const uint32_t V = e.Vu;
+    std::vector<float> l(V);
+    for (uint32_t i = 0; i < V; ++i) l[i] = std::tanh(raw[i] / e.cap) * e.cap;
+    if (std::fabs(rp - 1.0f) >= 1e-6f) {
+        std::vector<char> seen(V, 0);
+        for (int t : hist)
+            if (t >= 0 && (uint32_t)t < V && !seen[t]) { seen[t] = 1; l[t] = l[t] > 0 ? l[t] / rp : l[t] * rp; }
+    }
+    if (temp <= 0.0f) return int(std::max_element(l.begin(), l.end()) - l.begin());
+    std::vector<int> idx(V);
+    for (uint32_t i = 0; i < V; ++i) idx[i] = (int)i;
+    const int k = (top_k > 0 && (uint32_t)top_k < V) ? top_k : (int)std::min<uint32_t>(V, 1024);
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return l[a] > l[b]; });
+    idx.resize(k);
+    const float mx = l[idx[0]];
+    std::vector<double> pr(k);
+    double z = 0;
+    for (int i = 0; i < k; ++i) { pr[i] = std::exp(double(l[idx[i]] - mx) / temp); z += pr[i]; }
+    for (auto& v : pr) v /= z;
+    int keep = k;
+    if (min_p > 0.0f) {
+        const double floor_p = pr[0] * min_p;
+        while (keep > 1 && pr[keep - 1] < floor_p) --keep;
+    }
+    if (top_p > 0.0f && top_p < 1.0f) {
+        double c = 0;
+        for (int i = 0; i < keep; ++i) { c += pr[i]; if (c >= top_p) { keep = i + 1; break; } }
+    }
+    double tot = 0;
+    for (int i = 0; i < keep; ++i) tot += pr[i];
+    std::uniform_real_distribution<double> U(0.0, tot);
+    double u = U(rng);
+    for (int i = 0; i < keep; ++i) { u -= pr[i]; if (u <= 0) return idx[i]; }
+    return idx[keep - 1];
+}
+
+static void daemon_request(Engine& e, NSDictionary* q) {
+    auto num = [&](NSString* k, double d) { id v = q[k]; return [v isKindOfClass:[NSNumber class]] ? [v doubleValue] : d; };
+    NSArray* pa = q[@"prompt_ids"];
+    if (![pa isKindOfClass:[NSArray class]] || pa.count == 0) { emit_json(@{@"done": @YES, @"error": @"prompt_ids kosong"}); return; }
+    std::vector<int> ids;
+    for (NSNumber* x in pa) ids.push_back([x intValue]);
+    int max_tokens = (int)num(@"max_tokens", 512);
+    const float temp = (float)num(@"temperature", 0.0), top_p = (float)num(@"top_p", 0.95), min_p = (float)num(@"min_p", 0.05);
+    const int top_k = (int)num(@"top_k", 40);
+    const float rp = (float)num(@"rep_penalty", 1.0);
+    std::mt19937_64 rng(q[@"seed"] ? (uint64_t)[q[@"seed"] longLongValue] : std::random_device{}());
+    g_cancel = 0;
+    for (auto& v : e.visits) for (auto& st : v.st) memset(st.contents, 0, st.length);
+    e.feat = nil;
+    e.fidx.clear();
+    double vision_ms = 0;
+    NSArray* imgs = q[@"images"];
+    if ([imgs isKindOfClass:[NSArray class]] && imgs.count) {
+        if (!e.vision) { emit_json(@{@"done": @YES, @"error": @"model ini tanpa vision_tower"}); return; }
+        std::vector<RgbImage> ims;
+        std::vector<uint32_t> cnt;
+        const uint32_t P = e.patch * e.merge;
+        uint32_t total = 0;
+        for (id pth in imgs) {
+            std::string err;
+            if (![pth isKindOfClass:[NSString class]]) err = "path gambar bukan teks";
+            else ims.push_back(load_rgb([pth UTF8String], &err));
+            if (!err.empty() || ims.back().w <= 0) {
+                emit_json(@{@"done": @YES, @"error": [NSString stringWithUTF8String:(err.empty() ? "gambar kosong" : err).c_str()]});
+                return;
+            }
+            cnt.push_back(((ims.back().h + P - 1) / P) * ((ims.back().w + P - 1) / P));
+            total += cnt.back();
+        }
+        // each image placeholder (one token from the chat template) becomes its count of image tokens
+        std::vector<int> out;
+        size_t img = 0;
+        for (int t : ids) {
+            if ((uint32_t)t == e.img_token && img < cnt.size()) { out.insert(out.end(), cnt[img], t); ++img; }
+            else out.push_back(t);
+        }
+        if (img != cnt.size()) {
+            emit_json(@{@"done": @YES, @"error": [NSString stringWithFormat:@"%zu gambar, %zu placeholder", cnt.size(), img]});
+            return;
+        }
+        ids.swap(out);
+        e.fidx.assign(ids.size(), -1);
+        int f = 0;
+        for (size_t i = 0; i < ids.size(); ++i) if ((uint32_t)ids[i] == e.img_token) e.fidx[i] = f++;
+        e.feat = fbuf(e, (size_t)total * e.D);
+        auto tv = std::chrono::steady_clock::now();
+        uint32_t at = 0;
+        for (size_t i = 0; i < ims.size(); ++i) { uint32_t c = 0; vision_encode(e, ims[i], at, &c, nullptr, nullptr); at += c; }
+        vision_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count() * 1000;
+    }
+    if (ids.size() + 1 >= e.max_seq) {
+        emit_json(@{@"done": @YES, @"error": [NSString stringWithFormat:@"prompt %zu token melebihi max_seq %u", ids.size(), e.max_seq]});
+        return;
+    }
+    max_tokens = std::max(1, std::min<int>(max_tokens, (int)(e.max_seq - ids.size() - 1)));
+    auto t0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < ids.size(); i += TMAX) {
+        const uint32_t T = (uint32_t)std::min<size_t>(TMAX, ids.size() - i);
+        prefill(e, ids.data() + i, T, (uint32_t)i, false);
+        if (g_cancel) break;
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    std::vector<int> hist(ids);
+    int n = 0;
+    bool cancelled = g_cancel != 0;
+    if (!cancelled) {
+        int tok = pick_token(e, temp, top_p, top_k, min_p, rp, hist, rng);
+        while (true) {
+            printf("{\"tok\":%d}\n", tok);
+            fflush(stdout);
+            ++n;
+            hist.push_back(tok);
+            if (tok == 200006 || tok == 199999 || n >= max_tokens) break;
+            if (g_cancel) { cancelled = true; break; }
+            forward(e, tok, (uint32_t)(ids.size() + n - 1), false);
+            tok = pick_token(e, temp, top_p, top_k, min_p, rp, hist, rng);
+        }
+    }
+    auto t2 = std::chrono::steady_clock::now();
+    const double pf = std::chrono::duration<double>(t1 - t0).count(), dc = std::chrono::duration<double>(t2 - t1).count();
+    NSMutableDictionary* d = [@{@"done": @YES, @"prompt_toks": @(ids.size()), @"tokens": @(std::max(0, n - 1)),
+                                @"prefill_ms": @(pf * 1000), @"prefill_tps": @(ids.size() / std::max(pf, 1e-9)),
+                                @"decode_tps": @(n > 1 ? (n - 1) / std::max(dc, 1e-9) : 0.0)} mutableCopy];
+    if (vision_ms > 0) d[@"vision_ms"] = @(vision_ms);
+    if (cancelled) d[@"cancelled"] = @YES;
+    emit_json(d);
+}
+
+static int run_daemon(Engine& e, const std::string& dir) {
+    signal(SIGUSR1, on_cancel);
+    emit_json(@{@"ready": @YES, @"arch": @"inkling2_loop", @"model_dir": [NSString stringWithUTF8String:dir.c_str()],
+                @"max_seq": @(e.max_seq), @"vision": @(e.vision), @"cancel": @YES});
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        @autoreleasepool {
+            if (line.empty()) continue;
+            NSData* data = [NSData dataWithBytes:line.data() length:line.size()];
+            id q = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if (![q isKindOfClass:[NSDictionary class]]) { emit_json(@{@"done": @YES, @"error": @"JSON tidak sah"}); continue; }
+            NSString* cmd = q[@"cmd"];
+            if ([cmd isEqualToString:@"clear_state"]) { emit_json(@{@"cleared": @YES}); continue; }
+            if ([cmd isEqualToString:@"bake"]) { emit_json(@{@"baked": @NO, @"error": @"belum didukung engine inkling"}); continue; }
+            daemon_request(e, q);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 2) die("pakai: bihaba-inkling MODEL_DIR --ids \"1 2 3\" [--n 64] [--max-seq N] [--dump OUT]");
@@ -1272,6 +1447,7 @@ int main(int argc, char** argv) {
         std::string dump_vision;           // --dump-vision OUT: ViT internals of the first image (debug)
         bool only_vision = false;          // --hanya-vision: encode the images (with --panas: twice) and stop
         bool uji = false;                  // --uji-vattn: attention kernel test on random data, then stop
+        bool daemon = false;               // --daemon: NDJSON protocol of bihaba-serve on stdin/stdout
         Engine e;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -1293,9 +1469,12 @@ int main(int argc, char** argv) {
             else if (a == "--dump-vision") dump_vision = next();
             else if (a == "--hanya-vision") only_vision = true;
             else if (a == "--uji-vattn") uji = true;
+            else if (a == "--daemon") daemon = true;
+            else if (a == "--rep-penalty" || a == "--spec" || a == "--prefill-chunk" || a == "--top-k" || a == "--state" ||
+                     a == "--card" || a == "--merge") next();   // flags of the server's other engines: not used here
             else die("argumen tidak dikenal: " + a);
         }
-        if (ids.empty() && !only_vision && !uji) die("tidak ada token masukan (--ids)");
+        if (ids.empty() && !only_vision && !uji && !daemon) die("tidak ada token masukan (--ids)");
         if (const char* dv = getenv("BIHABA_INK_DUMP_VISIT")) e.dump_visit = atoi(dv);
         if (const char* ol = getenv("BIHABA_INK_LAMA")) {
             std::string s = ol; size_t a = 0;
@@ -1357,6 +1536,7 @@ int main(int argc, char** argv) {
         auto t1 = std::chrono::steady_clock::now();
         fprintf(stderr, "▸ dimuat dalam %.1f s; %zu kunjungan lapis\n",
                 std::chrono::duration<double>(t1 - t0).count(), e.visits.size());
+        if (daemon) return run_daemon(e, dir);
         if (only_vision) {
             if (!e.vision || gambar.empty()) die("--hanya-vision butuh --gambar dan model dengan vision_tower");
             const uint32_t P = e.patch * e.merge;

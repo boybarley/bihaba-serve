@@ -102,7 +102,7 @@ def _msg_key(messages: list[dict]) -> list[tuple[str, str]]:
 # qwen35: sesi token-persis (TTFT ~0.3 s). Diuji 1.7.0.dev3: kanonik + checkpoint tetap harus mem-prefill ulang
 # jawaban lama (±1000 token → ±4.6 s di 9B), jadi checkpoint hanya cadangan jalur kanonik (sesi meleset,
 # riwayat diedit, klien API, uji acuan). --no-session-cache memaksa jalur kanonik.
-SESSION_CACHE_BY_ENGINE = {"qwen35": True, "transformer": False, "kisi": True}
+SESSION_CACHE_BY_ENGINE = {"qwen35": True, "transformer": False, "kisi": True, "inkling": False}
 QWEN35_FAMILY = ("qwen35", "kisi")   # engine Bihaba (KISI) = fork qwen35: protokol, sesi dan checkpoint sama
 
 
@@ -121,6 +121,47 @@ class StreamDecoder:
             self.prefix, self.read = self.read, len(self.ids)
             return cur[len(prev):]
         return ""
+
+
+class InklingChannels:
+    """Inkling 2 menjawab dalam kanal: <|message_model|>[nama]<|content_thinking|>…<|end_message|>
+    <|message_model|><|content_text|>…<|end_message|><|content_model_end_sampling|>. Diterjemahkan ke konvensi server
+    (seperti qwen35): pemikiran → "<think>\n…\n</think>\n\n" bila thinking aktif, selain itu dibuang; nama setelah
+    <|message_model|> dibuang; teks kanal content_text / tool_error / invoke_tool_text diteruskan apa adanya."""
+
+    def __init__(self, tok, show_thinking: bool):
+        tid = tok.token_id
+        self.model, self.think, self.end = tid("<|message_model|>"), tid("<|content_thinking|>"), tid("<|end_message|>")
+        self.text = {tid(t) for t in ("<|content_text|>", "<|content_tool_error|>", "<|content_invoke_tool_text|>",
+                                      "<|content_invoke_tool_json|>")} - {None}
+        specials = ("<|message_user|>", "<|message_system|>", "<|message_tool|>", "<|content_image|>", "<|content_xml|>",
+                    "<|begin_of_text|>", "<|content_model_end_sampling|>", "<|endoftext|>")
+        self.skip = {tid(t) for t in specials} - {None}
+        self.show = show_thinking
+        self.mode = "idle"
+
+    def feed(self, t: int) -> tuple[str, bool]:
+        """→ (teks penanda yang dikirim lebih dulu, token ini diteruskan ke detokenizer?)"""
+        if t == self.model:
+            self.mode = "header"
+            return "", False
+        if t == self.think:
+            self.mode = "think"
+            return ("<think>\n" if self.show else ""), False
+        if t in self.text:
+            self.mode = "text"
+            return "", False
+        if t == self.end:
+            pre = "\n</think>\n\n" if self.mode == "think" and self.show else ""
+            self.mode = "idle"
+            return pre, False
+        if t in self.skip:
+            return "", False
+        if self.mode == "header":
+            return "", False
+        if self.mode == "think":
+            return "", self.show
+        return "", True
 
 
 class StopFilter:
@@ -440,6 +481,8 @@ class EngineDaemon:
             raw_ids: list[int] = []
             dec = StreamDecoder(self.tok)
             stopper = StopFilter(stop_seqs)
+            chan = InklingChannels(self.tok, bool(getattr(self, "enable_thinking", False))) \
+                if getattr(getattr(self, "info", None), "engine", None) == "inkling" else None
             stopped_early = False
             finished = False
             yielding = False
@@ -459,6 +502,18 @@ class EngineDaemon:
                         raw_ids.append(tid)
                         if stopped_early or tid in self.tok.eos_ids:
                             continue
+                        if chan is not None:
+                            pre, keep = chan.feed(tid)
+                            if pre:
+                                out, hit = stopper.feed(pre)
+                                if out:
+                                    yield {"delta": out}
+                                if hit:
+                                    stopped_early = True
+                                    self._cancel()
+                                    continue
+                            if not keep:
+                                continue
                         out, hit = stopper.feed(dec.push(tid))
                         if out:
                             yield {"delta": out}

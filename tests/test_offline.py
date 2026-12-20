@@ -3739,5 +3739,55 @@ class TestMetrics(unittest.TestCase):
         self.assertEqual(s["rpm_1m"], 11)
 
 
+
+class TestInkling(unittest.TestCase):
+    """Inkling 2 di server: kanal jawaban → konvensi server, gambar tetap bagian pesan untuk template model."""
+
+    class Tok:
+        ids = {"<|message_model|>": 200001, "<|content_thinking|>": 200008, "<|end_message|>": 200010,
+               "<|content_text|>": 200004, "<|content_model_end_sampling|>": 200006, "<|message_user|>": 200000}
+
+        def token_id(self, t):
+            return self.ids.get(t)
+
+    def _run(self, show, seq):
+        from bihaba_serve.daemon import InklingChannels
+        ch = InklingChannels(self.Tok(), show)
+        out = []
+        for t in seq:
+            pre, keep = ch.feed(t)
+            out.append(pre)
+            if keep:
+                out.append(f"[{t}]")
+        return "".join(out)
+
+    def test_channels(self):
+        seq = [200001, 200008, 11, 12, 200010, 200001, 200004, 21, 22, 200010, 200006]
+        self.assertEqual(self._run(False, seq), "[21][22]")                       # pemikiran dibuang
+        self.assertEqual(self._run(True, seq), "<think>\n[11][12]\n</think>\n\n[21][22]")
+        self.assertEqual(self._run(False, [200001, 7, 200004, 21]), "[21]")       # nama model setelah header dibuang
+
+    def test_jinja_messages_keep_images(self):
+        from bihaba_serve.templates import jinja_messages
+        m = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:x"}},
+                                          {"type": "text", "text": "apa ini?"}]},
+             {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]
+        k = jinja_messages(m, keep_images=True)
+        self.assertEqual(k[0]["content"], [{"type": "image"}, {"type": "text", "text": "apa ini?"}])
+        self.assertEqual(k[1]["content"], "a\nb")                                 # tanpa gambar: diratakan seperti biasa
+        self.assertEqual(jinja_messages(m)[0]["content"], "apa ini?")            # perilaku lama tidak berubah
+
+    def test_detector(self):
+        import json as _json, tempfile
+        from bihaba_serve.detector import detect_model
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            (p / "config.json").write_text(_json.dumps({"model_type": "inkling2_loop", "vision_config": {},
+                                                        "text_config": {"num_hidden_layers": 24, "hidden_size": 2304}}))
+            (p / "model.safetensors.index.json").write_text(_json.dumps({"weight_map": {
+                "vision_tower.pre_layernorm.weight": "a", "language_model.lm_head.weight": "a"}}))
+            info = detect_model(p)
+            self.assertEqual((info.engine, info.template, info.vision, info.num_layers), ("inkling", "jinja", True, 24))
+
 if __name__ == "__main__":
     unittest.main()

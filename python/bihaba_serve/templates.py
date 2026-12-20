@@ -133,13 +133,21 @@ class JinjaChatTemplate:
                                     add_generation_prompt=add_generation_prompt, **self.special, **kwargs)
 
 
-def jinja_messages(messages: list[dict]) -> list[dict]:
+def jinja_messages(messages: list[dict], keep_images: bool = False) -> list[dict]:
     """Pesan untuk Jinja: field apa adanya (tool_calls, tool_call_id, name…) — HANYA konten list-of-parts teks yang
-    diratakan (HF menyerahkan list mentah ke template; template Bihaba lalu memakai '' — tidak berguna)."""
+    diratakan (HF menyerahkan list mentah ke template; template Bihaba lalu memakai '' — tidak berguna).
+    keep_images (Inkling 2): konten bergambar tetap list bagian {"type": "text"|"image"} untuk template model."""
     out = []
     for m in messages:
         m = dict(m)
-        if isinstance(m.get("content"), list):
-            m["content"] = _flatten_content(m["content"])
+        c = m.get("content")
+        if isinstance(c, list):
+            if keep_images and any(isinstance(x, dict) and x.get("type") in IMAGE_PART_TYPES for x in c):
+                m["content"] = [{"type": "image"} if x.get("type") in IMAGE_PART_TYPES
+                                else {"type": "text", "text": x.get("text", "")}
+                                for x in c if isinstance(x, dict) and (x.get("type") in IMAGE_PART_TYPES
+                                                                       or x.get("type") == "text")]
+            else:
+                m["content"] = _flatten_content(c)
         out.append(m)
     return out

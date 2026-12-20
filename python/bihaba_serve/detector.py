@@ -13,7 +13,8 @@ QWEN35_ARCHS = {"qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text",
                 "qwen3_8", "qwen3_8_moe", "qwen3_8_text", "qwen3_8_moe_text",
                 "qwen4_moe", "qwen4_moe_text"}   # Qwen4: + hyper-connection, PLE & QSA (engine qwen35, teks)
 TRANSFORMER_ARCHS = {"qwen2", "qwen3", "llama", "mistral"}
-ASR_ARCHS = {"qwen3_asr"}   # 1.8.5.dev7: Qwen3-ASR (thinker Qwen3 + encoder audio) di engine transformer
+ASR_ARCHS = {"qwen3_asr"}
+INKLING_ARCHS = {"inkling2", "inkling2_loop"}   # Inkling 2 Mini (looped MoE + ViT) → engine bihaba-inkling, template Jinja model   # 1.8.5.dev7: Qwen3-ASR (thinker Qwen3 + encoder audio) di engine transformer
 
 
 @dataclass
@@ -21,7 +22,7 @@ class ModelInfo:
     name: str
     path: Path
     model_type: str
-    engine: str          # "qwen35", "transformer" or "kisi" (KISI .kisi4 file → engine Bihaba, build/bihaba-kisi)
+    engine: str          # "qwen35", "transformer", "kisi" or "inkling" (KISI .kisi4 file → engine Bihaba, build/bihaba-kisi)
     template: str        # "qwen35", "chatml", or "llama3"
     is_moe: bool = False
     num_layers: int = 0
@@ -88,6 +89,11 @@ def detect_model(model_path: str | Path) -> ModelInfo:
     tc = cfg.get("text_config", cfg)
     mtype = str(tc.get("model_type") or cfg.get("model_type") or "").lower()
     archs = [a.lower() for a in cfg.get("architectures", [])]
+    if top_type in INKLING_ARCHS:
+        return ModelInfo(name=p.name, path=p, model_type=top_type, engine="inkling", template="jinja", is_moe=True,
+                         num_layers=int(tc.get("num_hidden_layers", 0) or 0),
+                         hidden_size=int(tc.get("hidden_size", 0) or 0),
+                         vision=isinstance(cfg.get("vision_config"), dict) and _has_weights(p, "vision_tower."))
 
     is_q35 = (mtype in QWEN35_ARCHS) or any("qwen3_5" in a or "qwen35" in a or "qwen3_8" in a for a in archs)
     is_tr = (mtype in TRANSFORMER_ARCHS)
@@ -127,6 +133,14 @@ def _has_vision_weights(p: Path, cfg: dict) -> bool:
     except (OSError, ValueError):
         return False
     return any(k.endswith("patch_embed.proj.weight") for k in keys)
+
+
+def _has_weights(p: Path, prefix: str) -> bool:
+    try:
+        keys = json.loads((p / "model.safetensors.index.json").read_text()).get("weight_map", {})
+    except (OSError, ValueError):
+        return False
+    return any(k.startswith(prefix) for k in keys)
 
 
 def scan_models_dir(models_dir: str | Path, engine_filter: str | None = None) -> dict[str, ModelInfo]:

@@ -4,7 +4,12 @@ Resilient raw tokenizer.json wrapper (zero PyTorch / transformers required).
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import re
+
 from .templates import JinjaChatTemplate, format_messages, jinja_messages, load_chat_template_source
+
+_THINK_BLOCK = re.compile(r"^\s*<think>.*?</think>\s*", re.S)
 
 
 TOOL_TAGS = ("<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>")
@@ -39,6 +44,18 @@ class ResilientTokenizer:
                     tid = self._tok.token_to_id(tok_str)
                     if tid is not None:
                         self.eos_ids.add(int(tid))
+                # eos_token milik model (Inkling 2: <|content_model_end_sampling|>)
+                for fn in ("special_tokens_map.json", "tokenizer_config.json"):
+                    try:
+                        v = json.loads((p / fn).read_text(encoding="utf-8")).get("eos_token") if (p / fn).exists() else None
+                    except ValueError:
+                        v = None
+                    v = v.get("content") if isinstance(v, dict) else v
+                    tid = self._tok.token_to_id(v) if isinstance(v, str) else None
+                    if tid is not None:
+                        self.eos_ids.add(int(tid))
+                # Inkling 2: jawaban dalam kanal (<|content_thinking|>, <|content_text|> …); gambar tetap bagian pesan
+                self.inkling = self.jinja is not None and self._tok.token_to_id("<|content_thinking|>") is not None
                 if self.jinja is not None:       # tag tools ditandai 'special' di vocab → jangan dibuang saat decode
                     try:
                         dec = self._tok.get_added_tokens_decoder()
@@ -69,6 +86,16 @@ class ResilientTokenizer:
 
     def format_chat_with_prefix(self, messages: list[dict], enable_thinking: bool = False,
                                 vision: bool = False, tools=None) -> tuple[list[int], int]:
+        if self.jinja is not None and getattr(self, "inkling", False):
+            if tools:
+                raise ValueError("tools belum didukung untuk Inkling 2")
+            # tanpa thinking: effort 0 (blok pemikiran dibuang dari keluaran oleh daemon); riwayat asisten tanpa <think>
+            msgs = jinja_messages(messages, keep_images=True)
+            for m in msgs:
+                if m.get("role") == "assistant" and isinstance(m.get("content"), str):
+                    m["content"] = _THINK_BLOCK.sub("", m["content"], count=1)
+            full_str = self.jinja.render(msgs, add_generation_prompt=True, reasoning_effort=0.9 if enable_thinking else 0.0)
+            return self.encode_raw(full_str), 0
         if self.jinja is not None:
             full_str = self.jinja.render(jinja_messages(messages), tools=tools, add_generation_prompt=True,
                                          enable_thinking=enable_thinking)
