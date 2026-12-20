@@ -812,8 +812,13 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
             E.buf(l.rel_scale, 5); E.buf(v.kc, 6); E.buf(v.vc, 7); E.bytes(pp, 8);
             E.tgs2(e.H + 2 * e.KV + e.H, T, 32);
             AttBP ap{e.H, e.KV, pos0, v.cap, l.sliding ? e.WIN : e.EXT, 1.0f / sqrtf(float(e.HD)), l.sliding ? 1u : 0u, e.WIN};
-            E.pipe("attendb"); E.buf(b.q, 0); E.buf(b.r, 1); E.buf(v.kc, 2); E.buf(v.vc, 3); E.buf(l.rel_proj, 4);
-            E.buf(b.sink, 5); E.buf(b.ao, 6); E.bytes(ap, 7); E.tgs2(e.H, T, 256);
+            if (g_old.count("attendb")) {   // BIHABA_INK_LAMA=attendb: scalar per (head, token)
+                E.pipe("attendb"); E.buf(b.q, 0); E.buf(b.r, 1); E.buf(v.kc, 2); E.buf(v.vc, 3); E.buf(l.rel_proj, 4);
+                E.buf(b.sink, 5); E.buf(b.ao, 6); E.bytes(ap, 7); E.tgs2(e.H, T, 256);
+            } else {
+                E.pipe("attendm"); E.buf(b.q, 0); E.buf(b.r, 1); E.buf(v.kc, 2); E.buf(v.vc, 3); E.buf(l.rel_proj, 4);
+                E.buf(b.sink, 5); E.buf(b.ao, 6); E.bytes(ap, 7); E.bytes(T, 8); E.tgs2((T + 31) / 32, e.H, 128);
+            }
             uint32_t n = T * e.H * e.HD;
             E.pipe("gate_mul"); E.buf(b.ao, 0); E.buf(b.g, 1); E.buf(b.ag, 2); E.bytes(n, 3); E.threads(n);
             E.qmm(l.o, b.ag, 0, b.attn, true, T);
