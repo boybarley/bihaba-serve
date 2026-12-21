@@ -554,7 +554,10 @@ struct Enc {
     void residual(id<MTLBuffer> states, uint32_t R, id<MTLBuffer> query, size_t qo, uint32_t Q, id<MTLBuffer> out,
                   bool normalize) {
         ResP p{e.D, R, Q, normalize ? 1u : 0u};
-        pipe(g_old.count("ares") ? "attn_residual" : "ares1"); buf(states, 0); buf(query, 1, qo * 4); buf(out, 2); bytes(p, 3); tgs(1, 256);
+        // ares2 (1024 threads) unless BIHABA_INK_LAMA=ares1 (one 256-thread group) or =ares (first version)
+        const bool a2 = !g_old.count("ares") && !g_old.count("ares1");
+        pipe(g_old.count("ares") ? "attn_residual" : (a2 ? "ares2" : "ares1")); buf(states, 0); buf(query, 1, qo * 4);
+        buf(out, 2); bytes(p, 3); tgs(1, a2 ? 1024 : 256);
     }
     void controller(id<MTLBuffer> x, size_t xo, id<MTLBuffer> m, size_t mo, id<MTLBuffer> __strong const* w, id<MTLBuffer> out,
                     size_t oo) {

@@ -3372,3 +3372,64 @@ kernel void moe_down3(device const uint* DW [[buffer(0)]], device const uchar* D
     if (lane == 0) { y[n0] = rbf(sum0); if (n0 + 1 < p.N) y[n0 + 1] = rbf(sum1); }
 }
 #undef FP4DOT
+
+// ---------------------------------------------------------------------------------------------- attention residual, 1024 threads
+// Decode GPU time (prof --waktu-decode): ares1 3.65 of 37.5 ms per token, one 256-thread threadgroup doing ~74 KB
+// of reads with 40 reductions: latency. Same computation with 1024 threads (32 SIMD groups).
+kernel void ares2(device const float* states [[buffer(0)]], device const float* query [[buffer(1)]],
+                  device float* out [[buffer(2)]], constant ResP& p [[buffer(3)]],
+                  uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                  uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[40][32];
+    threadgroup float inv[8], wq[8][4];
+    float ss[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float d[8][4];
+    for (uint r = 0; r < 8; ++r) for (uint q = 0; q < 4; ++q) d[r][q] = 0.0f;
+    for (uint i = t; i < p.D; i += 1024) {
+        float qv[4];
+        for (uint q = 0; q < 4; ++q) qv[q] = q < p.Q ? query[q * p.D + i] : 0.0f;
+        for (uint r = 0; r < 8; ++r) {
+            if (r >= p.R) break;
+            const float v = states[r * p.D + i];
+            ss[r] += v * v;
+            for (uint q = 0; q < 4; ++q) d[r][q] += v * qv[q];
+        }
+    }
+    for (uint r = 0; r < 8; ++r) {
+        if (r >= p.R) break;
+        const float a = simd_sum(ss[r]);
+        if (lane == 0) part[r][sg] = a;
+        for (uint q = 0; q < 4; ++q) {
+            if (q >= p.Q) break;
+            const float b = simd_sum(d[r][q]);
+            if (lane == 0) part[8 + r * 4 + q][sg] = b;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < p.R) {
+        float tot = 0.0f;
+        for (uint i = 0; i < 32; ++i) tot += part[t][i];
+        inv[t] = p.norm ? metal::precise::rsqrt(tot / float(p.D) + 1e-6f) : 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < p.Q) {
+        const float scale = metal::precise::rsqrt(float(p.D));
+        float sc[8], m = -INFINITY;
+        for (uint r = 0; r < p.R; ++r) {
+            float tot = 0.0f;
+            for (uint i = 0; i < 32; ++i) tot += part[8 + r * 4 + t][i];
+            sc[r] = tot * inv[r] * scale;
+            m = max(m, sc[r]);
+        }
+        float z = 0.0f;
+        for (uint r = 0; r < p.R; ++r) { sc[r] = metal::precise::exp(sc[r] - m); z += sc[r]; }
+        for (uint r = 0; r < p.R; ++r) wq[r][t] = sc[r] / z;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint q = 0; q < p.Q; ++q)
+        for (uint i = t; i < p.D; i += 1024) {
+            float acc = 0.0f;
+            for (uint r = 0; r < p.R; ++r) acc += wq[r][q] * (states[r * p.D + i] * inv[r]);
+            out[q * p.D + i] = acc;
+        }
+}
