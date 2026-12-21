@@ -3,6 +3,9 @@
 
   python3 scripts/prof_inkling.py ~/models/Inkling-2-Mini-MLX-4bit [--n 24]
   python3 scripts/prof_inkling.py ~/models/Inkling-2-Mini-MLX-4bit --prefill 128
+  python3 scripts/prof_inkling.py ~/models/Inkling-2-Mini-MLX-4bit --ukuran 16,32,64,128   (hanya waktu prefill)
+
+BIHABA_INK_LAMA / BIHABA_INK_MOE dari lingkungan diteruskan ke engine (pembanding varian kernel).
 
 --prefill N: prompt N token (prompt prosa acuan diulang), dengan pemanasan GPU dulu; diukur waktu prompt.
 Per kernel: waktu GPU dari timestamp tiap dispatch (BIHABA_INK_WAKTU=1, aliran data tidak berubah), dibagi
@@ -12,6 +15,7 @@ Keluaran salah selama kernel dilewati; yang diukur hanya waktu per token. Selisi
 memperkirakan biaya kernel itu (termasuk biaya dispatch-nya).
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -29,6 +33,7 @@ KERNELS_PREFILL = ["qmm8s", "moe_group2", "moe_gate_ups", "moe_downs", "moe_sumk
 
 def run_prefill(model, ids, skip, waktu=False):
     env = {"BIHABA_SHADER_DIR": str(REPO / "build"), "PATH": "/usr/bin:/bin"}
+    env.update({k: os.environ[k] for k in ("BIHABA_INK_LAMA", "BIHABA_INK_MOE") if os.environ.get(k)})
     if skip:
         env["BIHABA_INK_SKIP"] = skip
     if waktu:
@@ -66,6 +71,7 @@ KONTEKS = ["200000", "9906", "11"]
 
 def run(model, n, skip):
     env = {"BIHABA_SHADER_DIR": str(REPO / "build"), "PATH": "/usr/bin:/bin"}
+    env.update({k: os.environ[k] for k in ("BIHABA_INK_LAMA", "BIHABA_INK_MOE") if os.environ.get(k)})
     if skip:
         env["BIHABA_INK_SKIP"] = skip
     r = subprocess.run([str(REPO / "build" / "bihaba-inkling"), model, "--ids", " ".join(KONTEKS), "--n", str(n)],
@@ -76,6 +82,15 @@ def run(model, n, skip):
 
 def main():
     model = str(Path(sys.argv[1]).expanduser())
+    if "--ukuran" in sys.argv:
+        acuan = Path.home() / "bihaba-acuan" / "inkling" / Path(model).name / "acuan.json"
+        base_ids = json.loads(acuan.read_text())["prompt"]["prosa"]["input_ids"]
+        lama = os.environ.get("BIHABA_INK_LAMA", "") or "bawaan"
+        for n in map(int, sys.argv[sys.argv.index("--ukuran") + 1].split(",")):
+            idn = (base_ids * (n // len(base_ids) + 1))[:n]
+            ms = min(run_prefill(model, idn, "") for _ in range(2))
+            print(f"▸ [{lama}] prefill {n} token: {ms:.0f} ms = {n / ms * 1000:.1f} tok/s")
+        return
     if "--prefill" in sys.argv:
         prefill(model, int(sys.argv[sys.argv.index("--prefill") + 1]))
         return
