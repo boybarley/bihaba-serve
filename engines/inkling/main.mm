@@ -588,7 +588,7 @@ struct Enc {
 // decode MoE (after routing: e.hn, e.idx, e.wts) -> e.mo. g_moed 4: two rows per SIMD group (moe_gate_up4 /
 // moe_down3); 3: one row (moe_gate_up3 / moe_down2). BIHABA_INK_MOED selects; --uji-moe compares both.
 static int g_moed = 3;
-static int g_moep = 1;     // BIHABA_INK_MOEP=2: prefill MoE 32x32 per SIMD group, half-staged NVFP4 (moe_gate_uph / moe_downh)
+static int g_moep = 1;     // BIHABA_INK_MOEP=2: prefill MoE gate/up moe_gate_ups64c (NVFP4, wide weight loads)
 static void moe_decode(Engine& e, Enc& E, Layer& l) {
     const uint32_t D = e.D;
     MoeP mp{e.FF, D, e.TOPK, l.eg.fmt, e.gcap, e.ucap};
@@ -813,16 +813,10 @@ static void moe_prefill(Engine& e, Enc& E, Layer& l, uint32_t T) {
         const std::string gv = mv && *mv ? mv : "64b";
         const char* gk = gv == "64" ? "moe_gate_ups64" : (gv == "32" ? "moe_gate_ups" : "moe_gate_ups64b");
         const bool g64 = gv != "32";
-        // NVFP4 layers: 32x32 per SIMD group with half-staged weights (bit-identical), BIHABA_INK_MOEP=2
-        const bool hp = g_moep == 2 && l.eg.fmt == 1 && l.ed.fmt == 1 && !m32 && gv == "64b";
-        if (!og && hp) {
-            E.pipe("moe_gate_uph");
-            E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
-            E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
-            E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
-            E.tgs2((e.FF + 63) / 64, e.E, 64);
-        } else if (!og) {
-            E.pipe(gk);
+        // NVFP4 layers, BIHABA_INK_MOEP=2: gate/up with K steps of 64 and wide weight loads (bit-identical)
+        const bool wide = g_moep == 2 && l.eg.fmt == 1 && !m32 && gv == "64b" && e.D % 64 == 0;
+        if (!og) {
+            E.pipe(wide ? "moe_gate_ups64c" : gk);
             E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
             E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
             E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
@@ -834,12 +828,7 @@ static void moe_prefill(Engine& e, Enc& E, Layer& l, uint32_t T) {
             E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
             E.tgs2((D + 7) / 8, e.E, 256);
         }
-        if (!og && hp) {
-            E.pipe("moe_downh");
-            E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
-            E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
-            E.tgs2((D + 127) / 128, e.E, 128);
-        } else if (!og) {
+        if (!og) {
             E.pipe(m32 ? "moe_downs" : "moe_downs64");
             E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
             E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
