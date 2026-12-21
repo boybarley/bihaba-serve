@@ -3188,3 +3188,70 @@ kernel void qmm8t(device const uint* W [[buffer(0)]], device const ushort* S [[b
         if (lane == 0) { a *= p.mul; y[(ulong)j * p.ldy + n] = p.round_out ? rbf(a) : a; }
     }
 }
+
+// ---------------------------------------------------------------------------------------------- small-T dense, split K
+// --uji-qmm on layer 0 (28.5 MB of 8-bit weights per visit): qmv8 137 GB/s at T=1; qmm8s64 a flat ~1.8 ms per visit
+// for any T <= 64 (N/64 threadgroups walk all of K: too little parallelism, and 64 rows of work for 16 tokens).
+// qmm8sk: 16-row x 64-column tiles with simdgroup matrices (same per-step arithmetic as qmm8s64: fp32 dequant into
+// threadgroup memory, fp32 multiply-accumulate) and K split into p.S parts (grid N/64 x T/16 x S); each part writes a
+// partial tile, qmm_red sums the S parts in order and applies mul / rounding.
+struct QmmKP { uint N; uint K; uint T; uint ldx; uint S; uint kpart; };
+kernel void qmm8sk(device const uint* W [[buffer(0)]], device const ushort* Sc [[buffer(1)]],
+                   device const ushort* B [[buffer(2)]], device const float* X [[buffer(3)]],
+                   device float* P [[buffer(4)]], constant QmmKP& p [[buffer(5)]],
+                   uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                   uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float Xs[16 * 32];
+    threadgroup float Ws[64 * 32];
+    const uint n0 = tg.x * 64, t0 = tg.y * 16, kb = tg.z * p.kpart, ke = kb + p.kpart;
+    const uint lr = tid / 2, lc = (tid % 2) * 16;            // weight tile: row lr, 16 columns from lc
+    const uint xr = tid / 8, xc = (tid % 8) * 4;             // x tile: row xr, 4 columns from xc
+    simdgroup_float8x8 acc[2][2];
+    U_FULL for (uint i = 0; i < 2; ++i) U_FULL for (uint j = 0; j < 2; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+    const uint words = p.K / 4, groups = p.K / 64;
+    for (uint k0 = kb; k0 < ke; k0 += 32) {
+        const uint t = t0 + xr, n = n0 + lr;
+        *(threadgroup float4*)(Xs + xr * 32 + xc) = t < p.T ? *(device const float4*)(X + (ulong)t * p.ldx + k0 + xc)
+                                                            : float4(0.0f);
+        if (n < p.N) {
+            const uint g = (k0 + lc) / 64;
+            const float sc = bf(Sc[(ulong)n * groups + g]), bi = bf(B[(ulong)n * groups + g]);
+            device const uint* wr = W + (ulong)n * words + (k0 + lc) / 4;
+            for (uint h = 0; h < 4; ++h) {
+                const uint q = wr[h];
+                for (uint j = 0; j < 4; ++j) Ws[lr * 32 + lc + h * 4 + j] = sc * float((q >> (8 * j)) & 0xff) + bi;
+            }
+        } else {
+            for (uint j = 0; j < 16; ++j) Ws[lr * 32 + lc + j] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        U_FULL for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_float8x8 a[2], b[2];
+            U_FULL for (uint i = 0; i < 2; ++i) simdgroup_load(a[i], Xs + (i * 8) * 32 + kk, 32);
+            U_FULL for (uint j = 0; j < 2; ++j) simdgroup_load(b[j], Ws + (sg * 16 + j * 8) * 32 + kk, 32, ulong2(0, 0), true);
+            U_FULL for (uint i = 0; i < 2; ++i)
+                U_FULL for (uint j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* Cs = Ws;                              // [16][64], reuses Ws
+    U_FULL for (uint i = 0; i < 2; ++i)
+        U_FULL for (uint j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Cs + (i * 8) * 64 + sg * 16 + j * 8, 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint cr = tid / 8, cc = (tid % 8) * 8, t = t0 + cr;  // 16 rows x 8 threads x 8 columns
+    if (t < p.T)
+        for (uint j = 0; j < 8; ++j) {
+            const uint n = n0 + cc + j;
+            if (n < p.N) P[((ulong)tg.z * p.T + t) * p.N + n] = Cs[cr * 64 + cc + j];
+        }
+}
+struct QmmRedP { uint N; uint T; uint S; uint ldy; uint round_out; float mul; };
+kernel void qmm_red(device const float* P [[buffer(0)]], device float* y [[buffer(1)]],
+                    constant QmmRedP& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.T * p.N) return;
+    const uint t = i / p.N, n = i % p.N;
+    float a = 0.0f;
+    for (uint s = 0; s < p.S; ++s) a += P[((ulong)s * p.T + t) * p.N + n];
+    a *= p.mul;
+    y[(ulong)t * p.ldy + n] = p.round_out ? rbf(a) : a;
+}

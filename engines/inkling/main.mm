@@ -131,6 +131,8 @@ static void load_weights(id<MTLDevice> dev, const std::string& dir, Weights& W) 
 
 // ------------------------------------------------------------------------------------------------ engine
 struct Lin { id<MTLBuffer> w, s, b; uint32_t N, K; };   // affine 8-bit linear
+struct QmmKP { uint32_t N, K, T, ldx, S, kpart; };
+struct QmmRedP { uint32_t N, T, S, ldy, round_out; float mul; };
 struct Expert { uint32_t fmt; id<MTLBuffer> w, s, b, g; };  // g: per-expert global scale (NVFP4)
 struct VLayer {                                              // vision encoder layer
     id<MTLBuffer> ln1w, ln1b, ln2w, ln2b, lam1, lam2, qb, kb, vb, ob, fc1b, fc2b;
@@ -160,6 +162,8 @@ struct Visit {
 // BIHABA_INK_LAMA=ares,ctl,moe: pakai kernel versi lama untuk bagian itu (mencari kernel yang mengubah angka)
 static std::set<std::string> g_old;
 static uint32_t g_qt = 0;      // BIHABA_INK_QT: largest prefill chunk for qmm8t (0 = off; measured slower: 16 tok 375 -> 483 ms)
+static uint32_t g_qk = 32;     // BIHABA_INK_QK: largest prefill chunk for qmm8sk (split K; 0 = off)
+static id<MTLBuffer> g_qk_part = nil;   // partial tiles of qmm8sk: S x T x N floats
 static uint32_t g_cut = 4;     // BIHABA_INK_CUT: experts with <= this many tokens use the scalar MoE kernels
 struct Engine {
     id<MTLDevice> dev;
@@ -466,6 +470,22 @@ struct Enc {
                 pipe("qmm8t"); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, (xo + (size_t)t0 * l.K) * 4);
                 buf(y, 4, (size_t)t0 * l.N * 4); bytes(pt, 5); tgs((l.N + 7) / 8, 256);
             }
+            return;
+        }
+        // small chunks: 16-row tiles, K split so that enough threadgroups run (BIHABA_INK_QK, default 32; 0 = off)
+        if (T <= g_qk && l.K % 32 == 0 && !g_old.count("qmmk")) {
+            const uint32_t tiles = ((l.N + 63) / 64) * ((T + 15) / 16), steps = l.K / 32;
+            uint32_t S = 1;
+            while (S < 16 && tiles * S < 512 && steps % (S * 2) == 0) S *= 2;
+            const size_t need = (size_t)S * T * l.N * 4;
+            if (!g_qk_part || g_qk_part.length < need)
+                g_qk_part = [e.dev newBufferWithLength:std::max<size_t>(need, (size_t)16 * 32 * 4096 * 4)
+                                               options:MTLResourceStorageModePrivate];
+            QmmKP pk{l.N, l.K, T, l.K, S, l.K / S};
+            pipe("qmm8sk"); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, xo * 4); buf(g_qk_part, 4); bytes(pk, 5);
+            if (!skip) [c dispatchThreadgroups:MTLSizeMake((l.N + 63) / 64, (T + 15) / 16, S) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            QmmRedP pr{l.N, T, S, l.N, round ? 1u : 0u, 1.0f};
+            pipe("qmm_red"); buf(g_qk_part, 0); buf(y, 1); bytes(pr, 2); threads(T * l.N);
             return;
         }
         const bool old = g_old.count("qmm") > 0 || l.K % 32;
@@ -1227,14 +1247,14 @@ static void uji_qmm(Engine& e) {
     float* xp = (float*)X.contents;
     for (size_t i = 0; i < (size_t)128 * maxK; ++i) xp[i] = rbf_host(float((i * 2654435761u) % 1000) / 500.0f - 1.0f);
     const int REP = 20;
-    const std::set<std::string> keep = g_old; const uint32_t qt = g_qt;
+    const std::set<std::string> keep = g_old; const uint32_t qt = g_qt, qk = g_qk;
     for (uint32_t T : {1u, 8u, 16u, 32u, 64u, 128u}) {
-        for (int v = 0; v < 4; ++v) {
-            const char* nm[] = {"qmv8 xT", "qmm8", "qmm8s64", "qmm8t"};
-            if (v == 0 && T > 32) continue;
-            g_old = keep; g_qt = 0;
+        for (int v = 0; v < 5; ++v) {
+            const char* nm[] = {"qmv8 xT", "qmm8", "qmm8s64", "qmm8t", "qmm8sk"};
+            if ((v == 0 || v == 4) && T > 32) continue;
+            if (v == 3) continue;   // qmm8t: measured slower everywhere (see g_qt)
+            g_old = keep; g_qt = 0; g_qk = v == 4 ? 32 : 0;
             if (v == 1) g_old.insert("qmm");
-            if (v == 3) g_qt = 128;
             double best = 1e30;
             for (int r = 0; r < 3; ++r) {
                 id<MTLCommandBuffer> cb = [e.q commandBuffer];
@@ -1252,7 +1272,7 @@ static void uji_qmm(Engine& e) {
                     best * 48, wbytes / (best / 1000.0) / 1e9);
         }
     }
-    g_old = keep; g_qt = qt;
+    g_old = keep; g_qt = qt; g_qk = qk;
 }
 
 // --uji-vattn: ViT attention kernels on random data against a double-precision CPU reference (no model needed)
@@ -1671,6 +1691,7 @@ int main(int argc, char** argv) {
                 if (b > a) g_old.insert(s.substr(a, b - a)); a = b + 1; }
         }
         if (const char* qt = getenv("BIHABA_INK_QT")) g_qt = (uint32_t)atoi(qt);
+        if (const char* qk = getenv("BIHABA_INK_QK")) g_qk = (uint32_t)atoi(qk);
         if (const char* ct = getenv("BIHABA_INK_CUT")) g_cut = (uint32_t)std::max(1, atoi(ct));
         if (const char* sk = getenv("BIHABA_INK_SKIP")) {
             std::string s = sk; size_t a = 0;
