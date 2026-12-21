@@ -96,7 +96,7 @@ def main() -> int:
     env = {"BIHABA_SHADER_DIR": str(REPO / "build"), "PATH": "/usr/bin:/bin"}
     if dalam is not None:
         env["BIHABA_INK_DUMP_VISIT"] = str(dalam)
-    for k in ("BIHABA_INK_LAMA", "BIHABA_INK_MOED", "BIHABA_INK_QK", "BIHABA_INK_MOE"):   # kernel-variant switches
+    for k in ("BIHABA_INK_LAMA", "BIHABA_INK_MOED", "BIHABA_INK_QK", "BIHABA_INK_MOE", "BIHABA_INK_MOEP"):   # kernel-variant switches
         if os.environ.get(k):
             env[k] = os.environ[k]
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
