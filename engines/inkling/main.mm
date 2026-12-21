@@ -588,7 +588,6 @@ struct Enc {
 // decode MoE (after routing: e.hn, e.idx, e.wts) -> e.mo. g_moed 4: two rows per SIMD group (moe_gate_up4 /
 // moe_down3); 3: one row (moe_gate_up3 / moe_down2). BIHABA_INK_MOED selects; --uji-moe compares both.
 static int g_moed = 3;
-static int g_moep = 1;     // BIHABA_INK_MOEP=2: prefill MoE gate/up moe_gate_ups64c (NVFP4, wide weight loads)
 static void moe_decode(Engine& e, Enc& E, Layer& l) {
     const uint32_t D = e.D;
     MoeP mp{e.FF, D, e.TOPK, l.eg.fmt, e.gcap, e.ucap};
@@ -813,10 +812,8 @@ static void moe_prefill(Engine& e, Enc& E, Layer& l, uint32_t T) {
         const std::string gv = mv && *mv ? mv : "64b";
         const char* gk = gv == "64" ? "moe_gate_ups64" : (gv == "32" ? "moe_gate_ups" : "moe_gate_ups64b");
         const bool g64 = gv != "32";
-        // NVFP4 layers, BIHABA_INK_MOEP=2: gate/up with K steps of 64 and wide weight loads (bit-identical)
-        const bool wide = g_moep == 2 && l.eg.fmt == 1 && !m32 && gv == "64b" && e.D % 64 == 0;
         if (!og) {
-            E.pipe(wide ? "moe_gate_ups64c" : gk);
+            E.pipe(gk);
             E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
             E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
             E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
@@ -1361,13 +1358,11 @@ static void uji_moe(Engine& e) {
                 }
             }
             int nt = 0; for (int x : touched) nt += x;
-            std::vector<float> ref;
-            const int keepp = g_moep;
-            for (int v = 0; v < 4; ++v) {
-                const char* nm[] = {"bawaan", "skalar", "matriks", "matriks2"};
-                g_old = keep; g_moep = v == 3 ? 2 : 1;
+            for (int v = 0; v < 3; ++v) {
+                const char* nm[] = {"bawaan", "skalar", "matriks"};
+                g_old = keep;
                 if (v == 1) g_old.insert("moeg");
-                if (v >= 2) g_old.insert("moes");
+                if (v == 2) g_old.insert("moes");
                 double best = 1e30;
                 for (int r = 0; r < 3; ++r) {
                     id<MTLCommandBuffer> cb = [e.q commandBuffer];
@@ -1377,18 +1372,9 @@ static void uji_moe(Engine& e) {
                     [cb commit]; [cb waitUntilCompleted];
                     best = std::min(best, (cb.GPUEndTime - cb.GPUStartTime) * 1000.0 / 10);
                 }
-                fprintf(stderr, "▸ T %3u (%3d expert) %-8s %7.3f ms/kunjungan (x48 = %6.1f ms) %6.1f GB/s expert", T, nt,
+                fprintf(stderr, "▸ T %3u (%3d expert) %-8s %7.3f ms/kunjungan (x48 = %6.1f ms) %6.1f GB/s expert\n", T, nt,
                         nm[v], best, best * 48, nt * per_expert / (best / 1000.0) / 1e9);
-                const float* mo = (const float*)b.mo.contents;
-                if (v == 2) ref.assign(mo, mo + (size_t)T * D);
-                if (v == 3) {
-                    size_t same = 0;
-                    for (size_t i = 0; i < (size_t)T * D; ++i) same += mo[i] == ref[i];
-                    fprintf(stderr, "  | vs matriks: %zu/%zu sama persis", same, (size_t)T * D);
-                }
-                fprintf(stderr, "\n");
             }
-            g_moep = keepp;
         }
     }
     g_old = keep;
@@ -1814,7 +1800,6 @@ int main(int argc, char** argv) {
         if (const char* qt = getenv("BIHABA_INK_QT")) g_qt = (uint32_t)atoi(qt);
         if (const char* qk = getenv("BIHABA_INK_QK")) g_qk = (uint32_t)atoi(qk);
         if (const char* md = getenv("BIHABA_INK_MOED")) g_moed = atoi(md);
-        if (const char* mp2 = getenv("BIHABA_INK_MOEP")) g_moep = atoi(mp2);
         if (const char* ct = getenv("BIHABA_INK_CUT")) g_cut = (uint32_t)std::max(1, atoi(ct));
         if (const char* sk = getenv("BIHABA_INK_SKIP")) {
             std::string s = sk; size_t a = 0;
