@@ -159,6 +159,8 @@ struct Visit {
 
 // BIHABA_INK_LAMA=ares,ctl,moe: pakai kernel versi lama untuk bagian itu (mencari kernel yang mengubah angka)
 static std::set<std::string> g_old;
+static uint32_t g_qt = 32;     // BIHABA_INK_QT: largest prefill chunk for qmm8t (0 = off)
+static uint32_t g_cut = 4;     // BIHABA_INK_CUT: experts with <= this many tokens use the scalar MoE kernels
 struct Engine {
     id<MTLDevice> dev;
     id<MTLCommandQueue> q;
@@ -457,6 +459,15 @@ struct Enc {
     }
     void qmm(const Lin& l, id<MTLBuffer> x, size_t xo, id<MTLBuffer> y, bool round, uint32_t T) {
         QmmP p{l.N, l.K, round ? 1u : 0u, 1.0f, T, l.K, l.N};
+        // small chunks (T <= g_qt, default 32): qmm8t, N/8 threadgroups (BIHABA_INK_QT=0 or LAMA=qmmt: off)
+        if (T <= g_qt && l.K % 128 == 0 && !g_old.count("qmmt")) {
+            for (uint32_t t0 = 0; t0 < T; t0 += 32) {
+                QmmP pt{l.N, l.K, round ? 1u : 0u, 1.0f, std::min<uint32_t>(32, T - t0), l.K, l.N};
+                pipe("qmm8t"); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, (xo + (size_t)t0 * l.K) * 4);
+                buf(y, 4, (size_t)t0 * l.N * 4); bytes(pt, 5); tgs((l.N + 7) / 8, 256);
+            }
+            return;
+        }
         const bool old = g_old.count("qmm") > 0 || l.K % 32;
         const bool t32 = g_old.count("qmm32") > 0;   // BIHABA_INK_LAMA=qmm32: 32 x 32 tiles (comparison)
         pipe(old ? "qmm8" : (t32 ? "qmm8s" : "qmm8s64")); buf(l.w, 0); buf(l.s, 1); buf(l.b, 2); buf(x, 3, xo * 4);
@@ -861,7 +872,7 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
                 // per expert: <= cut assignments -> scalar kernels (no idle matrix rows), more -> simdgroup matrices.
                 // BIHABA_INK_LAMA=moeg: scalar only (cut 0 = all); moes: matrix only.
                 const bool og = g_old.count("moeg") > 0, os = g_old.count("moes") > 0;
-                const uint32_t cut = og ? 0u : (os ? 0u : 4u);
+                const uint32_t cut = og ? 0u : (os ? 0u : g_cut);
                 mp.cut = cut; dp.cut = cut;
                 E.pipe("moe_group2"); E.buf(b.idx, 0); E.buf(b.off, 1); E.buf(b.list, 2); E.bytes(gp, 3); E.tgs(1, 1024);
                 if (!os) {
@@ -1613,6 +1624,8 @@ int main(int argc, char** argv) {
             while (a <= s.size()) { size_t b = s.find(',', a); if (b == std::string::npos) b = s.size();
                 if (b > a) g_old.insert(s.substr(a, b - a)); a = b + 1; }
         }
+        if (const char* qt = getenv("BIHABA_INK_QT")) g_qt = (uint32_t)atoi(qt);
+        if (const char* ct = getenv("BIHABA_INK_CUT")) g_cut = (uint32_t)std::max(1, atoi(ct));
         if (const char* sk = getenv("BIHABA_INK_SKIP")) {
             std::string s = sk; size_t a = 0;
             while (a <= s.size()) { size_t b = s.find(',', a); if (b == std::string::npos) b = s.size();

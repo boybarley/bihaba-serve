@@ -3142,3 +3142,49 @@ kernel void vis_attn_1pm(device const float* q [[buffer(0)]], device const float
             out[(ulong)row * HD + h * 64 + d] = rbf(O[rr * 64 + d] / l);
         }
 }
+
+// ---------------------------------------------------------------------------------------------- small-T dense (prefill)
+// qmm8s64 runs N/64 threadgroups when T <= 64 (16-48 for these layers), each walking all of K with two barriers per
+// 32-wide step: a fixed ~95 ms per prompt chunk however few its tokens. Here, like qmv8: one SIMD group per output
+// row, 8 rows per threadgroup (N/8 threadgroups), weights read once and dequantized once per word; up to 32 tokens
+// of x staged in threadgroup memory 128 columns at a time. Same per-term arithmetic as qmm8 (fp32 dequant, fp32
+// accumulate), summation order per lane then simd_sum.
+kernel void qmm8t(device const uint* W [[buffer(0)]], device const ushort* S [[buffer(1)]],
+                  device const ushort* B [[buffer(2)]], device const float* x [[buffer(3)]],
+                  device float* y [[buffer(4)]], constant QmmP& p [[buffer(5)]],
+                  uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float xs[32 * 128];
+    const uint n = tg * 8 + sg, nt = min(p.T, 32u);
+    const uint words = p.K / 4, groups = p.K / 64;
+    device const uint* w = W + (ulong)min(n, p.N - 1) * words;
+    device const ushort* s = S + (ulong)min(n, p.N - 1) * groups;
+    device const ushort* b = B + (ulong)min(n, p.N - 1) * groups;
+    float acc[32];
+    for (uint j = 0; j < 32; ++j) acc[j] = 0.0f;
+    for (uint k0 = 0; k0 < p.K; k0 += 128) {
+        for (uint i = tid; i < nt * 32; i += 256) {          // nt rows x 32 float4
+            const uint r = i / 32, c = (i % 32) * 4;
+            *(threadgroup float4*)(xs + r * 128 + c) = *(device const float4*)(x + (ulong)r * p.ldx + k0 + c);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint i = k0 / 4 + lane;                        // one word (4 weights) per lane per step
+        const uint q = w[i];
+        const float sc = bf(s[i / 16]), bi = bf(b[i / 16]);
+        const float w0 = sc * float(q & 0xff) + bi, w1 = sc * float((q >> 8) & 0xff) + bi;
+        const float w2 = sc * float((q >> 16) & 0xff) + bi, w3 = sc * float(q >> 24) + bi;
+        threadgroup const float* xr = xs + lane * 4;
+        for (uint j = 0; j < 32; ++j) {
+            if (j >= nt) break;
+            const float4 v = *(threadgroup const float4*)(xr + j * 128);
+            acc[j] += w0 * v.x + w1 * v.y + w2 * v.z + w3 * v.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (n >= p.N) return;
+    for (uint j = 0; j < 32; ++j) {
+        if (j >= nt) break;
+        float a = simd_sum(acc[j]);
+        if (lane == 0) { a *= p.mul; y[(ulong)j * p.ldy + n] = p.round_out ? rbf(a) : a; }
+    }
+}
