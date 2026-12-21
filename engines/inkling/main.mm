@@ -162,7 +162,8 @@ struct Visit {
 // BIHABA_INK_LAMA=ares,ctl,moe: pakai kernel versi lama untuk bagian itu (mencari kernel yang mengubah angka)
 static std::set<std::string> g_old;
 static uint32_t g_qt = 0;      // BIHABA_INK_QT: largest prefill chunk for qmm8t (0 = off; measured slower: 16 tok 375 -> 483 ms)
-static uint32_t g_qk = 32;     // BIHABA_INK_QK: largest prefill chunk for qmm8sk (split K; 0 = off)
+static uint32_t g_qk = 32;     // BIHABA_INK_QK: largest prefill chunk for qmm8sk (split K; 0 = off). Measured, 16 / 32
+                               // tokens: --uji-qmm 1.91 -> 0.39 / 1.85 -> 0.69 ms per visit, prefill 366 -> 301 / 536 -> 441 ms
 static id<MTLBuffer> g_qk_part = nil;   // partial tiles of qmm8sk: S x T x N floats
 static uint32_t g_cut = 4;     // BIHABA_INK_CUT: experts with <= this many tokens use the scalar MoE kernels
 struct Engine {
@@ -1251,9 +1252,9 @@ static void uji_qmm(Engine& e) {
     for (uint32_t T : {1u, 8u, 16u, 32u, 64u, 128u}) {
         for (int v = 0; v < 5; ++v) {
             const char* nm[] = {"qmv8 xT", "qmm8", "qmm8s64", "qmm8t", "qmm8sk"};
-            if ((v == 0 || v == 4) && T > 32) continue;
+            if (v == 0 && T > 32) continue;
             if (v == 3) continue;   // qmm8t: measured slower everywhere (see g_qt)
-            g_old = keep; g_qt = 0; g_qk = v == 4 ? 32 : 0;
+            g_old = keep; g_qt = 0; g_qk = v == 4 ? 1024 : 0;
             if (v == 1) g_old.insert("qmm");
             double best = 1e30;
             for (int r = 0; r < 3; ++r) {
