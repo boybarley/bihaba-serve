@@ -1342,7 +1342,8 @@ static void uji_moe(Engine& e) {
             for (uint32_t i = 0; i < D; ++i) { same += out[0][i] == out[1][i]; md = std::max(md, std::fabs(out[0][i] - out[1][i])); }
             fprintf(stderr, "▸ decode moe v4 vs v3: %zu/%u sama persis, maks |selisih| %.3g\n", same, D, md);
         }
-        for (uint32_t T : {1u, 8u, 16u, 32u, 64u, 128u}) {
+        for (uint32_t T : {1u, 8u, 16u, 32u, 64u, 128u, 256u, 512u}) {
+            if (getenv("BIHABA_INK_UJI_T") && T < (uint32_t)atoi(getenv("BIHABA_INK_UJI_T"))) continue;
             uint32_t st = 777u + T;
             auto rnd = [&]() { st = st * 1664525u + 1013904223u; return st >> 8; };
             float* hn = (float*)b.hn.contents;
