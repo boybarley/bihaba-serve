@@ -758,6 +758,68 @@ static void report_timing() {
 // each token, with the weights of the dense products read once per 8 tokens and one command buffer per chunk.
 // Leaves the argmax of the last token in amv/ami. dump: visit states into b.dump [T][visits+1][D], internals of
 // e.dump_visit into b.inner [T][inner_len].
+// prefill MoE (after routing: b.hn, b.idx, b.wts) -> b.mo; also used by --uji-moe
+static void moe_prefill(Engine& e, Enc& E, Layer& l, uint32_t T) {
+    auto& b = e.b;
+    const uint32_t D = e.D;
+    MoeP mp{e.FF, D, e.TOPK, l.eg.fmt, e.gcap, e.ucap};
+    MoeP dp{D, e.FF, e.TOPK, l.ed.fmt, e.gcap, e.ucap};
+    if (g_old.count("moeb")) {
+        E.pipe("moe_gate_upb");
+        E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
+        E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
+        E.buf(b.hn, 10); E.buf(b.idx, 11); E.buf(b.act, 12); E.bytes(mp, 13);
+        E.tgs2((e.FF * e.TOPK + 7) / 8, T, 256);
+        E.pipe("moe_downb");
+        E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
+        E.buf(b.act, 5); E.buf(b.idx, 6); E.buf(b.wts, 7); E.buf(b.mo, 8); E.bytes(dp, 9);
+        E.tgs2((D + 7) / 8, T, 256);
+    } else {   // grouped by expert
+        GrpP gp{e.E, T, e.TOPK};
+        // per expert: <= cut assignments -> scalar kernels (no idle matrix rows), more -> simdgroup matrices.
+        // BIHABA_INK_LAMA=moeg: scalar only (cut 0 = all); moes: matrix only.
+        const bool og = g_old.count("moeg") > 0, os = g_old.count("moes") > 0;
+        const uint32_t cut = og ? 0u : (os ? 0u : g_cut);
+        mp.cut = cut; dp.cut = cut;
+        E.pipe("moe_group2"); E.buf(b.idx, 0); E.buf(b.off, 1); E.buf(b.list, 2); E.bytes(gp, 3); E.tgs(1, 1024);
+        if (!os) {
+            E.pipe("moe_gate_upg");
+            E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
+            E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
+            E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
+            E.tgs2((e.FF + 7) / 8, e.E, 256);
+        }
+        const bool m32 = g_old.count("moe32") > 0;   // BIHABA_INK_LAMA=moe32: 32 x 32 expert tiles
+        // gate/up variant (512 tokens: 32x32 1185 ms, 32x64 K32 1527 ms, 32x64 K16 1106 ms): default 64b;
+        // BIHABA_INK_MOE=32 or 64 for the others
+        const char* mv = getenv("BIHABA_INK_MOE");
+        const std::string gv = mv && *mv ? mv : "64b";
+        const char* gk = gv == "64" ? "moe_gate_ups64" : (gv == "32" ? "moe_gate_ups" : "moe_gate_ups64b");
+        const bool g64 = gv != "32";
+        if (!og) {
+            E.pipe(gk);
+            E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
+            E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
+            E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
+            if (g64) E.tgs2((e.FF + 63) / 64, e.E, 128); else E.tgs2((e.FF + 31) / 32, e.E, 128);
+        }
+        if (!os) {
+            E.pipe("moe_downg");
+            E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
+            E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
+            E.tgs2((D + 7) / 8, e.E, 256);
+        }
+        if (!og) {
+            E.pipe(m32 ? "moe_downs" : "moe_downs64");
+            E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
+            E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
+            if (m32) E.tgs2((D + 31) / 32, e.E, 128); else E.tgs2((D + 63) / 64, e.E, 128);
+        }
+        SumKP sp{D, e.TOPK, T};
+        E.pipe("moe_sumk"); E.buf(b.dk, 0); E.buf(b.mo, 1); E.bytes(sp, 2); E.threads(T * D);
+    }
+}
+
 static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool dump) {
     @autoreleasepool {
         auto& b = e.b;
@@ -876,62 +938,7 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
             E.tgs2((e.E + 7) / 8, (T + 7) / 8, 256);
             E.pipe("route_topkb"); E.buf(b.score, 0); E.buf(l.gate_bias, 1); E.buf(b.idx, 2); E.buf(b.wts, 3);
             E.bytes(rp, 4); E.tgs(T, 256);
-            MoeP mp{e.FF, D, e.TOPK, l.eg.fmt, e.gcap, e.ucap};
-            MoeP dp{D, e.FF, e.TOPK, l.ed.fmt, e.gcap, e.ucap};
-            if (g_old.count("moeb")) {
-                E.pipe("moe_gate_upb");
-                E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
-                E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
-                E.buf(b.hn, 10); E.buf(b.idx, 11); E.buf(b.act, 12); E.bytes(mp, 13);
-                E.tgs2((e.FF * e.TOPK + 7) / 8, T, 256);
-                E.pipe("moe_downb");
-                E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
-                E.buf(b.act, 5); E.buf(b.idx, 6); E.buf(b.wts, 7); E.buf(b.mo, 8); E.bytes(dp, 9);
-                E.tgs2((D + 7) / 8, T, 256);
-            } else {   // grouped by expert
-                GrpP gp{e.E, T, e.TOPK};
-                // per expert: <= cut assignments -> scalar kernels (no idle matrix rows), more -> simdgroup matrices.
-                // BIHABA_INK_LAMA=moeg: scalar only (cut 0 = all); moes: matrix only.
-                const bool og = g_old.count("moeg") > 0, os = g_old.count("moes") > 0;
-                const uint32_t cut = og ? 0u : (os ? 0u : g_cut);
-                mp.cut = cut; dp.cut = cut;
-                E.pipe("moe_group2"); E.buf(b.idx, 0); E.buf(b.off, 1); E.buf(b.list, 2); E.bytes(gp, 3); E.tgs(1, 1024);
-                if (!os) {
-                    E.pipe("moe_gate_upg");
-                    E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
-                    E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
-                    E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
-                    E.tgs2((e.FF + 7) / 8, e.E, 256);
-                }
-                const bool m32 = g_old.count("moe32") > 0;   // BIHABA_INK_LAMA=moe32: 32 x 32 expert tiles
-                // gate/up variant (512 tokens: 32x32 1185 ms, 32x64 K32 1527 ms, 32x64 K16 1106 ms): default 64b;
-                // BIHABA_INK_MOE=32 or 64 for the others
-                const char* mv = getenv("BIHABA_INK_MOE");
-                const std::string gv = mv && *mv ? mv : "64b";
-                const char* gk = gv == "64" ? "moe_gate_ups64" : (gv == "32" ? "moe_gate_ups" : "moe_gate_ups64b");
-                const bool g64 = gv != "32";
-                if (!og) {
-                    E.pipe(gk);
-                    E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
-                    E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
-                    E.buf(b.hn, 10); E.buf(b.off, 11); E.buf(b.list, 12); E.buf(b.act, 13); E.bytes(mp, 14);
-                    if (g64) E.tgs2((e.FF + 63) / 64, e.E, 128); else E.tgs2((e.FF + 31) / 32, e.E, 128);
-                }
-                if (!os) {
-                    E.pipe("moe_downg");
-                    E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
-                    E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
-                    E.tgs2((D + 7) / 8, e.E, 256);
-                }
-                if (!og) {
-                    E.pipe(m32 ? "moe_downs" : "moe_downs64");
-                    E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
-                    E.buf(b.act, 5); E.buf(b.off, 6); E.buf(b.list, 7); E.buf(b.wts, 8); E.buf(b.dk, 9); E.bytes(dp, 10);
-                    if (m32) E.tgs2((D + 31) / 32, e.E, 128); else E.tgs2((D + 63) / 64, e.E, 128);
-                }
-                SumKP sp{D, e.TOPK, T};
-                E.pipe("moe_sumk"); E.buf(b.dk, 0); E.buf(b.mo, 1); E.bytes(sp, 2); E.threads(T * D);
-            }
+            moe_prefill(e, E, l, T);
             E.sconvb(v.st[3], l.mlp_conv, b.mo, b.resid, b.xnew, D, true, T);
             if (dump && (int)vi == e.dump_visit) {
                 const uint32_t IL = (uint32_t)e.inner_len, HQ = e.H * e.HD, HR = e.H * e.DREL;
@@ -1274,6 +1281,56 @@ static void uji_qmm(Engine& e) {
         }
     }
     g_old = keep; g_qt = qt; g_qk = qk;
+}
+
+// --uji-moe: prefill MoE (moe_prefill) of layer 0 (NVFP4 experts) and layer 20 (affine 4-bit) in isolation, random
+// inputs and uniform random routing (8 distinct experts per token): ms per visit for the default split (<= cut
+// tokens per expert scalar, more matrix), scalar only and matrix only, and bandwidth over the experts touched.
+static void uji_moe(Engine& e) {
+    auto& b = e.b;
+    const uint32_t D = e.D;
+    const std::set<std::string> keep = g_old;
+    for (int li : {0, 20}) {
+        if (li >= (int)e.layers.size()) continue;
+        Layer& l = e.layers[li];
+        const double per_expert = 3.0 * e.FF * D * 0.5625;   // gate + up + down, 4-bit + scales
+        fprintf(stderr, "▸ lapis %d (%s), E %u, top-%u, FF %u: %.2f MB per expert\n", li, l.eg.fmt == 1 ? "NVFP4" : "affine 4-bit",
+                e.E, e.TOPK, e.FF, per_expert / 1e6);
+        for (uint32_t T : {1u, 8u, 16u, 32u, 64u, 128u}) {
+            uint32_t st = 777u + T;
+            auto rnd = [&]() { st = st * 1664525u + 1013904223u; return st >> 8; };
+            float* hn = (float*)b.hn.contents;
+            for (size_t i = 0; i < (size_t)T * D; ++i) hn[i] = rbf_host(float(rnd() % 2000) / 1000.0f - 1.0f) * 0.05f;
+            int* idx = (int*)b.idx.contents; float* w = (float*)b.wts.contents;
+            std::vector<int> touched(e.E, 0);
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t k = 0; k < e.TOPK; ++k) {
+                    int x;
+                    do { x = int(rnd() % e.E); } while (std::find(idx + t * 16, idx + t * 16 + k, x) != idx + t * 16 + k);
+                    idx[t * 16 + k] = x; w[t * 16 + k] = 1.0f / e.TOPK; touched[x] = 1;
+                }
+            }
+            int nt = 0; for (int x : touched) nt += x;
+            for (int v = 0; v < 3; ++v) {
+                const char* nm[] = {"bawaan", "skalar", "matriks"};
+                g_old = keep;
+                if (v == 1) g_old.insert("moeg");
+                if (v == 2) g_old.insert("moes");
+                double best = 1e30;
+                for (int r = 0; r < 3; ++r) {
+                    id<MTLCommandBuffer> cb = [e.q commandBuffer];
+                    Enc E{e, [cb computeCommandEncoder]};
+                    for (int k = 0; k < 10; ++k) moe_prefill(e, E, l, T);
+                    [E.c endEncoding];
+                    [cb commit]; [cb waitUntilCompleted];
+                    best = std::min(best, (cb.GPUEndTime - cb.GPUStartTime) * 1000.0 / 10);
+                }
+                fprintf(stderr, "▸ T %3u (%3d expert) %-8s %7.3f ms/kunjungan (x48 = %6.1f ms) %6.1f GB/s expert\n", T, nt,
+                        nm[v], best, best * 48, nt * per_expert / (best / 1000.0) / 1e9);
+            }
+        }
+    }
+    g_old = keep;
 }
 
 // --uji-vattn: ViT attention kernels on random data against a double-precision CPU reference (no model needed)
@@ -1656,6 +1713,7 @@ int main(int argc, char** argv) {
         bool only_vision = false;          // --hanya-vision: encode the images (with --panas: twice) and stop
         bool uji = false;                  // --uji-vattn: attention kernel test on random data, then stop
         bool uji_q = false;                // --uji-qmm: dense product kernels of layer 0 per chunk size, then stop
+        bool uji_m = false;                // --uji-moe: prefill MoE of layers 0 and 20 per chunk size, then stop
         bool daemon = false;               // --daemon: NDJSON protocol of bihaba-serve on stdin/stdout
         Engine e;
         for (int i = 2; i < argc; ++i) {
@@ -1679,12 +1737,13 @@ int main(int argc, char** argv) {
             else if (a == "--hanya-vision") only_vision = true;
             else if (a == "--uji-vattn") uji = true;
             else if (a == "--uji-qmm") uji_q = true;
+            else if (a == "--uji-moe") uji_m = true;
             else if (a == "--daemon") daemon = true;
             else if (a == "--rep-penalty" || a == "--spec" || a == "--prefill-chunk" || a == "--top-k" || a == "--state" ||
                      a == "--card" || a == "--merge") next();   // flags of the server's other engines: not used here
             else die("argumen tidak dikenal: " + a);
         }
-        if (ids.empty() && !only_vision && !uji && !uji_q && !daemon) die("tidak ada token masukan (--ids)");
+        if (ids.empty() && !only_vision && !uji && !uji_q && !uji_m && !daemon) die("tidak ada token masukan (--ids)");
         if (const char* dv = getenv("BIHABA_INK_DUMP_VISIT")) e.dump_visit = atoi(dv);
         if (const char* ol = getenv("BIHABA_INK_LAMA")) {
             std::string s = ol; size_t a = 0;
@@ -1751,6 +1810,7 @@ int main(int argc, char** argv) {
                 std::chrono::duration<double>(t1 - t0).count(), e.visits.size());
         if (daemon) return run_daemon(e, dir);
         if (uji_q) { uji_qmm(e); return 0; }
+        if (uji_m) { uji_moe(e); return 0; }
         if (only_vision) {
             if (!e.vision || gambar.empty()) die("--hanya-vision butuh --gambar dan model dengan vision_tower");
             const uint32_t P = e.patch * e.merge;
