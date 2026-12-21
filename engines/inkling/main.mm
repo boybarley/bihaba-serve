@@ -601,10 +601,12 @@ static void moe_decode(Engine& e, Enc& E, Layer& l) {
     E.tgs(((v4 ? D / 2 : D) + 7) / 8, 256);
 }
 
+static bool g_time_dec = false;   // BIHABA_INK_WAKTU=dec: GPU time per kernel of every decode step ("▸ waktud NAME TICKS")
 static void forward(Engine& e, int token, uint32_t pos, bool dump) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [e.q commandBuffer];
         Enc E{e, [cb computeCommandEncoder]};
+        if (g_time && g_time_dec) { E.cb = cb; g_time->names.clear(); }
         const uint32_t D = e.D, KVD = e.KV * e.HD;
         // embedding and its norm
         E.pipe("embed8"); E.buf(e.embed.w, 0); E.buf(e.embed.s, 1); E.buf(e.embed.b, 2); E.buf(e.hidden, 3);
@@ -742,10 +744,11 @@ static void forward(Engine& e, int token, uint32_t pos, bool dump) {
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) die(std::string("GPU: ") + [[cb.error description] UTF8String]);
+        if (g_time && g_time_dec) report_timing("waktud");
     }
 }
 
-static void report_timing() {
+static void report_timing(const char* tag = "waktu") {
     if (g_time && !g_time->names.empty()) {
         const size_t n = g_time->names.size(), half = g_time->per / 2;
         std::map<std::string, double> tot;
@@ -758,8 +761,8 @@ static void report_timing() {
                 if (r[2 * k + 1].timestamp > r[2 * k].timestamp && r[2 * k].timestamp != MTLCounterErrorValue)
                     tot[g_time->names[bi * half + k]] += double(r[2 * k + 1].timestamp - r[2 * k].timestamp);
         }
-        for (auto& kv : tot) fprintf(stderr, "▸ waktu %s %.0f\n", kv.first.c_str(), kv.second);
-        fprintf(stderr, "▸ waktu-dispatch %zu\n", n);
+        for (auto& kv : tot) fprintf(stderr, "▸ %s %s %.0f\n", tag, kv.first.c_str(), kv.second);
+        fprintf(stderr, "▸ %s-dispatch %zu\n", tag, n);
     }
 }
 
@@ -1801,6 +1804,7 @@ int main(int argc, char** argv) {
         e.dev = MTLCreateSystemDefaultDevice();
         e.q = [e.dev newCommandQueue];
         if (getenv("BIHABA_INK_WAKTU")) {
+            g_time_dec = strcmp(getenv("BIHABA_INK_WAKTU"), "dec") == 0;
             if (![e.dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) die("GPU tanpa timestamp per encoder");
             id<MTLCounterSet> ts = nil;
             for (id<MTLCounterSet> cs in e.dev.counterSets)

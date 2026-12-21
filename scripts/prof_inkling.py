@@ -4,6 +4,7 @@
   python3 scripts/prof_inkling.py ~/models/Inkling-2-Mini-MLX-4bit [--n 24]
   python3 scripts/prof_inkling.py ~/models/Inkling-2-Mini-MLX-4bit --prefill 128
   python3 scripts/prof_inkling.py ~/models/Inkling-2-Mini-MLX-4bit --ukuran 16,32,64,128   (hanya waktu prefill)
+  python3 scripts/prof_inkling.py ~/models/Inkling-2-Mini-MLX-4bit --waktu-decode [--n 32]  (GPU per kernel, decode)
 
 BIHABA_INK_LAMA / _MOE / _QT / _CUT dari lingkungan diteruskan ke engine (pembanding varian kernel).
 
@@ -82,6 +83,25 @@ def run(model, n, skip):
 
 def main():
     model = str(Path(sys.argv[1]).expanduser())
+    if "--waktu-decode" in sys.argv:
+        n = int(sys.argv[sys.argv.index("--n") + 1]) if "--n" in sys.argv else 32
+        base = run(model, n, "")
+        env = {"BIHABA_SHADER_DIR": str(REPO / "build"), "PATH": "/usr/bin:/bin", "BIHABA_INK_WAKTU": "dec"}
+        env.update({k: os.environ[k] for k in ("BIHABA_INK_LAMA", "BIHABA_INK_MOED") if os.environ.get(k)})
+        r = subprocess.run([str(REPO / "build" / "bihaba-inkling"), model, "--ids", " ".join(KONTEKS), "--n", str(n)],
+                           capture_output=True, text=True, env=env)
+        tot = {}
+        for k, v in re.findall(r"▸ waktud (\S+) (\d+)", r.stderr):
+            tot[k] = tot.get(k, 0) + int(v)
+        s_ = sum(tot.values())
+        if not s_:
+            print("✗ tidak ada waktu decode (build terbaru?)\n" + r.stderr[-800:])
+            return
+        ms = 1000 / base
+        print(f"▸ decode {base:.1f} tok/s = {ms:.1f} ms/token; waktu GPU per kernel (bagian, ms/token setara):")
+        for k, v in sorted(tot.items(), key=lambda kv: -kv[1]):
+            print(f"  {k:16s} {100 * v / s_:5.1f} %  ~{ms * v / s_:6.2f} ms")
+        return
     if "--ukuran" in sys.argv:
         acuan = Path.home() / "bihaba-acuan" / "inkling" / Path(model).name / "acuan.json"
         base_ids = json.loads(acuan.read_text())["prompt"]["prosa"]["input_ids"]
