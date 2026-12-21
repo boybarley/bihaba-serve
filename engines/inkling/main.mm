@@ -601,6 +601,7 @@ static void moe_decode(Engine& e, Enc& E, Layer& l) {
     E.tgs(((v4 ? D / 2 : D) + 7) / 8, 256);
 }
 
+static void report_timing(const char* tag);   // defined after forward()
 static bool g_time_dec = false;   // BIHABA_INK_WAKTU=dec: GPU time per kernel of every decode step ("▸ waktud NAME TICKS")
 static void forward(Engine& e, int token, uint32_t pos, bool dump) {
     @autoreleasepool {
@@ -748,7 +749,7 @@ static void forward(Engine& e, int token, uint32_t pos, bool dump) {
     }
 }
 
-static void report_timing(const char* tag = "waktu") {
+static void report_timing(const char* tag) {
     if (g_time && !g_time->names.empty()) {
         const size_t n = g_time->names.size(), half = g_time->per / 2;
         std::map<std::string, double> tot;
@@ -991,7 +992,7 @@ static void prefill(Engine& e, const int* ids, uint32_t T, uint32_t pos0, bool d
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) die(std::string("GPU: ") + [[cb.error description] UTF8String]);
-        report_timing();
+        report_timing("waktu");
     }
 }
 
@@ -1228,7 +1229,7 @@ static void vision_encode(Engine& e, const RgbImage& im, uint32_t at, uint32_t* 
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) die(std::string("GPU (vision): ") + [[cb.error description] UTF8String]);
-        report_timing();
+        report_timing("waktu");
         const double ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1000;
         const double gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000;
         fprintf(stderr, "▸ ViT: gambar %dx%d -> grid %ux%u = %u token gambar (N %u), %.0f ms (CPU %.0f, GPU %.0f)\n", im.w,
