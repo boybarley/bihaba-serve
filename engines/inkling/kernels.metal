@@ -3255,3 +3255,120 @@ kernel void qmm_red(device const float* P [[buffer(0)]], device float* y [[buffe
     a *= p.mul;
     y[(ulong)t * p.ldy + n] = p.round_out ? rbf(a) : a;
 }
+
+// ---------------------------------------------------------------------------------------------- decode MoE, 2 rows per SIMD group
+// --uji-moe: the expert matvecs run at ~60 GB/s of expert weights (decode reads 8 x 4.48 MB per visit). Per 4-byte word
+// a lane loads 32 bytes of x; here one SIMD group handles two output rows of the same expert, so every x load feeds
+// two rows (gate/up: four weight rows). Per-row arithmetic written as in dot_expert_gu / dot_expert2.
+kernel void moe_gate_up4(device const uint* GW [[buffer(0)]], device const uchar* GS8 [[buffer(1)]],
+                         device const ushort* GS [[buffer(2)]], device const ushort* GB [[buffer(3)]],
+                         device const float* GG [[buffer(4)]],
+                         device const uint* UW [[buffer(5)]], device const uchar* US8 [[buffer(6)]],
+                         device const ushort* US [[buffer(7)]], device const ushort* UB [[buffer(8)]],
+                         device const float* UG [[buffer(9)]],
+                         device const float* x [[buffer(10)]], device const int* idx [[buffer(11)]],
+                         device float* act [[buffer(12)]], constant MoeP& p [[buffer(13)]],
+                         uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint half_n = p.N / 2, r = tg * 8 + sg;
+    if (r >= half_n * p.topk) return;
+    const uint k = r / half_n, n0 = (r % half_n) * 2;
+    const uint e = uint(idx[k]);
+    const uint words = p.K / 8;
+    const ulong row0 = (ulong)e * p.N + n0;
+    device const uint* gw0 = GW + row0 * words; device const uint* gw1 = gw0 + words;
+    device const uint* uw0 = UW + row0 * words; device const uint* uw1 = uw0 + words;
+    float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+    if (p.fmt == 1) {
+        device const uchar* gs0 = GS8 + row0 * (p.K / 16); device const uchar* gs1 = gs0 + p.K / 16;
+        device const uchar* us0 = US8 + row0 * (p.K / 16); device const uchar* us1 = us0 + p.K / 16;
+        for (uint i = lane; i < words; i += 32) {
+            const float4 x0 = *(device const float4*)(x + i * 8), x1 = *(device const float4*)(x + i * 8 + 4);
+            const uint a = gw0[i], b = uw0[i], c = gw1[i], d = uw1[i];
+#define FP4DOT(q) (fp4s(q) * x0.x + fp4s(q >> 4) * x0.y + fp4s(q >> 8) * x0.z + fp4s(q >> 12) * x0.w \
+                 + fp4s(q >> 16) * x1.x + fp4s(q >> 20) * x1.y + fp4s(q >> 24) * x1.z + fp4s(q >> 28) * x1.w)
+            const float pa = FP4DOT(a), pb = FP4DOT(b), pc = FP4DOT(c), pd = FP4DOT(d);
+            g0 += e4m3(gs0[i / 2]) * 16384.0f * pa;
+            u0 += e4m3(us0[i / 2]) * 16384.0f * pb;
+            g1 += e4m3(gs1[i / 2]) * 16384.0f * pc;
+            u1 += e4m3(us1[i / 2]) * 16384.0f * pd;
+        }
+    } else {
+        device const ushort* gs0 = GS + row0 * (p.K / 64); device const ushort* gb0 = GB + row0 * (p.K / 64);
+        device const ushort* us0 = US + row0 * (p.K / 64); device const ushort* ub0 = UB + row0 * (p.K / 64);
+        device const ushort* gs1 = gs0 + p.K / 64; device const ushort* gb1 = gb0 + p.K / 64;
+        device const ushort* us1 = us0 + p.K / 64; device const ushort* ub1 = ub0 + p.K / 64;
+        for (uint i = lane; i < words; i += 32) {
+            const float4 x0 = *(device const float4*)(x + i * 8), x1 = *(device const float4*)(x + i * 8 + 4);
+            const float xs[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            const uint a = gw0[i], b = uw0[i], c = gw1[i], d = uw1[i];
+            const float as0 = bf(gs0[i / 8]), ab0 = bf(gb0[i / 8]), bs0 = bf(us0[i / 8]), bb0 = bf(ub0[i / 8]);
+            const float cs1 = bf(gs1[i / 8]), cb1 = bf(gb1[i / 8]), ds1 = bf(us1[i / 8]), db1 = bf(ub1[i / 8]);
+            for (uint j = 0; j < 8; ++j) {
+                g0 += (as0 * float((a >> (4 * j)) & 0xf) + ab0) * xs[j];
+                u0 += (bs0 * float((b >> (4 * j)) & 0xf) + bb0) * xs[j];
+                g1 += (cs1 * float((c >> (4 * j)) & 0xf) + cb1) * xs[j];
+                u1 += (ds1 * float((d >> (4 * j)) & 0xf) + db1) * xs[j];
+            }
+        }
+    }
+    g0 = simd_sum(g0); u0 = simd_sum(u0); g1 = simd_sum(g1); u1 = simd_sum(u1);
+    if (lane == 0) {
+        if (p.fmt == 1) { g0 *= GG[e]; u0 *= UG[e]; g1 *= GG[e]; u1 *= UG[e]; }
+        g0 = rbf(g0); u0 = rbf(u0); g1 = rbf(g1); u1 = rbf(u1);
+        act[k * p.N + n0] = rbf(metal::precise::tanh(g0 / p.gcap) * p.gcap * (1.0f / (1.0f + metal::precise::exp(-g0)))
+                                * metal::precise::tanh(u0 / p.ucap) * p.ucap);
+        act[k * p.N + n0 + 1] = rbf(metal::precise::tanh(g1 / p.gcap) * p.gcap * (1.0f / (1.0f + metal::precise::exp(-g1)))
+                                    * metal::precise::tanh(u1 / p.ucap) * p.ucap);
+    }
+}
+kernel void moe_down3(device const uint* DW [[buffer(0)]], device const uchar* DS8 [[buffer(1)]],
+                      device const ushort* DS [[buffer(2)]], device const ushort* DB [[buffer(3)]],
+                      device const float* DG [[buffer(4)]], device const float* act [[buffer(5)]],
+                      device const int* idx [[buffer(6)]], device const float* wts [[buffer(7)]],
+                      device float* y [[buffer(8)]], constant MoeP& p [[buffer(9)]],
+                      uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    const uint n0 = (tg * 8 + sg) * 2;
+    if (n0 >= p.N) return;
+    const uint words = p.K / 8;
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (uint k = 0; k < p.topk; ++k) {
+        const uint e = uint(idx[k]);
+        const ulong row0 = (ulong)e * p.N + n0;
+        device const uint* w0 = DW + row0 * words; device const uint* w1 = w0 + words;
+        device const float* xk = act + k * p.K;
+        float a0 = 0.0f, a1 = 0.0f;
+        if (p.fmt == 1) {
+            device const uchar* s0 = DS8 + row0 * (p.K / 16); device const uchar* s1 = s0 + p.K / 16;
+            for (uint i = lane; i < words; i += 32) {
+                const float4 x0 = *(device const float4*)(xk + i * 8), x1 = *(device const float4*)(xk + i * 8 + 4);
+                const uint q0 = w0[i], q1 = w1[i];
+                a0 += e4m3(s0[i / 2]) * 16384.0f * FP4DOT(q0);
+                a1 += e4m3(s1[i / 2]) * 16384.0f * FP4DOT(q1);
+            }
+        } else {
+            device const ushort* s0 = DS + row0 * (p.K / 64); device const ushort* b0 = DB + row0 * (p.K / 64);
+            device const ushort* s1 = s0 + p.K / 64; device const ushort* b1 = b0 + p.K / 64;
+            for (uint i = lane; i < words; i += 32) {
+                const float4 x0 = *(device const float4*)(xk + i * 8), x1 = *(device const float4*)(xk + i * 8 + 4);
+                const uint q0 = w0[i], q1 = w1[i];
+                const float c0 = bf(s0[i / 8]), d0 = bf(b0[i / 8]), c1 = bf(s1[i / 8]), d1 = bf(b1[i / 8]);
+                a0 += (c0 * float(q0 & 0xf) + d0) * x0.x + (c0 * float((q0 >> 4) & 0xf) + d0) * x0.y
+                    + (c0 * float((q0 >> 8) & 0xf) + d0) * x0.z + (c0 * float((q0 >> 12) & 0xf) + d0) * x0.w
+                    + (c0 * float((q0 >> 16) & 0xf) + d0) * x1.x + (c0 * float((q0 >> 20) & 0xf) + d0) * x1.y
+                    + (c0 * float((q0 >> 24) & 0xf) + d0) * x1.z + (c0 * float(q0 >> 28) + d0) * x1.w;
+                a1 += (c1 * float(q1 & 0xf) + d1) * x0.x + (c1 * float((q1 >> 4) & 0xf) + d1) * x0.y
+                    + (c1 * float((q1 >> 8) & 0xf) + d1) * x0.z + (c1 * float((q1 >> 12) & 0xf) + d1) * x0.w
+                    + (c1 * float((q1 >> 16) & 0xf) + d1) * x1.x + (c1 * float((q1 >> 20) & 0xf) + d1) * x1.y
+                    + (c1 * float((q1 >> 24) & 0xf) + d1) * x1.z + (c1 * float(q1 >> 28) + d1) * x1.w;
+            }
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1);
+        if (p.fmt == 1) { a0 *= DG[e]; a1 *= DG[e]; }
+        sum0 += rbf(a0) * wts[k];
+        sum1 += rbf(a1) * wts[k];
+    }
+    if (lane == 0) { y[n0] = rbf(sum0); if (n0 + 1 < p.N) y[n0 + 1] = rbf(sum1); }
+}
+#undef FP4DOT

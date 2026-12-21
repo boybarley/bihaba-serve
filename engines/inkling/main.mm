@@ -582,6 +582,25 @@ struct Enc {
 };
 
 // One token through the model at position pos. Returns nothing; argmax partials in amv/ami, dump rows if asked.
+// decode MoE (after routing: e.hn, e.idx, e.wts) -> e.mo. g_moed 4: two rows per SIMD group (moe_gate_up4 /
+// moe_down3); 3: one row (moe_gate_up3 / moe_down2). BIHABA_INK_MOED selects; --uji-moe compares both.
+static int g_moed = 3;
+static void moe_decode(Engine& e, Enc& E, Layer& l) {
+    const uint32_t D = e.D;
+    MoeP mp{e.FF, D, e.TOPK, l.eg.fmt, e.gcap, e.ucap};
+    const bool v4 = g_moed == 4 && e.FF % 2 == 0 && D % 2 == 0 && !g_old.count("moe");
+    E.pipe(g_old.count("moe") ? "moe_gate_up" : (v4 ? "moe_gate_up4" : "moe_gate_up3"));
+    E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
+    E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
+    E.buf(e.hn, 10); E.buf(e.idx, 11); E.buf(e.act, 12); E.bytes(mp, 13);
+    E.tgs(((v4 ? e.FF / 2 : e.FF) * e.TOPK + 7) / 8, 256);
+    MoeP dp{D, e.FF, e.TOPK, l.ed.fmt, e.gcap, e.ucap};
+    E.pipe(g_old.count("moe") ? "moe_down" : (v4 ? "moe_down3" : "moe_down2"));
+    E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
+    E.buf(e.act, 5); E.buf(e.idx, 6); E.buf(e.wts, 7); E.buf(e.mo, 8); E.bytes(dp, 9);
+    E.tgs(((v4 ? D / 2 : D) + 7) / 8, 256);
+}
+
 static void forward(Engine& e, int token, uint32_t pos, bool dump) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [e.q commandBuffer];
@@ -690,17 +709,7 @@ static void forward(Engine& e, int token, uint32_t pos, bool dump) {
             E.tgs((e.E + 7) / 8, 256);
             E.pipe("route_topk"); E.buf(e.score, 0); E.buf(l.gate_bias, 1); E.buf(e.idx, 2); E.buf(e.wts, 3);
             E.bytes(rp, 4); E.tgs(1, 256);
-            MoeP mp{e.FF, D, e.TOPK, l.eg.fmt, e.gcap, e.ucap};
-            E.pipe(g_old.count("moe") ? "moe_gate_up" : "moe_gate_up3");
-            E.buf(l.eg.w, 0); E.buf(l.eg.s, 1); E.buf(l.eg.s, 2); E.buf(l.eg.b, 3); E.buf(l.eg.g, 4);
-            E.buf(l.eu.w, 5); E.buf(l.eu.s, 6); E.buf(l.eu.s, 7); E.buf(l.eu.b, 8); E.buf(l.eu.g, 9);
-            E.buf(e.hn, 10); E.buf(e.idx, 11); E.buf(e.act, 12); E.bytes(mp, 13);
-            E.tgs((e.FF * e.TOPK + 7) / 8, 256);
-            MoeP dp{D, e.FF, e.TOPK, l.ed.fmt, e.gcap, e.ucap};
-            E.pipe(g_old.count("moe") ? "moe_down" : "moe_down2");
-            E.buf(l.ed.w, 0); E.buf(l.ed.s, 1); E.buf(l.ed.s, 2); E.buf(l.ed.b, 3); E.buf(l.ed.g, 4);
-            E.buf(e.act, 5); E.buf(e.idx, 6); E.buf(e.wts, 7); E.buf(e.mo, 8); E.bytes(dp, 9);
-            E.tgs((D + 7) / 8, 256);
+            moe_decode(e, E, l);
             E.sconv(v.st[3], l.mlp_conv, e.mo, e.resid, e.xnew, D, true);
             if (dump && (int)vi == e.dump_visit) {
                 size_t o = 0;
@@ -1296,6 +1305,36 @@ static void uji_moe(Engine& e) {
         const double per_expert = 3.0 * e.FF * D * 0.5625;   // gate + up + down, 4-bit + scales
         fprintf(stderr, "▸ lapis %d (%s), E %u, top-%u, FF %u: %.2f MB per expert\n", li, l.eg.fmt == 1 ? "NVFP4" : "affine 4-bit",
                 e.E, e.TOPK, e.FF, per_expert / 1e6);
+        {   // decode MoE: one token, 8 experts; variant 3 vs 4, output compared exactly
+            uint32_t st = 99u;
+            auto rnd = [&]() { st = st * 1664525u + 1013904223u; return st >> 8; };
+            float* hn = (float*)e.hn.contents;
+            for (uint32_t i = 0; i < D; ++i) hn[i] = rbf_host(float(rnd() % 2000) / 1000.0f - 1.0f) * 0.05f;
+            int* idx = (int*)e.idx.contents; float* w = (float*)e.wts.contents;
+            for (uint32_t k = 0; k < e.TOPK; ++k) { idx[k] = int((k * 37 + li) % e.E); w[k] = 1.0f / e.TOPK; }
+            std::vector<float> out[2];
+            const int keepd = g_moed;
+            for (int v = 0; v < 2; ++v) {
+                g_moed = v == 0 ? 3 : 4;
+                double best = 1e30;
+                for (int r = 0; r < 3; ++r) {
+                    id<MTLCommandBuffer> cb = [e.q commandBuffer];
+                    Enc E{e, [cb computeCommandEncoder]};
+                    for (int k = 0; k < 20; ++k) moe_decode(e, E, l);
+                    [E.c endEncoding];
+                    [cb commit]; [cb waitUntilCompleted];
+                    best = std::min(best, (cb.GPUEndTime - cb.GPUStartTime) * 1000.0 / 20);
+                }
+                const float* mo = (const float*)e.mo.contents;
+                out[v].assign(mo, mo + D);
+                fprintf(stderr, "▸ decode moe v%d  %7.3f ms/kunjungan (x48 = %5.1f ms) %6.1f GB/s expert\n", g_moed, best,
+                        best * 48, e.TOPK * per_expert / (best / 1000.0) / 1e9);
+            }
+            g_moed = keepd;
+            size_t same = 0; float md = 0;
+            for (uint32_t i = 0; i < D; ++i) { same += out[0][i] == out[1][i]; md = std::max(md, std::fabs(out[0][i] - out[1][i])); }
+            fprintf(stderr, "▸ decode moe v4 vs v3: %zu/%u sama persis, maks |selisih| %.3g\n", same, D, md);
+        }
         for (uint32_t T : {1u, 8u, 16u, 32u, 64u, 128u}) {
             uint32_t st = 777u + T;
             auto rnd = [&]() { st = st * 1664525u + 1013904223u; return st >> 8; };
@@ -1752,6 +1791,7 @@ int main(int argc, char** argv) {
         }
         if (const char* qt = getenv("BIHABA_INK_QT")) g_qt = (uint32_t)atoi(qt);
         if (const char* qk = getenv("BIHABA_INK_QK")) g_qk = (uint32_t)atoi(qk);
+        if (const char* md = getenv("BIHABA_INK_MOED")) g_moed = atoi(md);
         if (const char* ct = getenv("BIHABA_INK_CUT")) g_cut = (uint32_t)std::max(1, atoi(ct));
         if (const char* sk = getenv("BIHABA_INK_SKIP")) {
             std::string s = sk; size_t a = 0;
