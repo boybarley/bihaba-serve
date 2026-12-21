@@ -159,7 +159,7 @@ struct Visit {
 
 // BIHABA_INK_LAMA=ares,ctl,moe: pakai kernel versi lama untuk bagian itu (mencari kernel yang mengubah angka)
 static std::set<std::string> g_old;
-static uint32_t g_qt = 32;     // BIHABA_INK_QT: largest prefill chunk for qmm8t (0 = off)
+static uint32_t g_qt = 0;      // BIHABA_INK_QT: largest prefill chunk for qmm8t (0 = off; measured slower: 16 tok 375 -> 483 ms)
 static uint32_t g_cut = 4;     // BIHABA_INK_CUT: experts with <= this many tokens use the scalar MoE kernels
 struct Engine {
     id<MTLDevice> dev;
@@ -1211,6 +1211,50 @@ static int argmax(Engine& e) {
     return i[best];
 }
 
+// --uji-qmm: the dense 8-bit products of layer 0 in isolation, per kernel and chunk size T: ms per call and
+// effective weight bandwidth (no data dependence between repeats; random x).
+static void uji_qmm(Engine& e) {
+    Layer& L = e.layers[0];
+    struct Nm { const char* n; Lin* l; } lins[] = {{"q", &L.q}, {"k", &L.k}, {"v", &L.v}, {"r", &L.r}, {"gate", &L.gate}, {"o", &L.o}};
+    uint32_t maxK = 0, maxN = 0; double wbytes = 0;
+    for (auto& x : lins) {
+        maxK = std::max(maxK, x.l->K); maxN = std::max(maxN, x.l->N);
+        wbytes += (double)x.l->N * x.l->K + 4.0 * x.l->N * (x.l->K / 64);
+        fprintf(stderr, "▸ %s: N %u K %u\n", x.n, x.l->N, x.l->K);
+    }
+    fprintf(stderr, "▸ bobot padat per kunjungan %.1f MB, x48 kunjungan %.2f GB\n", wbytes / 1e6, wbytes * 48 / 1e9);
+    id<MTLBuffer> X = fbuf(e, (size_t)128 * maxK), Y = fbuf(e, (size_t)128 * maxN);
+    float* xp = (float*)X.contents;
+    for (size_t i = 0; i < (size_t)128 * maxK; ++i) xp[i] = rbf_host(float((i * 2654435761u) % 1000) / 500.0f - 1.0f);
+    const int REP = 20;
+    const std::set<std::string> keep = g_old; const uint32_t qt = g_qt;
+    for (uint32_t T : {1u, 8u, 16u, 32u, 64u, 128u}) {
+        for (int v = 0; v < 4; ++v) {
+            const char* nm[] = {"qmv8 xT", "qmm8", "qmm8s64", "qmm8t"};
+            if (v == 0 && T > 32) continue;
+            g_old = keep; g_qt = 0;
+            if (v == 1) g_old.insert("qmm");
+            if (v == 3) g_qt = 128;
+            double best = 1e30;
+            for (int r = 0; r < 3; ++r) {
+                id<MTLCommandBuffer> cb = [e.q commandBuffer];
+                Enc E{e, [cb computeCommandEncoder]};
+                for (int k = 0; k < REP; ++k)
+                    for (auto& x : lins) {
+                        if (v == 0) for (uint32_t t = 0; t < T; ++t) E.qmv(*x.l, X, (size_t)t * x.l->K, Y, (size_t)t * x.l->N, true);
+                        else E.qmm(*x.l, X, 0, Y, true, T);
+                    }
+                [E.c endEncoding];
+                [cb commit]; [cb waitUntilCompleted];
+                best = std::min(best, (cb.GPUEndTime - cb.GPUStartTime) * 1000.0 / REP);
+            }
+            fprintf(stderr, "▸ T %3u %-8s %7.3f ms/kunjungan  (x48 = %6.1f ms)  %6.1f GB/s bobot\n", T, nm[v], best,
+                    best * 48, wbytes / (best / 1000.0) / 1e9);
+        }
+    }
+    g_old = keep; g_qt = qt;
+}
+
 // --uji-vattn: ViT attention kernels on random data against a double-precision CPU reference (no model needed)
 static void uji_vattn(Engine& e) {
     {
@@ -1590,6 +1634,7 @@ int main(int argc, char** argv) {
         std::string dump_vision;           // --dump-vision OUT: ViT internals of the first image (debug)
         bool only_vision = false;          // --hanya-vision: encode the images (with --panas: twice) and stop
         bool uji = false;                  // --uji-vattn: attention kernel test on random data, then stop
+        bool uji_q = false;                // --uji-qmm: dense product kernels of layer 0 per chunk size, then stop
         bool daemon = false;               // --daemon: NDJSON protocol of bihaba-serve on stdin/stdout
         Engine e;
         for (int i = 2; i < argc; ++i) {
@@ -1612,12 +1657,13 @@ int main(int argc, char** argv) {
             else if (a == "--dump-vision") dump_vision = next();
             else if (a == "--hanya-vision") only_vision = true;
             else if (a == "--uji-vattn") uji = true;
+            else if (a == "--uji-qmm") uji_q = true;
             else if (a == "--daemon") daemon = true;
             else if (a == "--rep-penalty" || a == "--spec" || a == "--prefill-chunk" || a == "--top-k" || a == "--state" ||
                      a == "--card" || a == "--merge") next();   // flags of the server's other engines: not used here
             else die("argumen tidak dikenal: " + a);
         }
-        if (ids.empty() && !only_vision && !uji && !daemon) die("tidak ada token masukan (--ids)");
+        if (ids.empty() && !only_vision && !uji && !uji_q && !daemon) die("tidak ada token masukan (--ids)");
         if (const char* dv = getenv("BIHABA_INK_DUMP_VISIT")) e.dump_visit = atoi(dv);
         if (const char* ol = getenv("BIHABA_INK_LAMA")) {
             std::string s = ol; size_t a = 0;
@@ -1682,6 +1728,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "▸ dimuat dalam %.1f s; %zu kunjungan lapis\n",
                 std::chrono::duration<double>(t1 - t0).count(), e.visits.size());
         if (daemon) return run_daemon(e, dir);
+        if (uji_q) { uji_qmm(e); return 0; }
         if (only_vision) {
             if (!e.vision || gambar.empty()) die("--hanya-vision butuh --gambar dan model dengan vision_tower");
             const uint32_t P = e.patch * e.merge;
