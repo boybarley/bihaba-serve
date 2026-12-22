@@ -2,6 +2,8 @@
 """Inkling 2 lewat jalur server (EngineDaemon + engine --daemon) dibanding acuan mlx-vlm.
 
   python3 scripts/cek_inkling_server.py ~/models/Inkling-2-Mini-MLX-4bit
+  python3 scripts/cek_inkling_server.py ~/models/Inkling-2-Mini-kisi-4bit.kisi4 Inkling-2-Mini-MLX-4bit
+      (file KISI 4.4: tokenizer dan template dari berkas tertanam; acuan = folder MLX asalnya)
 
 1. Template: prompt dari chat template model (via tokenizer server, effort 0.9) harus SAMA PERSIS dengan input_ids
    acuan mlx-vlm (prompt chat dan prompt vision; di vision placeholder gambar diekspansi engine).
@@ -23,7 +25,7 @@ from bihaba_serve.detector import detect_model  # noqa: E402
 
 def main() -> int:
     model = Path(sys.argv[1]).expanduser()
-    acuan = Path.home() / "bihaba-acuan" / "inkling" / model.name
+    acuan = Path.home() / "bihaba-acuan" / "inkling" / (sys.argv[2] if len(sys.argv) > 2 else model.name)
     a = json.loads((acuan / "acuan.json").read_text())["prompt"]["chat"]
     v = json.loads((acuan / "vision.json").read_text())
     info = detect_model(model)

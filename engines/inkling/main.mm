@@ -1791,6 +1791,61 @@ static void daemon_request(Engine& e, NSDictionary* q) {
     emit_json(d);
 }
 
+// Single-file KISI: when the file's folder has no tokenizer.json, the files embedded in the .kisi4 (tokenizer, chat
+// template, configs; checked against their SHA-256 by the reader, C02/C03) are written once to
+// ~/.cache/bihaba-serve/kisi/<key>/ and that folder becomes model_dir, so the server needs nothing next to the file.
+// Same scheme as engines/bihaba: <key> = SHA-256 over embedded names and digests; folder 0700, files 0600, written to
+// a temporary folder and renamed, so a crash never leaves a half folder.
+static std::string kisi_files_dir(const std::string& path, std::string& why) {
+    const size_t sl = path.rfind('/');
+    const std::string folder = sl == std::string::npos ? "." : path.substr(0, sl);
+    struct stat st{};
+    if (::stat((folder + "/tokenizer.json").c_str(), &st) == 0) return folder;           // the folder wins
+    const auto& fs = g_kisi->embedded_files();
+    bool has_tok = false;
+    for (const auto& f : fs) if (f.name == "tokenizer.json") has_tok = true;
+    if (!has_tok) { why = "berkas tidak menanam tokenizer.json"; return ""; }
+    kisi::Sha256 h;
+    for (const auto& f : fs) {
+        if (f.name.empty() || f.name.find('/') != std::string::npos || f.name[0] == '.') { why = "nama berkas tertanam tidak aman: " + f.name; return ""; }
+        h.update(reinterpret_cast<const uint8_t*>(f.name.data()), f.name.size());
+        h.update(f.sha256, 32);
+    }
+    uint8_t d[32]; h.final(d);
+    static const char* hx = "0123456789abcdef";
+    std::string key; for (int i = 0; i < 16; ++i) { key += hx[d[i] >> 4]; key += hx[d[i] & 15]; }
+    const char* home = getenv("HOME");
+    if (!home || !*home) { why = "HOME tidak ada"; return ""; }
+    std::string root = std::string(home) + "/.cache";
+    mkdir(root.c_str(), 0700);
+    root += "/bihaba-serve"; mkdir(root.c_str(), 0700);
+    root += "/kisi"; mkdir(root.c_str(), 0700);
+    const std::string dir = root + "/" + key;
+    if (::stat((dir + "/tokenizer.json").c_str(), &st) == 0) return dir;                // already extracted
+    char tmpl[1024]; snprintf(tmpl, sizeof tmpl, "%s/.tmp-%s-XXXXXX", root.c_str(), key.c_str());
+    if (!mkdtemp(tmpl)) { why = "tidak bisa membuat folder sementara di " + root; return ""; }
+    const std::string tmp = tmpl;
+    for (const auto& f : fs) {
+        const std::string fp = tmp + "/" + f.name;
+        const int fd = ::open(fp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) { why = "gagal menulis " + fp; return ""; }
+        const uint8_t* src = g_kisi->file_data(f);
+        uint64_t done = 0;
+        while (done < f.bytes) {
+            const ssize_t w = ::write(fd, src + done, size_t(std::min<uint64_t>(f.bytes - done, 1u << 20)));
+            if (w <= 0) { ::close(fd); why = "gagal menulis " + fp; return ""; }
+            done += uint64_t(w);
+        }
+        ::close(fd);
+    }
+    if (::rename(tmp.c_str(), dir.c_str()) != 0) {     // another process won the race: use its folder, drop ours
+        for (const auto& f : fs) ::unlink((tmp + "/" + f.name).c_str());
+        ::rmdir(tmp.c_str());
+        if (::stat((dir + "/tokenizer.json").c_str(), &st) != 0) { why = "gagal memindah " + tmp; return ""; }
+    }
+    return dir;
+}
+
 static int run_daemon(Engine& e, const std::string& dir) {
     signal(SIGUSR1, on_cancel);
     if (const char* sv = getenv("BIHABA_INK_SESI")) g_sess.on = strcmp(sv, "0") != 0;
@@ -1800,7 +1855,13 @@ static int run_daemon(Engine& e, const std::string& dir) {
         forward(e, w[7], 8, false);
         for (auto& v : e.visits) for (auto& st : v.st) memset(st.contents, 0, st.length);
     }
-    emit_json(@{@"ready": @YES, @"arch": @"inkling2_loop", @"model_dir": [NSString stringWithUTF8String:dir.c_str()],
+    std::string mdir = dir;
+    if (g_kisi) {
+        std::string why;
+        mdir = kisi_files_dir(dir, why);
+        if (mdir.empty()) die("KISI: tokenizer dan template tidak bisa disiapkan: " + why);
+    }
+    emit_json(@{@"ready": @YES, @"arch": @"inkling2_loop", @"model_dir": [NSString stringWithUTF8String:mdir.c_str()],
                 @"max_seq": @(e.max_seq), @"vision": @(e.vision), @"cancel": @YES});
     std::string line;
     while (std::getline(std::cin, line)) {

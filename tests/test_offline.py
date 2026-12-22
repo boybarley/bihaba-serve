@@ -2153,6 +2153,34 @@ class TestKisiDetect(unittest.TestCase):
             self.assertNotIn("rusak", scan_models_dir(d))
 
 
+class TestKisiFamily4Detect(unittest.TestCase):
+    """KISI 4.4 profile family 4 (.kisi4, minor 4) → engine inkling, template jinja; visual.* → vision. The detector
+    reads only header, profile family and tensor names (the engine validates the file)."""
+
+    @staticmethod
+    def _blob(minor, family, names):
+        import struct as st
+        h = bytearray(16384)
+        h[:8] = b"KISI0004"
+        st.pack_into("<4I", h, 8, 4, minor, 24, 2304)
+        st.pack_into("<2I", h, 24, 24, 128)
+        tens = b"".join(n.encode().ljust(160, b"\0") for n in names)
+        st.pack_into("<QQ", h, 120, 16384, len(tens))                  # section 0: tensors
+        st.pack_into("<QQ", h, 120 + 16 * 6, 16384 + len(tens), 512)   # section 6: profile
+        return bytes(h) + tens + st.pack("<2I", family, 2) + bytes(504)
+
+    def test_family4(self):
+        from bihaba_serve.detector import detect_model, scan_models_dir
+        with tempfile.TemporaryDirectory() as d:
+            for nm, minor, fam, names in (("ink", 4, 4, ["emb", "visual.proj_in.weight"]), ("ink_teks", 4, 4, ["emb"]),
+                                          ("lama", 3, 4, ["emb"]), ("qwen", 4, 1, ["emb"])):
+                (Path(d) / (nm + ".kisi4")).write_bytes(self._blob(minor, fam, names))
+            got = {k: (v.engine, v.template, v.vision) for k, v in scan_models_dir(d).items()}
+            self.assertEqual(got, {"ink": ("inkling", "jinja", True), "ink_teks": ("inkling", "jinja", False),
+                                   "lama": ("kisi", "qwen35", False), "qwen": ("kisi", "qwen35", False)})
+            self.assertEqual(detect_model(Path(d) / "ink.kisi4").model_type, "inkling2_loop")
+
+
 class TestVoiceRegression(unittest.TestCase):
     """cek_suara.py: WER & resample benar; uji_semua punya baris suara (dilewati bila model STT/TTS tidak ada)."""
 

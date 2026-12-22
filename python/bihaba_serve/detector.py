@@ -40,7 +40,8 @@ def _modular_base(p: Path) -> Path | None:
 
 
 def _detect_kisi(p: Path) -> ModelInfo:
-    """KISI0004 file (spec 4.2) → engine Bihaba. Only the 16 KiB header is read here; the engine validates every
+    """KISI0004 file (spec 4.2) → engine Bihaba; profile family 4 (KISI 4.4) → engine Inkling. Only the header,
+    the profile's first bytes and the tensor names are read here; the engine validates every
     rule before use and reports a valid-but-unsupported file itself. Tokenizer and chat template come from the
     file's folder, as for the engine (model_dir)."""
     import struct
@@ -49,8 +50,45 @@ def _detect_kisi(p: Path) -> ModelInfo:
     if len(h) < 64 or h[:8] != b"KISI0004":
         raise ValueError(f"{p.name}: not a KISI0004 file")
     n_layers, dim, heads, num_experts = struct.unpack_from("<4I", h, 16)
+    if _kisi_family(p) == 4:      # KISI 4.4 family 4 (inkling2_loop) → engine bihaba-inkling, template from the file
+        return ModelInfo(name=p.stem, path=p, model_type="inkling2_loop", engine="inkling", template="jinja",
+                         is_moe=True, num_layers=int(n_layers), hidden_size=int(dim), vision=_kisi_has(p, "visual."))
     return ModelInfo(name=p.stem, path=p, model_type="qwen3_5", engine="kisi", template="qwen35",
                      is_moe=num_experts > 0, num_layers=int(n_layers), hidden_size=int(dim))
+
+
+def _kisi_sections(p: Path) -> tuple[int, list]:
+    """(format_minor, [(offset, bytes)] × 16) from the 16 KiB header; the engine validates the file itself."""
+    import struct
+    with open(p, "rb") as f:
+        h = f.read(16384)
+    if len(h) < 16384 or h[:8] != b"KISI0004":
+        return -1, []
+    return struct.unpack_from("<I", h, 12)[0], [struct.unpack_from("<QQ", h, 120 + 16 * i) for i in range(16)]
+
+
+def _kisi_family(p: Path) -> int:
+    """Profile family of a minor 4+ file (section 6), or 0. Family 4 exists only from minor 4 (KISI 4.4)."""
+    import struct
+    minor, sec = _kisi_sections(p)
+    if minor < 4 or not sec or sec[6][1] < 8:
+        return 0
+    with open(p, "rb") as f:
+        f.seek(sec[6][0])
+        b = f.read(4)
+    return struct.unpack("<I", b)[0] if len(b) == 4 else 0
+
+
+def _kisi_has(p: Path, prefix: str) -> bool:
+    """A tensor whose name starts with prefix (tensor section: 160-byte entries, name in the first 96 bytes)."""
+    _, sec = _kisi_sections(p)
+    if not sec or sec[0][1] > (64 << 20):
+        return False
+    with open(p, "rb") as f:
+        f.seek(sec[0][0])
+        b = f.read(sec[0][1])
+    pre = prefix.encode()
+    return any(b[i:i + len(pre)] == pre for i in range(0, len(b) - 159, 160))
 
 
 def kisi_files(folder: Path) -> list[Path]:
