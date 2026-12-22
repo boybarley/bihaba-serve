@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // KISI0004 reader for bihaba-serve engines: format_minor 0, 1 (spec KISI-FORMAT 4.1) and 2 (spec 4.2, as implemented
 // by the bihaba-creator reference reader ref/kisi_ref.py: QPACK, tensor digests and root hash, Ed25519 signature,
-// shards, embedded files, self-test).
+// shards, embedded files, self-test), 3 (spec 4.3) and, with set_reader_minor(4), 4 (spec 4.4 draft 2: QPACK nvfp4 /
+// mxfp4 / mxfp8 and affine 1-bit, layer kind 7, profile family 4 inkling2_loop; rules Q01, Q03, Q05, L02, L05, R02,
+// R06, H07). The default reader stays 4.3 until 4.4 is final.
 //
 // Header-only, C++17, no dependencies beyond POSIX mmap. The whole file is mapped read-only; tensors are
 // returned as pointers into the mapping (zero copy), so the payload can be handed to Metal with
@@ -29,7 +31,8 @@
 namespace kisi {
 
 constexpr uint64_t ALIGN = 16384, TENSOR_ALIGN = 64;
-constexpr uint32_t MINOR_MAX = 3;   // spec 4.3.1 (final, 17 Dec 2026; same rules as 4.3.0): minors 0 … 3; set_reader_minor(2) reads exactly as a 4.2 reader
+constexpr uint32_t MINOR_MAX = 4;       // set_reader_minor(4): spec 4.4 draft 2 (minors 0 … 4)
+constexpr uint32_t MINOR_DEFAULT = 3;   // spec 4.3.1 (final, 17 Dec 2026): minors 0 … 3; set_reader_minor(2) reads exactly as a 4.2 reader
 constexpr uint32_t NONE32 = 0xFFFFFFFFu;
 
 enum DType : uint32_t { F32 = 0, F16 = 1, BF16 = 2, Q8_0 = 3, Q4_0_QS = 4, Q4_0_SC = 5, I32 = 6, U8 = 7, QPACK = 8 };
@@ -38,9 +41,23 @@ inline const char* dtype_name(uint32_t d) {
     return d < 9 ? n[d] : "?";
 }
 inline bool qbits_ok(uint32_t b) { return b == 2 || b == 3 || b == 4 || b == 5 || b == 6 || b == 8; }
+// 4.4 §2: QPACK qmode 1 affine (qbits 1 from minor 4), 2 nvfp4 (E2M1 codes, group 16, E4M3 scale, optional F32 global
+// scale), 3 mxfp4 (E2M1, group 32, E8M0), 4 mxfp8 (E4M3 codes, group 32, E8M0)
+inline const char* qmode_name(uint32_t m) { static const char* n[] = {"?", "affine", "nvfp4", "mxfp4", "mxfp8"}; return m < 5 ? n[m] : "?"; }
+inline double e4m3fn(uint8_t b) {                       // bias 7, no infinity, S.1111.111 NaN
+    if ((b & 0x7F) == 0x7F) return std::nan("");
+    const double s = (b & 0x80) ? -1.0 : 1.0;
+    const int e = (b >> 3) & 15, m = b & 7;
+    return s * (e == 0 ? std::ldexp(m / 8.0, -6) : std::ldexp(1.0 + m / 8.0, e - 7));
+}
+inline double e8m0(uint8_t b) { return b == 0xFF ? std::nan("") : std::ldexp(1.0, int(b) - 127); }
+inline double e2m1(uint32_t q) {
+    static const double t[16] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0};
+    return t[q & 15];
+}
 inline const char* layer_kind_name(uint32_t k) {
-    static const char* n[] = {"?", "kisi3", "delta", "attention", "eq_moe", "qdelta", "qattn"};
-    return k < 7 ? n[k] : "?";
+    static const char* n[] = {"?", "kisi3", "delta", "attention", "eq_moe", "qdelta", "qattn", "inkling"};
+    return k < 8 ? n[k] : "?";
 }
 inline const char* role_name(uint32_t r) {
     static const char* n[] = {"?", "bos", "eos", "pad", "unk", "image_begin", "image_end", "audio_begin", "audio_end",
@@ -75,8 +92,9 @@ struct Tensor {
     uint64_t offset = 0, bytes = 0;
     int32_t layer = -1;
     uint32_t shard = 0;                  // 0 = main file, k = shard k (minor 2)
-    uint32_t qbits = 0, qgroup = 0;      // QPACK
-    int32_t scales = -1, biases = -1;    // QPACK companions (index into tensors_list())
+    uint32_t qmode = 0, qbits = 0, qgroup = 0;   // QPACK (qmode 1 affine, 2 nvfp4, 3 mxfp4, 4 mxfp8)
+    int32_t scales = -1, biases = -1;    // QPACK companions (index into tensors_list()); affine only for biases
+    int32_t gscale = -1;                 // nvfp4: F32 global scale per 2-D matrix (4.4 §2.3), or -1
     bool has_sha = false; uint8_t sha256[32] = {0};
     const uint8_t* data = nullptr;       // into the mapping (main file or shard)
     uint64_t numel() const { uint64_t n = 1; for (uint32_t i = 0; i < ndim; ++i) n *= shape[i]; return n; }
@@ -97,6 +115,15 @@ struct Profile3 {
              heads_per_ngram, ix_heads, ix_kv_heads, ix_head_dim, ix_budget, ix_compress;
     uint64_t ngram_vocab_base; uint32_t output_gate, pad1; uint8_t ple_layers[32]; uint32_t mrope[3];
 };
+// 4.4 §3: profile family 4 (inkling2_loop), 128-byte extension at offset 128.
+struct Profile4 {
+    uint32_t num_experts, top_k, shared_experts, window; uint8_t local_layers[32];
+    uint32_t loop_start, loop_end, loop_passes, loop_gate_rank, d_rel, rel_extent, attn_res_block, attn_res_norm,
+             vocab_unpadded, log_n_floor, flags;
+    float final_softcap, gate_softcap, up_softcap, route_scale, log_alpha, qk_clip, rel_clip;
+    uint32_t pad2, pad3;
+    bool local(uint32_t i) const { return i < 256 && ((local_layers[i / 8] >> (i % 8)) & 1); }
+};
 struct EmbeddedFile { std::string name; uint64_t offset, bytes; uint8_t sha256[32]; };
 struct Profile {
     bool present = false, known = false;
@@ -105,6 +132,7 @@ struct Profile {
              angle_f32, has_tokenizer, max_context, bos_id, eos_id, attn_plain, pad0;
     double eps, eps_l2, rope_theta;
     Profile3 x3{};
+    Profile4 x4{};
     // version 2 (spec 4.3 §3): one 112-byte block at 120 (families 1, 2) or 256 (family 3)
     uint32_t rope_type = 0, rope_orig_ctx = 0, mrope_section[3] = {0, 0, 0}, mrope_interleaved = 0, n_eos = 0, eos_ids[8] = {0},
              top_k = 0, mtp_layers = 0, mtp_dedicated_emb = 0, rope_flags = 0;
@@ -125,7 +153,7 @@ public:
     // engine runs finish() on a thread while it builds GPU buffers and joins before it reports ready). Every other
     // rule, including all bounding rules, is checked by open() as usual.
     uint32_t reader_minor() const { return reader_minor_; }
-    void set_reader_minor(uint32_t m) { reader_minor_ = m < MINOR_MAX ? m : MINOR_MAX; }   // 2 = a 4.2 reader, 3 = 4.3
+    void set_reader_minor(uint32_t m) { reader_minor_ = m < MINOR_MAX ? m : MINOR_MAX; }   // 2 = 4.2, 3 = 4.3, 4 = 4.4 draft
     bool open(const std::string& path, bool defer_heavy = false) {
         close();
         path_ = path;
@@ -141,7 +169,7 @@ public:
         if (m == MAP_FAILED) return fail("X00", "mmap failed");
         base_ = static_cast<const uint8_t*>(m);
         return header() && shards() && tensor_ext() && tensors() && layers() && tokenizer() && special() && provenance() &&
-               modality() && profile() && files() && selftest() && root() && signature();
+               modality() && profile() && check44() && files() && selftest() && root() && signature();
     }
     bool finish() {
         if (!defer_) return true;
@@ -185,7 +213,7 @@ public:
         // 4.3 §5 (A2): config.json only for a profile of family 1, 2 or 3 with version 1. No profile, or another
         // family (opaque to this reader), adds nothing.
         const bool known_family = prof_.family == 1 || prof_.family == 2 || (prof_.family == 3 && minor_ >= 2);
-        if (prof_.present && known_family && prof_.version == 1) {
+        if (prof_.present && known_family && prof_.version == 1) {   // family 4 is version 2 only: never config.json
             if (const EmbeddedFile* cf = file("config.json")) {
                 uint8_t d[32]; sha256(base_ + cf->offset, cf->bytes, d);
                 h.update("config.json\0", 12); h.update(d, 32);
@@ -204,7 +232,9 @@ public:
             const uint16_t qg = uint16_t(t->dtype == QPACK ? t->qgroup : 0);
             const int32_t ly = t->layer;
             const uint8_t nd = uint8_t(t->ndim);
-            h.update(&qb, 1); h.update(&qg, 2); h.update(&ly, 4); h.update(&nd, 1);
+            h.update(&qb, 1); h.update(&qg, 2); h.update(&ly, 4);
+            if (t->dtype == QPACK && t->qmode != 1) { const uint8_t qm = uint8_t(t->qmode); h.update(&qm, 1); }   // 4.4 §5
+            h.update(&nd, 1);
             for (uint32_t k = 0; k < t->ndim; ++k) { const uint64_t dm = t->shape[k]; h.update(&dm, 8); }
             uint8_t ts256[32];
             if (hash_alg_ == 1 && t->has_sha) std::memcpy(ts256, t->sha256, 32);
@@ -234,7 +264,8 @@ public:
         JVal card; bool card_ok = false;
         if (!prov_.empty()) { JParser jp(reinterpret_cast<const uint8_t*>(prov_.data()), prov_.size()); card_ok = jp.parse(card) && card.t == JVal::OBJ; }
         const JVal* sobj = card_ok ? card.get("state") : nullptr;
-        const bool fam = prof_.present && (prof_.family == 1 || prof_.family == 2 || (prof_.family == 3 && minor_ >= 2));
+        const bool fam = prof_.present && (prof_.family == 1 || prof_.family == 2 || (prof_.family == 3 && minor_ >= 2) ||
+                                           (prof_.family == 4 && minor_ >= 4));   // kind 7 layers carry no state: S01
         for (const auto& kv : by) out.emplace_back(kv.first, state_rule(kv.first, kv.second, fam, sobj, vrh));
         return out;
     }
@@ -305,6 +336,7 @@ public:
             return true;
         }
         case QPACK: {                                                      // spec 5.6: fl32(fl32(s × q) + b), no FMA
+            if (t.qmode >= 2) return values_fp(t, out);
             if (t.scales < 0 || t.biases < 0) return false;
             std::vector<float> sc, bi;
             if (!values(tensors_[t.scales], sc) || !values(tensors_[t.biases], bi)) return false;
@@ -326,6 +358,28 @@ public:
         }
         }
         return false;
+    }
+    // 4.4 §2.3 / §2.4: fl32(code × scale) (exact in double, one rounding), then fl32(that × G[matrix]) for nvfp4
+    bool values_fp(const Tensor& t, std::vector<float>& out) const {
+        if (t.scales < 0) return false;
+        const uint64_t n = t.numel(), cols = t.cols(), rows = n / cols, rb = cols * t.qbits / 8, gpr = cols / t.qgroup;
+        const uint8_t* p = t.data;
+        const uint8_t* sb = tensors_[t.scales].data;
+        double tab[256];
+        for (int i = 0; i < 256; ++i) tab[i] = t.qmode == 2 ? e4m3fn(uint8_t(i)) : e8m0(uint8_t(i));
+        const float* g = t.gscale >= 0 ? reinterpret_cast<const float*>(tensors_[t.gscale].data) : nullptr;
+        const uint64_t per = g ? rows / (tensors_[t.gscale].bytes / 4) : 1;   // rows of one 2-D matrix
+        for (uint64_t r = 0; r < rows; ++r) {
+            const uint8_t* row = p + r * rb;
+            float gr = 0; if (g) std::memcpy(&gr, g + r / per, 4);
+            for (uint64_t j = 0; j < cols; ++j) {
+                const double k = t.qbits == 4 ? e2m1((row[j / 2] >> (4 * (j & 1))) & 15) : e4m3fn(row[j]);
+                float v = float(k * tab[sb[r * gpr + j / t.qgroup]]);
+                if (g) v = float(double(v) * double(gr));
+                out[r * cols + j] = v;
+            }
+        }
+        return true;
     }
     uint64_t value_digest(const Tensor& t) const {
         std::vector<float> v;
@@ -376,9 +430,9 @@ private:
             std::memcpy(root_, d + 384, 32); std::memcpy(sig_, d + 424, 64);
             if (!compat_read_) {                                         // compat read: flags, pad, bytes 492… belong to the newer minor
                 bool z = hflags == 0 && spad == 0;
-                // minor 0-2: compat_minor (488) is 0; minor 3 read natively (4.3 §2): compat_minor 0 or 2, then zeros
+                // minor 0-2: compat_minor (488) is 0; minor 3+ read natively (4.3 §2): compat_minor 0 or 2 … minor − 1, then zeros
                 const uint64_t from = minor_ >= 3 ? 492 : 488;
-                if (minor_ >= 3) z = z && (compat_minor_ == 0 || compat_minor_ == 2);
+                if (minor_ >= 3) z = z && (compat_minor_ == 0 || (compat_minor_ >= 2 && compat_minor_ < minor_));
                 for (uint64_t i = from; z && i < ALIGN; ++i) z = d[i] == 0;
                 if (!need(z, "H07", "header reserved bytes not zero (compat_minor must be 0 in a minor 0-2 file, 0 or 2 in minor 3)")) return false;
             }
@@ -490,7 +544,7 @@ private:
         case U8: return n;
         case Q8_0: return cols % 32 ? 0 : n / 32 * 34;
         case Q4_0_QS: return cols % 32 ? 0 : n / 2;
-        case QPACK: return (!qbits_ok(qbits) || (cols * qbits) % 32) ? 0 : n * qbits / 8;
+        case QPACK: return ((!qbits_ok(qbits) && qbits != 1) || (cols * qbits) % 32) ? 0 : n * qbits / 8;   // qbits 1: 4.4
         }
         return 0;
     }
@@ -518,12 +572,19 @@ private:
             Ext x{0, 0, 0, 0, NONE32, NONE32, {0}};
             if (!ext_.empty()) x = ext_[i];
             if (t.dtype == QPACK) {
-                if (!need(x.qmode == 1 && qbits_ok(x.qbits) && (x.qgroup == 32 || x.qgroup == 64 || x.qgroup == 128), "Q01",
-                          "tensor " + t.name + ": QPACK needs qmode 1, qbits 2/3/4/5/6/8, qgroup 32/64/128")) return false;
+                if (x.qmode == 1) {
+                    if (!need((qbits_ok(x.qbits) || (x.qbits == 1 && minor_ >= 4)) && (x.qgroup == 32 || x.qgroup == 64 || x.qgroup == 128), "Q01",
+                              "tensor " + t.name + ": affine QPACK needs qbits 2/3/4/5/6/8 (1 from minor 4), qgroup 32/64/128")) return false;
+                } else {
+                    const bool fx = (x.qmode == 2 && x.qbits == 4 && x.qgroup == 16) || (x.qmode == 3 && x.qbits == 4 && x.qgroup == 32) ||
+                                    (x.qmode == 4 && x.qbits == 8 && x.qgroup == 32);
+                    if (!need(minor_ >= 4 && fx, "Q01", "tensor " + t.name + ": QPACK qmode " + std::to_string(x.qmode) +
+                              " (minor 4: 2 nvfp4 4/16, 3 mxfp4 4/32, 4 mxfp8 8/32)")) return false;
+                }
                 const uint64_t want = nbytes(t.dtype, t.shape, t.ndim, x.qbits);
                 if (!need(t.cols() % x.qgroup == 0 && want != 0 && want == t.bytes, "Q02",
                           "tensor " + t.name + ": cols, bits, group and bytes inconsistent")) return false;
-                t.qbits = x.qbits; t.qgroup = x.qgroup;
+                t.qmode = x.qmode; t.qbits = x.qbits; t.qgroup = x.qgroup;
             } else {
                 if (!need(x.qmode == 0 && x.qbits == 0 && x.qgroup == 0 && x.scales == NONE32 && x.biases == NONE32, "Q04",
                           "tensor " + t.name + ": quantisation fields set on a non-QPACK tensor")) return false;
@@ -550,6 +611,28 @@ private:
             Tensor& t = tensors_[i];
             if (t.dtype != QPACK) continue;
             const uint32_t isc = qidx_[i].first, ibi = qidx_[i].second;
+            if (t.qmode != 1) {                                              // 4.4: U8 scale bytes, no biases (Q03, Q05)
+                uint64_t want[4] = {0, 0, 0, 0};
+                for (uint32_t k = 0; k < t.ndim; ++k) want[k] = t.shape[k];
+                want[t.ndim - 1] = t.cols() / t.qgroup;
+                if (!need(isc < n_tensors_ && isc != i, "Q03", "tensor " + t.name + ": scales index invalid")) return false;
+                const Tensor& c = tensors_[isc];
+                bool ok = c.dtype == U8 && c.ndim == t.ndim;
+                for (uint32_t k = 0; ok && k < t.ndim; ++k) ok = c.shape[k] == want[k];
+                if (!need(ok, "Q03", "tensor " + t.name + ": scales must be U8 of the group shape")) return false;
+                t.scales = int32_t(isc);
+                if (t.qmode == 2 && ibi != NONE32) {
+                    if (!need(ibi < n_tensors_ && ibi != i && ibi != isc, "Q05", "tensor " + t.name + ": global scale index invalid")) return false;
+                    const Tensor& gc = tensors_[ibi];
+                    const uint32_t gd = t.ndim > 2 ? t.ndim - 2 : 1;           // shape[:-2], or [1] for a 2-D matrix
+                    ok = gc.dtype == F32 && gc.ndim == gd;
+                    for (uint32_t k = 0; ok && k < gd; ++k) ok = gc.shape[k] == (t.ndim > 2 ? t.shape[k] : 1);
+                    if (!need(ok, "Q05", "tensor " + t.name + ": global scale must be F32 of shape[:-2] (or [1])")) return false;
+                    t.gscale = int32_t(ibi);
+                } else if (!need(ibi == NONE32, "Q03", "tensor " + t.name + ": biases must be 0xFFFFFFFF for qmode " +
+                                 std::to_string(t.qmode))) return false;
+                continue;
+            }
             if (!need(isc != ibi, "Q03", "tensor " + t.name + ": scales and biases must be two tensors")) return false;
             uint64_t want[4] = {0, 0, 0, 0};
             for (uint32_t k = 0; k < t.ndim; ++k) want[k] = t.shape[k];
@@ -636,7 +719,7 @@ private:
     bool layers() {
         const uint64_t o = sec_[1][0], n = sec_[1][1];
         if (!need(n == uint64_t(n_layers_) * 48, "L01", "layer section size != n_layers * 48")) return false;
-        const uint32_t kmax = minor_ == 0 ? 4 : 6;
+        const uint32_t kmax = minor_ == 0 ? 4 : minor_ >= 4 ? 7 : 6;   // 4.4: kind 7 inkling (only with family 4, L05)
         for (uint32_t i = 0; i < n_layers_; ++i) {
             const uint8_t* e = base_ + o + 48ull * i;
             Layer L{rd<uint32_t>(e), rd<uint32_t>(e + 4), rd<uint32_t>(e + 8), rd<uint32_t>(e + 12), rd<uint32_t>(e + 16),
@@ -936,15 +1019,17 @@ private:
         if (!need(n >= 8, "R01", "profile section too small")) return false;
         const uint8_t* p = base_ + o;
         prof_.present = true; prof_.family = rd<uint32_t>(p); prof_.version = rd<uint32_t>(p + 4); prof_.bytes = n;
-        const bool f3 = minor_ >= 2 && prof_.family == 3;
-        if (!(minor_ >= 1 && (prof_.family == 1 || prof_.family == 2 || f3))) return true;   // unknown family: opaque, valid
-        const bool v2 = prof_.version == 2;                                  // 4.3 §3: version 2 only in minor 3
-        if (!need(n == (f3 ? 512u : 256u) && (prof_.version == 1 || (v2 && minor_ >= 3)), "R02",
+        const bool f3 = minor_ >= 2 && prof_.family == 3, f4 = minor_ >= 4 && prof_.family == 4;
+        if (!(minor_ >= 1 && (prof_.family == 1 || prof_.family == 2 || f3 || f4))) return true;   // unknown family: opaque, valid
+        const bool v2 = prof_.version == 2;                                  // 4.3 §3: version 2 only in minor 3; 4.4: family 4 version 2 only
+        if (!need(n == (f3 || f4 ? 512u : 256u) && (f4 ? v2 : (prof_.version == 1 || (v2 && minor_ >= 3))), "R02",
                   "profile family has the wrong size or version")) return false;
-        const uint64_t blk = f3 ? 256 : 120;                                // version 2 common block
+        const uint64_t blk = f3 || f4 ? 256 : 120;                           // version 2 common block
         // 4.3 §1 (R02): a version 2 profile never with compat_minor 2 (a 4.2 reader would open it and get RoPE / EOS wrong)
         if (!need(!v2 || compat_minor_ != 2, "R02", "profile version 2 requires compat_minor 0")) return false;
-        if (f3) {
+        if (f4) {                                                            // used: 0-120, 128-256, 256-368
+            if (!need(all_zero(p + 120, 8) && all_zero(p + blk + 112, 512 - blk - 112), "R02", "profile reserved bytes not zero")) return false;
+        } else if (f3) {
             bool z = all_zero(p + 120, 8) && all_zero(p + 252, 4);
             z = z && (v2 ? all_zero(p + blk + 112, 512 - blk - 112) : all_zero(p + 256, 256));
             if (!need(z, "R02", "profile reserved bytes not zero")) return false;
@@ -962,6 +1047,8 @@ private:
         if (!need(P.tie <= 1 && P.norm_plus_one <= 1 && P.angle_f32 <= 1 && P.has_tokenizer <= 1 && P.attn_plain <= 1, "R03",
                   "profile flags must be 0 or 1")) return false;
         if (!need(tok_.present == bool(P.has_tokenizer), "R03", "has_tokenizer does not match section")) return false;
+        if (f4) return profile4(p + 128) && profile_v2(p + blk) &&
+                       need(P.mtp_layers == 0, "R06", "family 4: mtp_layers must be 0 in 4.4");
         if (!f3) return !v2 || profile_v2(p + blk);
         const uint8_t* e = p + 128;
         Profile3& X = P.x3;
@@ -978,6 +1065,61 @@ private:
                     X.norm_topk <= 1 && X.output_gate <= 1 && X.pad1 == 0 && !high &&
                     (X.ix_heads == 0 || (X.ix_compress >= 1 && X.ix_head_dim >= 1)), "R04", "family 3 MoE/extension fields invalid") &&
                (!v2 || profile_v2(p + blk));
+    }
+
+    // ---- 4.4 §3: profile family 4 (inkling2_loop), rule R06 ----
+    bool profile4(const uint8_t* e) {
+        Profile& P = prof_;
+        Profile4& X = P.x4;
+        X.num_experts = rd<uint32_t>(e); X.top_k = rd<uint32_t>(e + 4); X.shared_experts = rd<uint32_t>(e + 8); X.window = rd<uint32_t>(e + 12);
+        std::memcpy(X.local_layers, e + 16, 32);
+        uint32_t* u[] = {&X.loop_start, &X.loop_end, &X.loop_passes, &X.loop_gate_rank, &X.d_rel, &X.rel_extent, &X.attn_res_block,
+                         &X.attn_res_norm, &X.vocab_unpadded, &X.log_n_floor, &X.flags};
+        for (int i = 0; i < 11; ++i) *u[i] = rd<uint32_t>(e + 48 + 4 * i);
+        float* f[] = {&X.final_softcap, &X.gate_softcap, &X.up_softcap, &X.route_scale, &X.log_alpha, &X.qk_clip, &X.rel_clip};
+        for (int i = 0; i < 7; ++i) *f[i] = rd<float>(e + 92 + 4 * i);
+        X.pad2 = rd<uint32_t>(e + 120); X.pad3 = rd<uint32_t>(e + 124);
+        if (!need(P.rot_dim == 0 && P.nk == 0 && P.nv == 0 && P.dk == 0 && P.dv == 0 && P.tie == 0 && P.norm_plus_one == 0 &&
+                  P.angle_f32 == 0 && P.attn_plain == 0 && P.rope_theta == 0 && P.eps_l2 == 0 && P.ffn >= 1,
+                  "R06", "family 4: rot_dim, nk, nv, dk, dv, tie, norm_plus_one, angle_f32, attn_plain, rope_theta, eps_l2 must be 0, ffn >= 1"))
+            return false;
+        if (!need(X.num_experts == num_experts_ && X.top_k == top_k_ && X.top_k >= 1 && X.top_k <= X.num_experts && X.shared_experts == 0,
+                  "R06", "family 4: experts / top_k / shared_experts invalid")) return false;
+        if (!need(X.loop_start < X.loop_end && X.loop_end <= n_layers_ && X.loop_passes >= 1 && (X.loop_passes == 1 || X.loop_gate_rank >= 1),
+                  "R06", "family 4: loop fields invalid")) return false;
+        bool high = false, any = false;
+        for (uint32_t b = 0; b < 256; ++b) { const bool on = X.local(b); any = any || on; high = high || (on && b >= n_layers_); }
+        if (!need(!high && (!any || X.window >= 1), "R06", "family 4: local_layers / window invalid")) return false;
+        for (uint32_t i = 0; i < layers_.size(); ++i)
+            if (!need(layers_[i].window == (X.local(i) ? X.window : 0), "R06", "family 4: layer " + std::to_string(i) + " window")) return false;
+        if (!need(X.d_rel >= 1 && X.rel_extent >= 1 && X.attn_res_block >= 1 && X.attn_res_norm <= 1 && X.vocab_unpadded >= 1 &&
+                  X.vocab_unpadded <= vocab_ && (X.flags & ~3u) == 0 && X.pad2 == 0 && X.pad3 == 0, "R06",
+                  "family 4: d_rel, rel_extent, attn_res, vocab_unpadded, flags or pads invalid")) return false;
+        bool fin = true;
+        for (float* v : f) fin = fin && std::isfinite(*v) && *v > 0.0f;
+        return need(fin, "R06", "family 4: f32 fields must be finite and > 0");
+    }
+
+    // ---- 4.4: global scales finite and > 0 (Q05), kind 7 exactly with family 4 (L05), compat_minor 0 when a minor 4
+    // addition is used (H07) ----
+    bool check44() {
+        bool uses = false;
+        for (const Tensor& t : tensors_) {
+            if (t.dtype == QPACK && (t.qmode != 1 || t.qbits == 1)) uses = true;
+            if (t.gscale < 0) continue;
+            const Tensor& g = tensors_[t.gscale];
+            for (uint64_t i = 0; i < g.bytes / 4; ++i) {
+                const float v = rd<float>(g.data + 4 * i);
+                if (!need(std::isfinite(v) && v > 0.0f, "Q05", "tensor " + t.name + ": global scales must be finite and > 0")) return false;
+            }
+        }
+        bool k7 = false, all7 = !layers_.empty();
+        for (const Layer& l : layers_) { k7 = k7 || l.kind == 7; all7 = all7 && l.kind == 7; }
+        const bool fam4 = prof_.present && prof_.known && prof_.family == 4;
+        if (!need(k7 == fam4 && (!fam4 || all7), "L05", "layer kind 7 exactly with profile family 4, and then for every layer")) return false;
+        if (minor_ >= 4 && !compat_read_ && (uses || fam4 || k7))
+            return need(compat_minor_ == 0, "H07", "a file that uses a minor 4 addition must have compat_minor 0");
+        return true;
     }
 
     // ---- profile version 2 (spec 4.3 §3), rule R05 ----
@@ -1237,7 +1379,7 @@ private:
     Tokenizer tok_;
     Profile prof_;
     std::string prov_, err_, path_;
-    uint32_t hash_alg_ = 0, sig_alg_ = 0, format_minor_ = 0, compat_minor_ = 0, reader_minor_ = MINOR_MAX;
+    uint32_t hash_alg_ = 0, sig_alg_ = 0, format_minor_ = 0, compat_minor_ = 0, reader_minor_ = MINOR_DEFAULT;
     bool compat_read_ = false;
     uint8_t root_[32] = {0}, sig_[64] = {0}, set_id_[16] = {0}, pubkey_[32] = {0};
     bool signing_ = false, has_selftest_ = false, defer_ = false, deferred_h11_ = false;

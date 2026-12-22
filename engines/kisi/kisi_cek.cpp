@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // kisi_cek: check / dump a KISI0004 file with the bihaba-serve reader (engines/kisi/kisi_reader.h).
-//   kisi_cek check FILE   → exit 0 when valid (spec 4.2, minors 0–2), else 1 with "RULE: message" on stderr
+//   kisi_cek check FILE   → exit 0 when valid (spec 4.3, minors 0–3; --spek 4.2 / 4.4), else 1 with "RULE: message" on stderr
 //   kisi_cek verify FILE  → check, then hash every tensor's bytes against its SHA-256 (rule D03)
 //   kisi_cek dump FILE    → the conformance kit's Level-2 JSON (shapes, dtypes, layers, value digests)
 #include "kisi_reader.h"
@@ -37,11 +37,12 @@ static std::string hex(const uint8_t* p, size_t n) { std::string o; char b[3]; f
 static bool zero(const uint8_t* p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i]) return false; return true; }
 
 int main(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "usage: kisi_cek check|verify|dump FILE [--spek 4.2|4.3]\n"); return 2; }
+    if (argc < 3) { std::fprintf(stderr, "usage: kisi_cek check|verify|dump FILE [--spek 4.2|4.3|4.4]\n"); return 2; }
     kisi::File f;
-    bool spek42 = false;                                       // default: a 4.3 reader (minors 0 … 3)
-    for (int i = 3; i + 1 < argc; ++i) if (std::string(argv[i]) == "--spek") spek42 = std::string(argv[i + 1]) == "4.2";
-    if (spek42) f.set_reader_minor(2);
+    std::string spek = "4.3";                                  // default: a 4.3 reader (minors 0 … 3); 4.4 = draft 2
+    for (int i = 3; i + 1 < argc; ++i) if (std::string(argv[i]) == "--spek") spek = argv[i + 1];
+    if (spek != "4.2" && spek != "4.3" && spek != "4.4") { std::fprintf(stderr, "--spek must be 4.2, 4.3 or 4.4\n"); return 2; }
+    f.set_reader_minor(spek == "4.2" ? 2 : spek == "4.3" ? 3 : 4);
     if (!f.open(argv[2])) { std::fprintf(stderr, "%s\n", f.error().c_str()); return 1; }
     if (std::string(argv[1]) == "check") {
         std::printf("ok: KISI0004 minor %u, %zu tensors\n", f.minor(), f.tensors_list().size());
@@ -99,7 +100,7 @@ int main(int argc, char** argv) {
         static const char* pk[] = {"version", "n_layers", "dim", "ffn", "vocab", "heads", "kv_heads", "head_dim", "rot_dim", "nk", "nv",
                                    "dk", "dv", "conv_k", "tie", "norm_plus_one", "angle_f32", "has_tokenizer", "max_context",
                                    "bos_id", "eos_id", "attn_plain", "pad0"};
-        o += "{" + q("family") + ":" + q(P.family == 1 ? "qwen35" : P.family == 2 ? "qwen3" : "qwen_moe_hybrid");
+        o += "{" + q("family") + ":" + q(P.family == 1 ? "qwen35" : P.family == 2 ? "qwen3" : P.family == 3 ? "qwen_moe_hybrid" : "inkling2_loop");
         for (int i = 0; i < 23; ++i) o += "," + q(pk[i]) + ":" + std::to_string(u[i]);
         o += "," + q("eps") + ":" + num(P.eps) + "," + q("eps_l2") + ":" + num(P.eps_l2) + "," + q("rope_theta") + ":" + num(P.rope_theta);
         if (P.family == 3) {
@@ -115,6 +116,23 @@ int main(int argc, char** argv) {
             bool first = true;
             for (uint32_t b = 0; b < f.n_layers(); ++b)
                 if ((X.ple_layers[b / 8] >> (b % 8)) & 1) { o += (first ? "" : ",") + std::to_string(b); first = false; }
+            o += "]";
+        }
+        if (P.family == 4) {                                    // 4.4 §3, key names as in kit 5
+            const kisi::Profile4& X = P.x4;
+            const uint32_t v4[] = {X.num_experts, X.top_k, X.shared_experts, X.window, X.loop_start, X.loop_end, X.loop_passes,
+                                   X.loop_gate_rank, X.d_rel, X.rel_extent, X.attn_res_block, X.attn_res_norm, X.vocab_unpadded,
+                                   X.log_n_floor, X.flags & 1, (X.flags >> 1) & 1};
+            static const char* k4[] = {"num_experts", "top_k", "shared_experts", "window", "loop_start", "loop_end", "loop_passes",
+                                       "loop_gate_rank", "d_rel", "rel_extent", "attn_res_block", "attn_res_norm", "vocab_unpadded",
+                                       "log_n_floor", "use_gate_bias", "value_norm_no_gamma"};
+            for (int i = 0; i < 16; ++i) o += "," + q(k4[i]) + ":" + std::to_string(v4[i]);
+            const float f4[] = {X.final_softcap, X.gate_softcap, X.up_softcap, X.route_scale, X.log_alpha, X.qk_clip, X.rel_clip};
+            static const char* kf[] = {"final_softcap", "gate_softcap", "up_softcap", "route_scale", "log_alpha", "qk_clip", "rel_clip"};
+            for (int i = 0; i < 7; ++i) o += "," + q(kf[i]) + ":" + num(double(f4[i]));
+            o += "," + q("local_layers") + ":[";
+            bool first = true;
+            for (uint32_t b = 0; b < f.n_layers(); ++b) if (X.local(b)) { o += (first ? "" : ",") + std::to_string(b); first = false; }
             o += "]";
         }
         if (P.version >= 2) {                                   // 4.3 §3, key names as in the kit MANIFEST (Level 2)
@@ -151,10 +169,14 @@ int main(int argc, char** argv) {
         if (f.minor() >= 2) {
             o += "," + q("shard") + ":" + std::to_string(x.shard) + "," + q("sha256") + ":" +
                  (zero(x.sha256, 32) ? std::string("null") : q(hex(x.sha256, 32).c_str()));
-            if (x.dtype == kisi::QPACK)
-                o += "," + q("quant") + ":{" + q("mode") + ":" + q("affine") + "," + q("bits") + ":" + std::to_string(x.qbits) + "," +
+            if (x.dtype == kisi::QPACK) {
+                o += "," + q("quant") + ":{" + q("mode") + ":" + q(kisi::qmode_name(x.qmode)) + "," + q("bits") + ":" + std::to_string(x.qbits) + "," +
                      q("group") + ":" + std::to_string(x.qgroup) + "," + q("scales") + ":" + esc(f.tensors_list()[x.scales].name) + "," +
-                     q("biases") + ":" + esc(f.tensors_list()[x.biases].name) + "}";
+                     q("biases") + ":" + (x.biases >= 0 ? esc(f.tensors_list()[x.biases].name) : std::string("null"));
+                if (x.qmode == 2)
+                    o += "," + q("global_scale") + ":" + (x.gscale >= 0 ? esc(f.tensors_list()[x.gscale].name) : std::string("null"));
+                o += "}";
+            }
         }
         o += "}";
     }

@@ -31,6 +31,8 @@
 #include <iostream>
 #include <random>
 #include <algorithm>
+#include <cctype>
+#include "../kisi/kisi_reader.h"   // KISI 4.4 (draft 2) family 4: the model as one .kisi4 file
 
 // ------------------------------------------------------------------------------------------------ parameter structs
 struct QmvP { uint32_t N, K, round_out; float mul; };
@@ -92,7 +94,78 @@ static NSDictionary* read_json(const std::string& path) {
     return j;
 }
 
+// ------------------------------------------------------------------------------------------------ KISI (4.4 family 4)
+// MODEL may be a .kisi4 file written by mlx_ke_kisi.py 0.5 (KISI 4.4 draft 2, profile family 4 inkling2_loop). The
+// tensors are the MLX checkpoint's bytes, so the engine sees exactly the same weights: names go back to the MLX names
+// (4.4 section 3.4 in reverse), QPACK tensors get their packed U32 shape back, config.json comes from the file.
+static kisi::File* g_kisi = nullptr;
+static bool is_kisi(const std::string& p) { return p.size() > 6 && p.compare(p.size() - 6, 6, ".kisi4") == 0; }
+
+static NSDictionary* model_json(const std::string& dir, const std::string& name) {
+    if (!g_kisi) return read_json(dir + "/" + name);
+    const kisi::EmbeddedFile* f = g_kisi->file(name);
+    if (!f) die("KISI: " + name + " tidak tertanam di " + dir);
+    NSData* d = [NSData dataWithBytes:g_kisi->file_data(*f) length:f->bytes];
+    id j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![j isKindOfClass:[NSDictionary class]]) die("KISI: JSON tidak sah: " + name);
+    return j;
+}
+
+static void open_kisi(const std::string& path) {
+    g_kisi = new kisi::File();
+    g_kisi->set_reader_minor(4);                       // 4.4 draft 2: minors 0 … 4
+    if (!g_kisi->open(path)) die("KISI ditolak: " + g_kisi->error());
+    const kisi::Profile& P = g_kisi->prof();
+    if (!(P.present && P.known && P.family == 4)) die("KISI: bukan profil keluarga 4 (inkling2_loop); tidak didukung engine ini");
+}
+
+// KISI name -> the engine's name (MLX name without "language_model."): 4.4 section 3.4 in reverse
+static std::string kisi_to_mlx(const std::string& k) {
+    static const std::map<std::string, std::string> top = {
+        {"emb", "model.embed_tokens"}, {"kepala", "lm_head"}, {"norm_akhir", "model.norm"}, {"embed_norm", "model.embed_norm"},
+        {"final_input.query", "model.final_input.query"}, {"message_queries", "model.message_queries"}};
+    auto it = top.find(k);
+    if (it != top.end()) return it->second;
+    if (k.rfind("visual.", 0) == 0) return "vision_tower." + k.substr(7);
+    if (k.size() > 1 && k[0] == 'L' && isdigit((unsigned char)k[1])) {
+        const size_t dot = k.find('.');
+        if (dot != std::string::npos) return "model.layers." + k.substr(1, dot - 1) + k.substr(dot);
+    }
+    die("KISI: nama tensor tidak dikenal " + k);
+    return "";
+}
+
+static void load_weights_kisi(id<MTLDevice> dev, Weights& W) {
+    const auto& ts = g_kisi->tensors_list();
+    std::vector<int> role(ts.size(), 0), owner(ts.size(), -1);   // role 1 scales, 2 biases, 3 weight_scale_2 of QPACK tensor owner
+    for (size_t j = 0; j < ts.size(); ++j) if (ts[j].dtype == kisi::QPACK) {
+        const int c[3] = {ts[j].scales, ts[j].biases, ts[j].gscale};
+        for (int r = 0; r < 3; ++r) if (c[r] >= 0) { role[c[r]] = r + 1; owner[c[r]] = (int)j; }
+    }
+    auto strip_w = [](std::string s) { return s.size() > 7 && s.compare(s.size() - 7, 7, ".weight") == 0 ? s.substr(0, s.size() - 7) : s; };
+    size_t total = 0;
+    for (size_t i = 0; i < ts.size(); ++i) {
+        const kisi::Tensor& t = ts[i];
+        Tensor T;
+        T.dtype = t.dtype == kisi::QPACK ? "U32" : kisi::dtype_name(t.dtype);
+        for (uint32_t k = 0; k < t.ndim; ++k) T.shape.push_back((int64_t)t.shape[k]);
+        if (t.dtype == kisi::QPACK) T.shape.back() = (int64_t)(t.cols() * t.qbits / 32);   // packed words, as in MLX
+        T.buf = [dev newBufferWithBytes:t.data length:std::max<uint64_t>(t.bytes, 4) options:MTLResourceStorageModeShared];
+        total += t.bytes;
+        if (role[i]) {
+            static const char* suf[] = {"", ".scales", ".biases", ".weight_scale_2"};
+            W.t[strip_w(kisi_to_mlx(ts[owner[i]].name)) + suf[role[i]]] = T;
+        } else {
+            const std::string m = kisi_to_mlx(t.name);
+            W.t[m] = T;
+            if (m.rfind("vision_tower.", 0) != 0) W.t[m + ".weight"] = T;   // 3.4: one trailing .weight was removed
+        }
+    }
+    fprintf(stderr, "▸ KISI minor %u keluarga 4: %zu tensor (teks + vision), %.2f GB\n", g_kisi->format_minor(), ts.size(), total / 1e9);
+}
+
 static void load_weights(id<MTLDevice> dev, const std::string& dir, Weights& W) {
+    if (g_kisi) { load_weights_kisi(dev, W); return; }
     NSDictionary* idx = read_json(dir + "/model.safetensors.index.json")[@"weight_map"];
     std::set<std::string> files;
     for (NSString* k in idx) files.insert([idx[k] UTF8String]);
@@ -230,7 +303,8 @@ static Expert expert(Engine& e, const std::string& p) {
 }
 
 static void init(Engine& e, const std::string& dir) {
-    NSDictionary* cfg = read_json(dir + "/config.json");
+    if (is_kisi(dir) && !g_kisi) open_kisi(dir);
+    NSDictionary* cfg = model_json(dir, "config.json");
     NSDictionary* tc = cfg[@"text_config"];
     e.D = [tc[@"hidden_size"] unsignedIntValue];
     e.V = [tc[@"vocab_size"] unsignedIntValue];
