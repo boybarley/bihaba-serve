@@ -32,6 +32,9 @@
 #include <random>
 #include <algorithm>
 #include <cctype>
+#include <thread>
+#include <pthread.h>
+#include <mach/mach.h>
 #include "../kisi/kisi_reader.h"   // KISI 4.4 (draft 2) family 4: the model as one .kisi4 file
 
 // ------------------------------------------------------------------------------------------------ parameter structs
@@ -142,6 +145,12 @@ static void load_weights_kisi(id<MTLDevice> dev, Weights& W) {
         const int c[3] = {ts[j].scales, ts[j].biases, ts[j].gscale};
         for (int r = 0; r < 3; ++r) if (c[r] >= 0) { role[c[r]] = r + 1; owner[c[r]] = (int)j; }
     }
+    // Zero-copy (4.4 section 6, writer recommendation): a tensor that starts on a page of the mapping becomes its own
+    // Metal buffer over the file's pages (newBufferWithBytesNoCopy, length rounded up to the page; the mapping covers
+    // it). Smaller or unaligned tensors are copied as before. BIHABA_INK_NOCOPY=0 copies everything (comparison).
+    const size_t pg = size_t(getpagesize());
+    const bool nocopy = !getenv("BIHABA_INK_NOCOPY") || strcmp(getenv("BIHABA_INK_NOCOPY"), "0") != 0;
+    size_t mapped = 0;
     auto strip_w = [](std::string s) { return s.size() > 7 && s.compare(s.size() - 7, 7, ".weight") == 0 ? s.substr(0, s.size() - 7) : s; };
     size_t total = 0;
     for (size_t i = 0; i < ts.size(); ++i) {
@@ -150,7 +159,13 @@ static void load_weights_kisi(id<MTLDevice> dev, Weights& W) {
         T.dtype = t.dtype == kisi::QPACK ? "U32" : kisi::dtype_name(t.dtype);
         for (uint32_t k = 0; k < t.ndim; ++k) T.shape.push_back((int64_t)t.shape[k]);
         if (t.dtype == kisi::QPACK) T.shape.back() = (int64_t)(t.cols() * t.qbits / 32);   // packed words, as in MLX
-        T.buf = [dev newBufferWithBytes:t.data length:std::max<uint64_t>(t.bytes, 4) options:MTLResourceStorageModeShared];
+        T.buf = nil;
+        if (nocopy && t.bytes >= pg && (uintptr_t)t.data % pg == 0) {
+            T.buf = [dev newBufferWithBytesNoCopy:(void*)t.data length:(t.bytes + pg - 1) / pg * pg
+                                          options:MTLResourceStorageModeShared deallocator:nil];
+            if (T.buf) mapped += t.bytes;
+        }
+        if (!T.buf) T.buf = [dev newBufferWithBytes:t.data length:std::max<uint64_t>(t.bytes, 4) options:MTLResourceStorageModeShared];
         total += t.bytes;
         if (role[i]) {
             static const char* suf[] = {"", ".scales", ".biases", ".weight_scale_2"};
@@ -161,7 +176,8 @@ static void load_weights_kisi(id<MTLDevice> dev, Weights& W) {
             if (m.rfind("vision_tower.", 0) != 0) W.t[m + ".weight"] = T;   // 3.4: one trailing .weight was removed
         }
     }
-    fprintf(stderr, "▸ KISI minor %u keluarga 4: %zu tensor (teks + vision), %.2f GB\n", g_kisi->format_minor(), ts.size(), total / 1e9);
+    fprintf(stderr, "▸ KISI minor %u keluarga 4: %zu tensor (teks + vision), %.2f GB; %.2f GB dipetakan tanpa salin\n",
+            g_kisi->format_minor(), ts.size(), total / 1e9, mapped / 1e9);
 }
 
 static void load_weights(id<MTLDevice> dev, const std::string& dir, Weights& W) {
@@ -1863,6 +1879,21 @@ static int run_daemon(Engine& e, const std::string& dir) {
     }
     emit_json(@{@"ready": @YES, @"arch": @"inkling2_loop", @"model_dir": [NSString stringWithUTF8String:mdir.c_str()],
                 @"max_seq": @(e.max_seq), @"vision": @(e.vision), @"cancel": @YES});
+    // KISI without copy: pages not yet in RAM are read from the SSD on first use (an expert when first routed). After
+    // "ready" one low-QoS thread touches every page once, as engines/bihaba does. BIHABA_PREFETCH=0 turns it off.
+    if (g_kisi && (!getenv("BIHABA_PREFETCH") || strcmp(getenv("BIHABA_PREFETCH"), "0") != 0)) {
+        const uint8_t* base = g_kisi->base(); const size_t n = (size_t)g_kisi->size();
+        std::thread([base, n] {
+            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+            const auto t0 = std::chrono::steady_clock::now();
+            const size_t pg = size_t(getpagesize());
+            volatile uint8_t sink = 0;
+            for (size_t o = 0; o < n; o += pg) sink ^= base[o];
+            (void)sink;
+            fprintf(stderr, "▸ prefetch: %.1f GB bobot di RAM (%.1f s)\n", n / 1e9,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }).detach();
+    }
     std::string line;
     while (std::getline(std::cin, line)) {
         @autoreleasepool {
@@ -1992,6 +2023,11 @@ int main(int argc, char** argv) {
         auto t1 = std::chrono::steady_clock::now();
         fprintf(stderr, "▸ dimuat dalam %.1f s; %zu kunjungan lapis\n",
                 std::chrono::duration<double>(t1 - t0).count(), e.visits.size());
+        {   // phys_footprint = memory this process owns (file pages mapped without copy are not counted)
+            task_vm_info_data_t vi{}; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+            if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &cnt) == KERN_SUCCESS)
+                fprintf(stderr, "▸ memori proses (phys_footprint): %.2f GB\n", vi.phys_footprint / 1e9);
+        }
         if (daemon) return run_daemon(e, dir);
         if (uji_q) { uji_qmm(e); return 0; }
         if (uji_m) { uji_moe(e); return 0; }
