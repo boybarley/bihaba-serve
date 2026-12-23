@@ -99,6 +99,8 @@ def main() -> None:
                        help="Text-to-speech untuk /v1/audio/speech: 'system' (suara macOS) atau folder model")
     p_srv.add_argument("--tts-python", default=None,
                        help="Python pekerja untuk adapter TTS ONNX (default ~/tts-env/bin/python)")
+    p_srv.add_argument("--image-model", default=None,
+                       help="Folder Mage-Flow-Turbo untuk /v1/images/generations; dimuat saat dipakai pertama")
     p_srv.add_argument("--idle-unload-min", type=float, default=15.0,
                        help="Lepas model opsional (STT) setelah sekian menit tanpa permintaan (0 = tidak pernah)")
     p_srv.add_argument("--mem-budget-gb", type=float, default=0.0,
@@ -327,6 +329,7 @@ def main() -> None:
         )
         pool.asr_max_seq = args.asr_max_seq
         pool.tts_python = args.tts_python
+        pool.image_spec = args.image_model
         pool.idle_unload_s = max(0.0, args.idle_unload_min) * 60
         pool.gate.max_queue = max(0, args.queue_max)
         pool.gate.timeout_s = max(0.0, args.queue_timeout)

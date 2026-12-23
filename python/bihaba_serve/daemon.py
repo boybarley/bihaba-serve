@@ -1269,6 +1269,35 @@ class ModelPool:
                 self.tts.last_used = time.time()
             return self.tts
 
+    def get_image(self):
+        """MagePipeline untuk --image-model (Mage-Flow-Turbo); dibuat saat dipakai pertama. None bila tidak dikonfigurasi."""
+        spec = getattr(self, "image_spec", None)
+        if not spec:
+            return None
+        if not hasattr(self, "image_lock"):
+            self.image_lock = threading.Lock()
+        with self.image_lock:
+            if getattr(self, "image", None) is None:
+                from .mage import MagePipeline
+                print(f"▸ Memuat image generation {spec} ...", flush=True)
+                self.image = MagePipeline(spec)
+                print(f"▸ Image generation siap dalam {self.image.load_s:.1f} s", flush=True)
+            self.image.last_used = time.time()
+            return self.image
+
+    def unload_image(self) -> bool:
+        lock = getattr(self, "image_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            svc, self.image = getattr(self, "image", None), None
+        if svc is None:
+            return False
+        with svc.lock:
+            svc.close()
+        print(f"▸ Image generation {svc.name} dilepas", flush=True)
+        return True
+
     def unload_tts(self) -> bool:
         with self.tts_lock:
             if self.tts is None:
@@ -1312,6 +1341,11 @@ class ModelPool:
                         "family": t.backend.family if t else None, "optional": True,
                         "idle_s": round(time.time() - t.last_used, 1) if t else None,
                         "idle_unload_s": self.idle_unload_s or None})
+        if getattr(self, "image_spec", None):
+            im = getattr(self, "image", None)
+            out.append({"slot": "image", "loaded": im is not None, "model": Path(self.image_spec).expanduser().name,
+                        "optional": True, "idle_s": round(time.time() - im.last_used, 1) if im else None,
+                        "idle_unload_s": self.idle_unload_s or None})
         return out
 
     def start_idle_monitor(self, interval: float = 30.0) -> None:
@@ -1322,6 +1356,10 @@ class ModelPool:
                 if (t is not None and self.idle_unload_s and time.time() - t.last_used > self.idle_unload_s
                         and not t.lock.locked()):
                     self.unload_tts()
+                im = getattr(self, "image", None)
+                if (im is not None and self.idle_unload_s and time.time() - im.last_used > self.idle_unload_s
+                        and not im.lock.locked()):
+                    self.unload_image()
                 svc = self.asr
                 if svc is None or not self.idle_unload_s:
                     continue

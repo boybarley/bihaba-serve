@@ -122,6 +122,8 @@ class MagePipeline:
         self.tok = Tokenizer.from_file(str(te_dir / "tokenizer.json"))
         self.work = tempfile.mkdtemp(prefix="bihaba_mage_")          # 0700
         self.lock = threading.Lock()
+        self.name = self.model_dir.name
+        self.last_used = time.time()
         t0 = time.perf_counter()
         box = {}
         th = threading.Thread(target=lambda: box.update(
@@ -167,14 +169,22 @@ class MagePipeline:
 
     def generate(self, prompt: str, out: str, seed: int = 42, width: int = 1024, height: int = 1024,
                  steps: int = 4) -> dict:
-        out = os.path.abspath(os.path.expanduser(out))
+        return self.generate_n(prompt, [out], [seed], width, height, steps)
+
+    def generate_n(self, prompt: str, outs: list[str], seeds: list[int], width: int = 1024, height: int = 1024,
+                   steps: int = 4) -> dict:
+        """One gate verdict and one text encoding for the prompt, then one image per (out, seed)."""
+        outs = [os.path.abspath(os.path.expanduser(o)) for o in outs]
         with self.lock:
+            self.last_used = time.time()
             t0 = time.perf_counter()
             v = self.screen(prompt)
             t1 = time.perf_counter()
-            res = {"blocked": v["violates"], "gate_s": t1 - t0, "out": out, "width": width, "height": height}
+            res = {"blocked": v["violates"], "gate_s": t1 - t0, "out": outs[0], "outs": outs,
+                   "width": width, "height": height}
             if v["violates"]:
-                white_png(out, width, height)
+                for o in outs:
+                    white_png(o, width, height)
                 res["total_s"] = time.perf_counter() - t0
                 res["_verdict"] = v          # for server logs only; never shown to the user
                 return res
@@ -191,13 +201,17 @@ class MagePipeline:
                 f.write(data)
             T = len(ids) - TE_DROP
             t2 = time.perf_counter()
-            r = self.mage.ask({"txt": tp, "tokens": T, "seed": int(seed) & 0xFFFFFFFF, "width": width,
-                               "height": height, "steps": steps, "shift": self.shift, "out": out},
-                              lambda j: j.get("done"))
-            if r.get("error"):
-                raise RuntimeError("bihaba-mage: %s" % r["error"])
-            res.update(te_s=t2 - t1, dit_s=r["dit_ms"] / 1000, vae_s=r["vae_ms"] / 1000, tokens=T,
-                       total_s=time.perf_counter() - t0)
+            dit = vae = 0.0
+            for o, sd in zip(outs, seeds):
+                r = self.mage.ask({"txt": tp, "tokens": T, "seed": int(sd) & 0xFFFFFFFF, "width": width,
+                                   "height": height, "steps": steps, "shift": self.shift, "out": o},
+                                  lambda j: j.get("done"))
+                if r.get("error"):
+                    raise RuntimeError("bihaba-mage: %s" % r["error"])
+                dit += r["dit_ms"] / 1000
+                vae += r["vae_ms"] / 1000
+            self.last_used = time.time()
+            res.update(te_s=t2 - t1, dit_s=dit, vae_s=vae, tokens=T, total_s=time.perf_counter() - t0)
             return res
 
     def close(self):

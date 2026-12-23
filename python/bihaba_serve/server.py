@@ -1,6 +1,6 @@
 """
 Zero-Dependency OpenAI-Compatible HTTP Server (Python Stdlib Only).
-Endpoints: /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WebSocket) | /v1/audio/assistant (WebSocket)
+Endpoints: /v1/chat/completions | /v1/images/generations | /v1/audio/transcriptions | /v1/audio/live (WebSocket) | /v1/audio/assistant (WebSocket)
            | /v1/audio/speech (stream) | /v1/audio/voices
            | /v1/services | /v1/models | /v1/cards | /v1/state/bake | /health
 
@@ -497,6 +497,60 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             finally:
                 gen.close()
 
+        def _images(self, req: dict):
+            """OpenAI /v1/images/generations di atas Mage-Flow-Turbo. Gerbang konten wajib (gagal-tertutup); prompt yang
+            ditolak → 400 content_policy_violation tanpa alasan/kategori. Ekstensi: seed, steps. Hanya b64_json."""
+            import base64
+            import secrets
+            img = pool.get_image() if hasattr(pool, "get_image") else None
+            if img is None:
+                self._send_json(400, {"error": {"message": "image generation tidak aktif (jalankan server dengan --image-model)"}})
+                return
+
+            def bad(msg):
+                self._send_json(400, {"error": {"message": msg, "type": "invalid_request_error"}})
+            prompt = req.get("prompt")
+            if not isinstance(prompt, str):
+                return bad("prompt wajib berupa teks")
+            try:
+                w, h = (int(v) for v in str(req.get("size") or "1024x1024").lower().split("x"))
+                n = int(req.get("n") or 1)
+                steps = int(req.get("steps") or 4)
+                seed = int(req["seed"]) if req.get("seed") is not None else secrets.randbits(32)
+            except (ValueError, TypeError):
+                return bad("size harus WxH; n, steps, seed bilangan bulat")
+            if w % 512 or h % 512 or not (512 <= w <= 2048 and 512 <= h <= 2048):
+                return bad("size: kelipatan 512 dari 512 sampai 2048 (mis. 1024x1024)")
+            if not 1 <= n <= 4 or not 1 <= steps <= 50:
+                return bad("n 1..4, steps 1..50")
+            if str(req.get("response_format") or "b64_json") != "b64_json":
+                return bad("response_format: hanya b64_json")
+            outs = [os.path.join(img.work, "out_%d.png" % i) for i in range(n)]
+            seeds = [(seed + i) & 0xFFFFFFFF for i in range(n)]
+            try:
+                r = img.generate_n(prompt, outs, seeds, w, h, steps)
+            except Exception as exc:
+                self._send_json(500, {"error": {"message": f"image generation gagal: {type(exc).__name__}: {exc}"}})
+                return
+            self._mx = {"model": img.name}
+            if r["blocked"]:
+                for o in outs:
+                    try:
+                        os.unlink(o)
+                    except OSError:
+                        pass
+                self._send_json(400, {"error": {"message": "Permintaan ditolak oleh filter konten.",
+                                                "type": "invalid_request_error", "code": "content_policy_violation"}})
+                return
+            data = []
+            for o, sd in zip(outs, seeds):
+                with open(o, "rb") as f:
+                    data.append({"b64_json": base64.b64encode(f.read()).decode(), "seed": sd})
+                os.unlink(o)
+            pool.total_requests += 1
+            self._send_json(200, {"created": int(time.time()), "data": data,
+                                  "timing": {k: round(r[k], 3) for k in ("gate_s", "te_s", "dit_s", "vae_s", "total_s")}})
+
         def _do_POST(self):
             if not self._authorized():
                 return
@@ -537,6 +591,10 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 self._send_cors()
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            if self.path == "/v1/images/generations":
+                self._images(req)
                 return
 
             if self.path == "/v1/services":
@@ -828,7 +886,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
     if len(pool.catalog) > 1:
         print(f"   Catalog: {', '.join(pool.catalog.keys())} (hot-swap enabled)")
     print(f"   UI     : http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}/  ← buka di browser")
-    print(f"   Routes : /v1/chat/completions | /v1/audio/transcriptions | /v1/audio/live (WS) | /v1/audio/assistant (WS) | /v1/audio/speech | /v1/audio/voices | /v1/services | /v1/models | /v1/cards | /v1/state/bake | /v1/state/clear | /health")
+    print(f"   Routes : /v1/chat/completions | /v1/images/generations | /v1/audio/transcriptions | /v1/audio/live (WS) | /v1/audio/assistant (WS) | /v1/audio/speech | /v1/audio/voices | /v1/services | /v1/models | /v1/cards | /v1/state/bake | /v1/state/clear | /health")
     if getattr(pool, "tts_spec", None):
         print(f"   TTS    : {pool.tts_spec} (dimuat saat sintesis pertama)")
     if getattr(pool, 'asr_catalog', {}):

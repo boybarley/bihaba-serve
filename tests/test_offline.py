@@ -2716,6 +2716,88 @@ class TestQueueHTTP(unittest.TestCase):
         self.assertTrue(any(r.get("queue_ms") is not None and r["queue_ms"] > 100 for r in m["recent"]))
 
 
+
+class _FakeImage:
+    name = "Mage-Flow"
+
+    def __init__(self, work):
+        import threading as _t
+        self.work, self.lock, self.calls = work, _t.Lock(), []
+
+    def generate_n(self, prompt, outs, seeds, w, h, steps):
+        from bihaba_serve.mage import white_png
+        self.calls.append((prompt, list(seeds), w, h, steps))
+        for o in outs:
+            white_png(o, 16, 8)
+        blocked = "Pikachu" in prompt
+        return {"blocked": blocked, "gate_s": 0.5, "te_s": 0.1, "dit_s": 9.0, "vae_s": 0.2, "total_s": 9.8,
+                "_verdict": {"categories": ["copyright"]}}
+
+
+class TestImages(unittest.TestCase):
+    """/v1/images/generations: kontrak OpenAI, gerbang tidak membocorkan kategori, validasi ukuran."""
+
+    @classmethod
+    def setUpClass(cls):
+        import socket, time
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); cls.port = s.getsockname()[1]; s.close()
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.pool = _FakePool()
+        cls.img = _FakeImage(cls.tmp.name)
+        cls.pool.get_image = lambda: cls.img
+        out = sys.stdout
+        sys.stdout = io.StringIO()
+        threading.Thread(target=srv.run_server, args=(cls.pool, "127.0.0.1", cls.port), daemon=True).start()
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{cls.port}/health", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.05)
+        sys.stdout = out
+
+    req = TestHTTP.req
+
+    def test_ok_b64_png_and_seeds(self):
+        import base64
+        code, r = self.req("/v1/images/generations", {"prompt": "kucing", "n": 2, "seed": 7}, key=None)
+        self.assertEqual(code, 200)
+        self.assertEqual([d["seed"] for d in r["data"]], [7, 8])
+        self.assertTrue(base64.b64decode(r["data"][0]["b64_json"]).startswith(b"\x89PNG"))
+        self.assertEqual(os.listdir(self.tmp.name), [])          # file sementara dihapus
+
+    def test_blocked_no_reason(self):
+        code, r = self.req("/v1/images/generations", {"prompt": "Pikachu"}, key=None)
+        self.assertEqual(code, 400)
+        self.assertEqual(r["error"]["code"], "content_policy_violation")
+        self.assertNotIn("copyright", json.dumps(r))
+        self.assertEqual(os.listdir(self.tmp.name), [])
+
+    def test_validation(self):
+        for body in ({"prompt": "x", "size": "1000x1000"}, {"prompt": "x", "n": 9}, {"prompt": 3},
+                     {"prompt": "x", "response_format": "url"}):
+            code, _ = self.req("/v1/images/generations", body, key=None)
+            self.assertEqual(code, 400, body)
+
+    def test_mage_helpers(self):
+        from bihaba_serve.mage import extract_json_object, gate_text
+        from bihaba_serve.mage_policy import CONTENT_FILTER_SYSTEM
+        self.assertEqual(extract_json_object('```json\n{"violates": true}\n```'), {"violates": True})
+        with self.assertRaises(ValueError):
+            extract_json_object("tidak ada")
+        t = gate_text("kucing")
+        self.assertTrue(t.endswith("Prompt to classify:\nkucing<|im_end|>\n<|im_start|>assistant\n"))
+        self.assertIn(CONTENT_FILTER_SYSTEM, t)
+
+
+def _test_images_inactive(self):
+    code, r = self.req("/v1/images/generations", {"prompt": "x"})
+    self.assertEqual(code, 400)
+    self.assertIn("--image-model", r["error"]["message"])
+
+
+TestHTTP.test_images_inactive = _test_images_inactive   # server tanpa --image-model
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
