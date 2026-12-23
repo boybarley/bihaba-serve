@@ -158,8 +158,10 @@ std::vector<uint8_t> message_bits(Sha sha) {
 }
 
 // initial latent tokens [H*W][C] (bf16 values as float), from z[C][H][W]
+struct RawNoise { size_t i; double arg, z; };
 template <class Sha>
-std::vector<float> encode_noise(int C, int H, int W, const std::vector<uint32_t>& key, uint32_t seed, Sha sha) {
+std::vector<float> encode_noise(int C, int H, int W, const std::vector<uint32_t>& key, uint32_t seed, Sha sha,
+                                std::vector<RawNoise>* dbg_raw = nullptr) {
     const size_t n = size_t(C) * H * W;
     const std::vector<uint8_t> msg = message_bits(sha);
     Pcg64 g{SeedSeq(key)};
@@ -177,6 +179,7 @@ std::vector<float> encode_noise(int C, int H, int W, const std::vector<uint32_t>
         arg = std::min(std::max(arg, 1e-6), 1.0 - 1e-6);
         const size_t c = i / (size_t(H) * W), yx = i % (size_t(H) * W);
         tok[yx * C + c] = bf16_round(float(ndtri(arg)));
+        if (dbg_raw) dbg_raw->push_back({i, arg, ndtri(arg)});
     }
     return tok;
 }

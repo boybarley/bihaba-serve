@@ -985,12 +985,20 @@ static int uji_gambar(Eng& e, const std::string& model, const std::string& a32, 
     const int Li = sx[0], hw = int(std::lround(std::sqrt(double(Li))));
     const std::vector<uint32_t> key = kunci_gs();
     auto t0 = std::chrono::steady_clock::now();
-    std::vector<float> x = mage::encode_noise(128, hw, hw, key, 42, sha256s);
+    std::vector<mage::RawNoise> raw;
+    std::vector<float> x = mage::encode_noise(128, hw, hw, key, 42, sha256s, &raw);
     const double tn = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const std::vector<float> rx = A.baca("x_0");
     size_t sama = 0;
     for (size_t i = 0; i < x.size(); ++i) sama += x[i] == rx[i];
     printf("== noise ber-watermark (seed 42, %dx%d x 128): %zu / %zu sama (%.3f s)\n", hw, hw, sama, x.size(), tn);
+    for (size_t i = 0, k = 0; i < x.size() && k < 8; ++i)       // the differing entries, for diagnosis
+        if (x[i] != rx[i]) {
+            const size_t tok = i / 128, c = i % 128, flat = c * size_t(hw) * hw + tok;
+            printf("  beda: token %zu kanal %zu (indeks datar %zu): kita %.9g acuan %.9g | arg %.17g z %.17g\n",
+                   tok, c, flat, x[i], rx[i], raw[flat].arg, raw[flat].z);
+            ++k;
+        }
     bool ok = sama == x.size();
     const std::vector<float> sg = mage::sigmas(4);
     bool sgs = true;
