@@ -56,13 +56,12 @@ struct GemmP { uint32_t M, N, K, flags; };
 struct Varian { const char* nama; int bm, bn, threads, swz = 0; };
 
 static int uji_gemm(Eng& e) {
-    const Varian var[] = {{"gemm16_64x64k16", 64, 64, 128},   {"gemm16_64x64k32", 64, 64, 128},
-                          {"gemm16_128x64k16", 128, 64, 256}, {"gemm16_64x128k16", 64, 128, 256},
-                          {"gemm16_128x128k16", 128, 128, 512}, {"gemm16_64x64k16w4", 64, 64, 128},
-                          {"gemm16b_64x64k16_s0", 64, 64, 128, 0}, {"gemm16b_64x64k16_s1", 64, 64, 128, 1},
-                          {"gemm16b_64x64k16_s2", 64, 64, 128, 2}, {"gemm16b_64x64k16_s1p", 64, 64, 128, 1},
-                          {"gemm16b_64x64k32_s1p", 64, 64, 128, 1}, {"gemm16b_64x64k32_s2p", 64, 64, 128, 2},
-                          {"gemm16b_128x64k32_s1p", 128, 64, 256, 1}, {"gemm16b_64x128k32_s1p", 64, 128, 256, 1}};
+    // gemm16 / gemm16b variants measured in mage-gemm1/2 (best: gemm16b_64x64k16_s0, 5.3 TFLOP/s) stay compiled; only
+    // the reference and the new candidates are timed here
+    const Varian var[] = {{"gemm16b_64x64k16_s0", 64, 64, 128, 0},  {"gemm16c_64x64k16_ld1", 64, 64, 128, 0},
+                          {"gemm16c_64x64k16_ld2", 64, 64, 128, 0}, {"gemm16c_64x64k32_ld1", 64, 64, 128, 0},
+                          {"gemm16c_64x64k32_ld2", 64, 64, 128, 0}, {"gemm16c_128x64k32_ld1", 128, 64, 256, 0},
+                          {"gemm16c_64x128k32_ld2", 64, 128, 256, 0}};
     struct Bentuk { const char* nama; int M, N, K; double mlx; };
     const Bentuk bentuk[] = {{"q/k/v/out", 4128, 3072, 3072, 6.72}, {"mlp naik", 4128, 12288, 3072, 6.83},
                              {"mlp turun", 4128, 3072, 12288, 6.49}};

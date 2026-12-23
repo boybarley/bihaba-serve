@@ -193,3 +193,105 @@ GEMM16B(gemm16b_64x64k32_s1p, 64, 64, 32, 2, 2, 1, 1)
 GEMM16B(gemm16b_64x64k32_s2p, 64, 64, 32, 2, 2, 2, 1)
 GEMM16B(gemm16b_128x64k32_s1p, 128, 64, 32, 4, 2, 1, 1)
 GEMM16B(gemm16b_64x128k32_s1p, 64, 128, 32, 2, 4, 1, 1)
+
+// ---- gemm16c: measured so far: branchless loads +9% (5.36 TFLOP/s), swizzle 0, prefetch and BK 32 slower. Next
+// suspect: the hardware-transposed simdgroup_load of the W fragment. LD selects how fragments reach the registers:
+//   0: simdgroup_load, W fragment transposed (as gemm16b)
+//   1: per-lane element loads into thread_elements (MLX steel style): A as half2, W as two halves
+//   2: W tile stored k-major in threadgroup memory while loading, then a plain (untransposed) simdgroup_load
+template <int BK, int LDS, int LDB, int TM, int TN, int LD>
+inline void mma16c(thread simdgroup_matrix<float, 8, 8> (&acc)[TM][TN], threadgroup const half* as,
+                   threadgroup const half* bs, int sm, int sn, int fm, int fn) {
+    for (int kk = 0; kk < BK; kk += 8) {
+        simdgroup_matrix<half, 8, 8> a[TM], b[TN];
+        if (LD == 1) {
+            for (int i = 0; i < TM; ++i)
+                reinterpret_cast<thread half2&>(a[i].thread_elements()) =
+                    *(threadgroup const half2*)(as + (sm + i * 8 + fm) * LDS + kk + fn);
+            for (int j = 0; j < TN; ++j) {
+                threadgroup const half* c = bs + (sn + j * 8 + fn) * LDS + kk + fm;
+                reinterpret_cast<thread half2&>(b[j].thread_elements()) = half2(c[0], c[LDS]);
+            }
+        } else {
+            for (int i = 0; i < TM; ++i) simdgroup_load(a[i], as + (sm + i * 8) * LDS + kk, LDS);
+            if (LD == 2)
+                for (int j = 0; j < TN; ++j) simdgroup_load(b[j], bs + kk * LDB + sn + j * 8, LDB);
+            else
+                for (int j = 0; j < TN; ++j) simdgroup_load(b[j], bs + (sn + j * 8) * LDS + kk, LDS, ulong2(0, 0), true);
+        }
+        for (int i = 0; i < TM; ++i)
+            for (int j = 0; j < TN; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+    }
+}
+
+template <int BM, int BN, int BK, int WM, int WN, int LD>
+inline void gemm16c_impl(device const half* A, device const half* W, device const float* rs, device const float* bias,
+                         device float* C, constant GemmP& p, threadgroup half* As, threadgroup half* Bs,
+                         uint2 tg, uint sg, uint ln, uint tid) {
+    constexpr int LDS = BK + 8, LDB = BN + 8, TM = BM / WM / 8, TN = BN / WN / 8, NT = WM * WN * 32;
+    constexpr int CA = BM * BK / 8 / NT, CB = BN * BK / 8 / NT;
+    static_assert(CA >= 1 && CB >= 1 && (BM * BK / 8) % NT == 0 && (BN * BK / 8) % NT == 0, "tile/threads");
+    const int M = int(p.M), N = int(p.N), K = int(p.K);
+    const int m0 = int(tg.y) * BM, n0 = int(tg.x) * BN;
+    const int sm = int(sg / WN) * (BM / WM), sn = int(sg % WN) * (BN / WN);
+    const int qid = int(ln) / 4, fm = (qid & 4) + ((int(ln) / 2) % 4), fn = (qid & 2) * 2 + (int(ln) % 2) * 2;
+    device const half* pa[CA]; device const half* pb[CB];
+    int oa[CA], ob[CB], rb[CB], kb[CB];
+    for (int u = 0; u < CA; ++u) {
+        const int c = int(tid) + u * NT, r = c / (BK / 8), kc = (c % (BK / 8)) * 8;
+        pa[u] = A + size_t(min(m0 + r, M - 1)) * K + kc; oa[u] = r * LDS + kc;
+    }
+    for (int u = 0; u < CB; ++u) {
+        const int c = int(tid) + u * NT, r = c / (BK / 8), kc = (c % (BK / 8)) * 8;
+        pb[u] = W + size_t(min(n0 + r, N - 1)) * K + kc; ob[u] = r * LDS + kc; rb[u] = r; kb[u] = kc;
+    }
+    simdgroup_matrix<float, 8, 8> acc[TM][TN];
+    for (int i = 0; i < TM; ++i)
+        for (int j = 0; j < TN; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (int s = 0; s < K / BK; ++s) {
+        for (int u = 0; u < CA; ++u) { *(threadgroup uint4*)(As + oa[u]) = *(device const uint4*)pa[u]; pa[u] += BK; }
+        for (int u = 0; u < CB; ++u) {
+            if (LD == 2) {
+                const vec<half, 8> v = *(device const vec<half, 8>*)pb[u];
+                for (int t = 0; t < 8; ++t) Bs[(kb[u] + t) * LDB + rb[u]] = v[t];
+            } else {
+                *(threadgroup uint4*)(Bs + ob[u]) = *(device const uint4*)pb[u];
+            }
+            pb[u] += BK;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mma16c<BK, LDS, LDB, TM, TN, LD>(acc, As, Bs, sm, sn, fm, fn);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int i = 0; i < TM; ++i) {
+        const int gm = m0 + sm + i * 8 + fm;
+        if (gm >= M) continue;
+        const float sc = rs[gm];
+        for (int j = 0; j < TN; ++j) {
+            const int gn = n0 + sn + j * 8 + fn;
+            if (gn >= N) continue;
+            const auto e = acc[i][j].thread_elements();
+            float2 v = float2(e[0], e[1]) * sc;
+            if (p.flags & 1u) v += float2(bias[gn], bias[gn + 1]);
+            *(device float2*)(C + size_t(gm) * N + gn) = v;
+        }
+    }
+}
+
+#define GEMM16C(NAME, BM, BN, BK, WM, WN, LD)                                                                         \
+    kernel void NAME(device const half* A [[buffer(0)]], device const half* W [[buffer(1)]],                          \
+                     device const float* rs [[buffer(2)]], device const float* bias [[buffer(3)]],                    \
+                     device float* C [[buffer(4)]], constant GemmP& p [[buffer(5)]],                                  \
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],           \
+                     uint ln [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {               \
+        threadgroup half As[BM * (BK + 8)];                                                                           \
+        threadgroup half Bs[(LD == 2 ? BK * (BN + 8) : BN * (BK + 8))];                                              \
+        gemm16c_impl<BM, BN, BK, WM, WN, LD>(A, W, rs, bias, C, p, As, Bs, tg, sg, ln, tid);                          \
+    }
+
+GEMM16C(gemm16c_64x64k16_ld1, 64, 64, 16, 2, 2, 1)
+GEMM16C(gemm16c_64x64k16_ld2, 64, 64, 16, 2, 2, 2)
+GEMM16C(gemm16c_64x64k32_ld1, 64, 64, 32, 2, 2, 1)
+GEMM16C(gemm16c_64x64k32_ld2, 64, 64, 32, 2, 2, 2)
+GEMM16C(gemm16c_128x64k32_ld1, 128, 64, 32, 4, 2, 1)
+GEMM16C(gemm16c_64x128k32_ld2, 64, 128, 32, 2, 4, 2)
