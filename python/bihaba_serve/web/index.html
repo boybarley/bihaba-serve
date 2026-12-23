@@ -238,7 +238,7 @@ body.srv .app{grid-template-columns:1fr 320px}
 #imgBtn.on{border-color:var(--amber);color:var(--amber)}
 dialog.studio{border:1px solid var(--line2);border-radius:16px;background:var(--bg);color:var(--ink);padding:0;width:min(1240px,96vw);height:min(860px,92vh);overflow:hidden}
 dialog.studio::backdrop{background:#000c;backdrop-filter:blur(3px)}
-.st-wrap{display:grid;grid-template-columns:330px 1fr;height:100%}
+.st-wrap{display:grid;grid-template-columns:330px 1fr;grid-template-rows:minmax(0,1fr);height:100%}
 .st-ctl{border-right:1px solid var(--line);background:var(--panel);padding:16px;display:flex;flex-direction:column;gap:14px;overflow:auto}
 .st-ctl h2{margin:0;font:600 12px var(--mono);letter-spacing:.18em;color:var(--dim);display:flex;align-items:center;gap:8px}
 .st-ctl h2 i{width:8px;height:8px;border-radius:50%;background:var(--amber);box-shadow:0 0 12px var(--amber)}
@@ -260,9 +260,9 @@ dialog.studio::backdrop{background:#000c;backdrop-filter:blur(3px)}
 .st-go:disabled{filter:grayscale(.6) brightness(.7)}
 .st-go small{display:block;font:500 10px var(--mono);opacity:.7;margin-top:2px}
 .st-note{font:10.5px/1.55 var(--mono);color:var(--mute)}
-.st-stage{display:flex;flex-direction:column;min-width:0;background:radial-gradient(1200px 600px at 60% 30%,#11161f 0,var(--bg) 70%)}
-.st-main{flex:1;display:grid;place-items:center;padding:20px;min-height:0;gap:12px}
-.st-main.multi{grid-template-columns:1fr 1fr}
+.st-stage{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:radial-gradient(1200px 600px at 60% 30%,#11161f 0,var(--bg) 70%)}
+.st-main{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:20px;gap:12px;overflow:auto}
+.st-main.multi{display:grid;grid-template-columns:1fr 1fr;align-content:center}
 .st-frame{position:relative;max-width:100%;max-height:100%;border-radius:12px;overflow:hidden;border:1px solid var(--line2);background:#0b0f15;box-shadow:0 30px 80px #000a}
 .st-frame img{display:block;width:100%;height:100%;object-fit:contain;animation:develop 1.1s cubic-bezier(.2,.7,.2,1)}
 @keyframes develop{from{filter:blur(22px) saturate(0) brightness(1.6);transform:scale(1.03)}to{filter:none;transform:none}}
@@ -285,7 +285,7 @@ dialog.studio::backdrop{background:#000c;backdrop-filter:blur(3px)}
 .st-gal img:hover,.st-gal img.on{opacity:1;border-color:var(--amber)}
 .st-empty{color:var(--mute);font:12px var(--mono);text-align:center;line-height:1.8}
 .st-empty b{display:block;font:300 44px var(--sans);color:var(--line2);letter-spacing:-.02em}
-@media (max-width:860px){.st-wrap{grid-template-columns:1fr;grid-template-rows:auto 1fr}.st-ctl{border-right:0;border-bottom:1px solid var(--line);max-height:46vh}.st-main.multi{grid-template-columns:1fr}}
+@media (max-width:860px){.st-wrap{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}.st-ctl{border-right:0;border-bottom:1px solid var(--line);max-height:46vh}.st-main.multi{grid-template-columns:1fr}}
 @media (prefers-reduced-motion:reduce){.st-frame img,.st-frame.dev::before{animation:none}}
 </style>
 </head>
