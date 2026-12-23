@@ -7,6 +7,8 @@
 //                               the best variant >= 95% of MLX fp16 on the same shapes (6.72 / 6.83 / 6.49 TFLOP/s).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <CommonCrypto/CommonDigest.h>
+#include "noise.h"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -14,6 +16,7 @@
 #include <unistd.h>
 #include <chrono>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -944,6 +947,101 @@ static int uji_vae(Eng& e, const std::string& model, const std::string& acuan) {
     return ok ? 0 : 1;
 }
 
+// Gaussian-Shading key as resolve_gs_key: MAGEFLOW_GS_KEY, else MAGEFLOW_GS_KEY_FILE / ~/.mageflow/gs_key, else
+// 20260720; all digits -> that integer, anything else -> SHA-256 of the text as a big-endian integer
+static void sha256s(const std::string& s, uint8_t* out) { CC_SHA256(s.data(), CC_LONG(s.size()), out); }
+static std::vector<uint32_t> kunci_gs() {
+    auto dari = [](std::string v) -> std::vector<uint32_t> {
+        while (!v.empty() && isspace((unsigned char)v.back())) v.pop_back();
+        while (!v.empty() && isspace((unsigned char)v.front())) v.erase(v.begin());
+        std::string d = v;
+        if (!d.empty() && d[0] == '-') d = d.substr(1);
+        if (!d.empty() && d.find_first_not_of("0123456789") == std::string::npos && d.size() <= 19)
+            return mage::key_words_from_u64(std::stoull(d));
+        uint8_t h[32]; sha256s(v, h);
+        return mage::key_words_from_be_bytes(h, 32);
+    };
+    if (const char* e = getenv("MAGEFLOW_GS_KEY"); e && *e) return dari(e);
+    std::string kf = getenv("MAGEFLOW_GS_KEY_FILE") ? getenv("MAGEFLOW_GS_KEY_FILE") : std::string(getenv("HOME") ? getenv("HOME") : "") + "/.mageflow/gs_key";
+    if (FILE* f = fopen(kf.c_str(), "r")) {
+        char b[512] = {0}; size_t n = fread(b, 1, sizeof b - 1, f); fclose(f);
+        std::string v(b, n);
+        if (v.find_first_not_of(" \t\r\n") != std::string::npos) return dari(v);
+    }
+    return mage::key_words_from_u64(20260720ULL);
+}
+
+// --uji-gambar MODEL_DIR ACUAN32_DIR BLOK32_DIR: the whole image path except the text encoder (its output comes from
+// the reference): watermarked noise for seed 42, scheduler sigmas, 4 DiT steps with the official bf16 latent update,
+// VAE. Thresholds (set before measuring): noise equal to the reference in every value, sigmas equal, velocity cosine
+// >= 0.9999 at every step, image PSNR >= 40 dB against the fp32 reference, 4 DiT steps + VAE <= 10.5 s.
+static int uji_gambar(Eng& e, const std::string& model, const std::string& a32, const std::string& b32) {
+    Acuan A, B;
+    if (!A.buka(a32) || !B.buka(b32)) die("index.json acuan tidak ada (jalankan scripts/mage/npz_ke_bin.py)");
+    const std::vector<int> sx = A.bentuk("x_0");
+    const int Li = sx[0], hw = int(std::lround(std::sqrt(double(Li))));
+    const std::vector<uint32_t> key = kunci_gs();
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<float> x = mage::encode_noise(128, hw, hw, key, 42, sha256s);
+    const double tn = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const std::vector<float> rx = A.baca("x_0");
+    size_t sama = 0;
+    for (size_t i = 0; i < x.size(); ++i) sama += x[i] == rx[i];
+    printf("== noise ber-watermark (seed 42, %dx%d x 128): %zu / %zu sama (%.3f s)\n", hw, hw, sama, x.size(), tn);
+    bool ok = sama == x.size();
+    const std::vector<float> sg = mage::sigmas(4);
+    bool sgs = true;
+    for (int i = 0; i < 4; ++i) sgs &= float(A.baca("sigma_" + std::to_string(i))[0]) == sg[i];
+    printf("  sigma: %.9g %.9g %.9g %.9g -> %s\n", sg[0], sg[1], sg[2], sg[3], sgs ? "sama" : "BEDA");
+    ok &= sgs;
+    Dit M; muat_dit(e, model, M);
+    Vae V; muat_vae(e, model, V);
+    const std::vector<float> ctx = B.baca("txt_in");
+    const int T = B.bentuk("txt_in")[0];
+    Kerja K = siapkan(e, M, T, hw, hw);
+    VaeKerja KV = siapkan_vae(e, hw, hw);
+    memcpy(K.ctx.contents, ctx.data(), ctx.size() * 4);
+    auto jalan = [&](bool cek) {
+        std::vector<float> xs = x;
+        for (int i = 0; i < 4; ++i) {
+            memcpy(K.x.contents, xs.data(), xs.size() * 4);
+            maju(e, M, K, sg[i]);
+            const float* v = (const float*)K.vout.contents;
+            if (cek) {
+                const std::vector<float> rv = A.baca("v_" + std::to_string(i));
+                const double c = kosinus(v, rv.data(), rv.size());
+                printf("  langkah %d: kosinus velocity %.7f %s\n", i, c, c >= 0.9999 ? "" : "<");
+                ok &= c >= 0.9999;
+            }
+            // diffusers FlowMatchEuler step as the official pipeline runs it: latent bf16, model output bf16;
+            // (sigma_next - sigma) is a 0-dim float32 tensor, so dt * v is computed in bf16 (dt rounded to bf16, product
+            // rounded to bf16), added to the float32 latent, and the result rounded back to bf16
+            const float dt = mage::bf16_round(sg[i + 1] - sg[i]);
+            for (size_t j = 0; j < xs.size(); ++j)
+                xs[j] = mage::bf16_round(xs[j] + mage::bf16_round(dt * mage::bf16_round(v[j])));
+        }
+        memcpy(KV.z.contents, xs.data(), xs.size() * 4);
+        vae_decode(e, V, KV);
+    };
+    jalan(true);
+    const std::vector<float> ref = A.baca("rgb");
+    const uint8_t* g = (const uint8_t*)KV.rgb8.contents;
+    double se = 0;
+    for (size_t i = 0; i < ref.size(); ++i) { const double d = double(g[i]) - ref[i]; se += d * d; }
+    const double psnr = se > 0 ? 10 * std::log10(255.0 * 255.0 / (se / ref.size())) : 99.0;
+    printf("  gambar: PSNR %.2f dB terhadap fp32 (ambang 40)\n", psnr);
+    ok &= psnr >= 40;
+    t0 = std::chrono::steady_clock::now();
+    jalan(false);
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("  4 langkah DiT + VAE: %.2f s (ambang 10.5 s; resmi PyTorch MPS 17.6 s)\n", dt);
+    ok &= dt <= 10.5;
+    FILE* f = fopen("mage_gambar_1024.ppm", "wb");
+    if (f) { fprintf(f, "P6 %d %d 255\n", hw * 16, hw * 16); fwrite(g, 1, ref.size(), f); fclose(f); }
+    printf("▸ uji-gambar: %s (gambar: mage_gambar_1024.ppm)\n", ok ? "LULUS" : "GAGAL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         Eng e;
@@ -956,7 +1054,8 @@ int main(int argc, char** argv) {
             else if (std::string(argv[i]) == "--uji-attn") return uji_attn(e);
             else if (std::string(argv[i]) == "--uji-dit" && i + 2 < argc) return uji_dit(e, argv[i + 1], argv[i + 2]);
             else if (std::string(argv[i]) == "--uji-vae" && i + 2 < argc) return uji_vae(e, argv[i + 1], argv[i + 2]);
-        fprintf(stderr, "pemakaian: bihaba-mage --uji-gemm | --uji-attn | --uji-dit MODEL_DIR ACUAN_DIR | --uji-vae MODEL_DIR ACUAN32_DIR\n");
+            else if (std::string(argv[i]) == "--uji-gambar" && i + 3 < argc) return uji_gambar(e, argv[i + 1], argv[i + 2], argv[i + 3]);
+        fprintf(stderr, "pemakaian: bihaba-mage --uji-gemm | --uji-attn | --uji-dit MODEL_DIR ACUAN_DIR | --uji-vae MODEL_DIR ACUAN32_DIR | --uji-gambar MODEL_DIR ACUAN32_DIR BLOK32_DIR\n");
         return 2;
     }
 }
