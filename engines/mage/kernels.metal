@@ -501,7 +501,9 @@ kernel void rows_half(device const float* X [[buffer(0)]], device const float* a
     } else if (p.mode == 2u) {
         for (int i = 0; i < n; ++i) {
             const float z = v[i];
-            v[i] = 0.5f * z * (1.0f + tanh(0.7978845608028654f * (z + 0.044715f * z * z * z)));
+            // tanh of a large argument is NaN in Metal (e^2u overflows: inf / inf); |u| >= 10 is +-1 in fp32 anyway
+            const float u = clamp(0.7978845608028654f * (z + 0.044715f * z * z * z), -10.0f, 10.0f);
+            v[i] = 0.5f * z * (1.0f + tanh(u));
         }
     } else if (p.mode == 3u) {
         for (int i = 0; i < n; ++i) v[i] = v[i] / (1.0f + exp(-v[i]));
