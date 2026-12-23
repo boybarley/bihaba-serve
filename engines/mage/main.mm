@@ -408,10 +408,11 @@ static std::vector<float> tabel_rope(int h, int w) {
 // Encoder helpers -------------------------------------------------------------------------------------------------
 struct Enc {
     Eng& e; id<MTLComputeCommandEncoder> c;
-    void gemm(id<MTLBuffer> A, size_t aoff, id<MTLBuffer> rs, size_t rsoff, const Lin& L, id<MTLBuffer> C, size_t coff, int M) {
+    void gemm(id<MTLBuffer> A, size_t aoff, id<MTLBuffer> rs, size_t rsoff, const Lin& L, id<MTLBuffer> C, size_t coff, int M,
+              size_t woff = 0) {
         GemmP p{uint32_t(M), uint32_t(L.N), uint32_t(L.K), L.b ? 1u : 0u};
         [c setComputePipelineState:e.ps["gemm16c_64x64k32_ld1"]];
-        [c setBuffer:A offset:aoff atIndex:0]; [c setBuffer:L.w offset:0 atIndex:1];
+        [c setBuffer:A offset:aoff atIndex:0]; [c setBuffer:L.w offset:woff atIndex:1];
         [c setBuffer:rs offset:rsoff atIndex:2]; [c setBuffer:(L.b ? L.b : L.w) offset:0 atIndex:3];
         [c setBuffer:C offset:coff atIndex:4]; [c setBytes:&p length:sizeof p atIndex:5];
         [c dispatchThreadgroups:MTLSizeMake((L.N + 63) / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -580,6 +581,271 @@ static void maju(Eng& e, const Dit& M, Kerja& K, float sigma,
     [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
 }
 
+// ============================================================================================== Mage-VAE decoder
+// latent [h*w][128] -> image [16h][16w][3]: CoD decoder (conv / GroupNorm / ResnetBlock / patched AttnBlock) gives
+// the conditioning; the DConv denoiser at t = 0 with zero noise (21 DiCoBlocks with constant adaLN, then a per-pixel
+// MLP head) gives RGB. Weights: ~/models/Mage-Flow/vae (bf16, names "pipeline.*"), conv weights OHWI or OIHW.
+struct Vae {
+    Lin conv_in, conv_out, proj2c, yx, ce;
+    struct Res { id<MTLBuffer> n1w, n1b, n2w, n2b; Lin c1, c2; } res[3];
+    struct Att { id<MTLBuffer> nw, nb; Lin q, k, v, o; } att[2];
+    id<MTLBuffer> now, nob, ones, nerfw, dct, mods;
+    struct Dico { Lin c1, c3, ca, c4, c5; id<MTLBuffer> dw, dwb; };
+    std::vector<Dico> dico;
+};
+static std::vector<float> st_f32(const Safet& f, const std::string& n, std::vector<int>* shape = nullptr) {
+    NSDictionary* t = f.get(n);
+    if (!t) die("tensor VAE tidak ada: " + n);
+    if (shape) { shape->clear(); for (NSNumber* x in t[@"shape"]) shape->push_back([x intValue]); }
+    const std::string dt = [t[@"dtype"] UTF8String];
+    std::vector<float> v;
+    if (dt == "F32") { v.resize(f.bytes(t) / 4); memcpy(v.data(), f.ptr(t), f.bytes(t)); }
+    else if (dt == "BF16") {
+        v.resize(f.bytes(t) / 2);
+        const uint16_t* u = (const uint16_t*)f.ptr(t);
+        for (size_t i = 0; i < v.size(); ++i) { uint32_t w = uint32_t(u[i]) << 16; memcpy(&v[i], &w, 4); }
+    } else if (dt == "F16") {
+        v.resize(f.bytes(t) / 2);
+        const uint16_t* u = (const uint16_t*)f.ptr(t);
+        for (size_t i = 0; i < v.size(); ++i) v[i] = h2f(u[i]);
+    } else die(n + ": dtype " + dt);
+    return v;
+}
+static id<MTLBuffer> up_half(Eng& e, const std::vector<float>& v) {
+    std::vector<uint16_t> h(v.size());
+    for (size_t i = 0; i < v.size(); ++i) h[i] = f2h(v[i]);
+    return salin(e, h.data(), h.size() * 2);
+}
+// conv / linear weight -> GEMM operand [O][k*k*I] in (ky, kx, ci) order; accepts OHWI (MLX) and OIHW (PyTorch)
+static Lin vae_lin(Eng& e, const Safet& f, const std::string& n, int O, int I, int k, bool bias = true) {
+    std::vector<int> sh;
+    std::vector<float> w = st_f32(f, n + ".weight", &sh), o;
+    if (sh.size() == 2 && k == 1 && sh[0] == O && sh[1] == I) o = w;
+    else if (sh.size() == 4 && sh[0] == O && sh[1] == k && sh[2] == k && sh[3] == I) o = w;          // OHWI
+    else if (sh.size() == 4 && sh[0] == O && sh[1] == I && sh[2] == k && sh[3] == k) {               // OIHW
+        o.resize(w.size());
+        for (int a = 0; a < O; ++a) for (int c = 0; c < I; ++c) for (int y = 0; y < k; ++y) for (int x = 0; x < k; ++x)
+            o[((size_t(a) * k + y) * k + x) * I + c] = w[((size_t(a) * I + c) * k + y) * k + x];
+    } else die(n + ": bentuk bobot tak terduga");
+    Lin L; L.N = O; L.K = k * k * I; L.w = up_half(e, o);
+    if (bias) { std::vector<float> b = st_f32(f, n + ".bias"); L.b = salin(e, b.data(), b.size() * 4); }
+    return L;
+}
+static id<MTLBuffer> vae_vec(Eng& e, const Safet& f, const std::string& n) {
+    std::vector<float> v = st_f32(f, n); return salin(e, v.data(), v.size() * 4);
+}
+static void muat_vae(Eng& e, const std::string& dir, Vae& V) {
+    Safet f;
+    const std::string path = dir + "/vae/diffusion_pytorch_model.safetensors";
+    if (!f.open(path)) die("tidak bisa membuka " + path);
+    const std::string d = "pipeline.y_embedder.decoder.", P = "pipeline.";
+    const int C = 384;
+    V.conv_in = vae_lin(e, f, d + "conv_in", C, 128, 3);
+    V.conv_out = vae_lin(e, f, d + "conv_out", C, C, 3);
+    V.now = vae_vec(e, f, d + "norm_out.weight"); V.nob = vae_vec(e, f, d + "norm_out.bias");
+    for (int i = 0; i < 3; ++i) {
+        const std::string b = d + "block." + std::to_string(2 * i) + ".";
+        V.res[i] = {vae_vec(e, f, b + "norm1.weight"), vae_vec(e, f, b + "norm1.bias"), vae_vec(e, f, b + "norm2.weight"),
+                    vae_vec(e, f, b + "norm2.bias"), vae_lin(e, f, b + "conv1", C, C, 3), vae_lin(e, f, b + "conv2", C, C, 3)};
+    }
+    for (int i = 0; i < 2; ++i) {
+        const std::string b = d + "block." + std::to_string(2 * i + 1) + ".";
+        V.att[i] = {vae_vec(e, f, b + "norm.weight"), vae_vec(e, f, b + "norm.bias"), vae_lin(e, f, b + "q", C, C, 1),
+                    vae_lin(e, f, b + "k", C, C, 1), vae_lin(e, f, b + "v", C, C, 1), vae_lin(e, f, b + "proj_out", C, C, 1)};
+    }
+    {   // s_embedder.proj2 on cat([proj1(zero noise) = 0, cond]): only the cond columns (128 .. 511) contribute
+        std::vector<int> sh;
+        std::vector<float> w = st_f32(f, P + "s_embedder.proj2.weight", &sh), o(size_t(C) * C);
+        if (sh.back() != 512 && !(sh.size() == 4 && sh[1] == 512)) die("s_embedder.proj2: bentuk tak terduga");
+        for (int a = 0; a < C; ++a) for (int c = 0; c < C; ++c) o[size_t(a) * C + c] = w[size_t(a) * 512 + 128 + c];
+        V.proj2c.N = C; V.proj2c.K = C; V.proj2c.w = up_half(e, o);
+        std::vector<float> b = st_f32(f, P + "s_embedder.proj2.bias"); V.proj2c.b = salin(e, b.data(), b.size() * 4);
+    }
+    V.yx = vae_lin(e, f, P + "y_embedder_x", 32 * 256, C, 1);
+    V.ce = vae_lin(e, f, P + "dec_net.cond_embed", 256 * 32, C, 1);
+    // constant adaLN of the DiCoBlocks at t = 0: c = t_embedder([cos 0 x 128, sin 0 x 128]); mods = W . SiLU(c) + b
+    std::vector<float> w0 = st_f32(f, P + "t_embedder.mlp.0.weight"), b0 = st_f32(f, P + "t_embedder.mlp.0.bias");
+    std::vector<float> w2 = st_f32(f, P + "t_embedder.mlp.2.weight"), b2 = st_f32(f, P + "t_embedder.mlp.2.bias");
+    std::vector<double> h1(C), c(C);
+    for (int o = 0; o < C; ++o) { double a = b0[o]; for (int i = 0; i < 128; ++i) a += w0[size_t(o) * 256 + i]; h1[o] = a / (1 + std::exp(-a)); }
+    for (int o = 0; o < C; ++o) { double a = b2[o]; for (int i = 0; i < C; ++i) a += w2[size_t(o) * C + i] * h1[i]; c[o] = a / (1 + std::exp(-a)); }
+    std::vector<float> mods;
+    for (int i = 0;; ++i) {
+        const std::string b = P + "blocks." + std::to_string(i) + ".";
+        if (!f.get(b + "conv1.weight")) break;
+        Vae::Dico k;
+        k.c1 = vae_lin(e, f, b + "conv1", C, C, 1); k.c3 = vae_lin(e, f, b + "conv3", C, C, 1);
+        k.ca = vae_lin(e, f, b + "ca.1", C, C, 1); k.c4 = vae_lin(e, f, b + "conv4", 4 * C, C, 1);
+        k.c5 = vae_lin(e, f, b + "conv5", C, 4 * C, 1);
+        std::vector<int> sh;
+        std::vector<float> dw = st_f32(f, b + "conv2.weight", &sh);                   // [C,1,3,3] or [C,3,3,1]: both (ky, kx)
+        k.dw = salin(e, dw.data(), dw.size() * 4); k.dwb = vae_vec(e, f, b + "conv2.bias");
+        std::vector<float> wa = st_f32(f, b + "adaLN_modulation.1.weight"), ba = st_f32(f, b + "adaLN_modulation.1.bias");
+        for (int o = 0; o < 6 * C; ++o) { double a = ba[o]; for (int j = 0; j < C; ++j) a += wa[size_t(o) * C + j] * c[j]; mods.push_back(float(a)); }
+        V.dico.push_back(k);
+    }
+    V.mods = salin(e, mods.data(), mods.size() * 4);
+    std::vector<float> ones(4 * C, 1.0f); V.ones = salin(e, ones.data(), ones.size() * 4);
+    // per-pixel head weights, packed as nerf_px expects
+    std::vector<float> nw;
+    auto tambah = [&](const std::string& n) { std::vector<float> v = st_f32(f, n); nw.insert(nw.end(), v.begin(), v.end()); };
+    tambah(P + "x_embedder.embedder.0.weight"); tambah(P + "x_embedder.embedder.0.bias");
+    tambah(P + "dec_net.input_proj.weight"); tambah(P + "dec_net.input_proj.bias");
+    for (int i = 0; i < 3; ++i) {
+        const std::string b = P + "dec_net.res_blocks." + std::to_string(i) + ".";
+        tambah(b + "in_ln.weight"); tambah(b + "in_ln.bias"); tambah(b + "mlp.0.weight"); tambah(b + "mlp.0.bias");
+        tambah(b + "mlp.2.weight"); tambah(b + "mlp.2.bias"); tambah(b + "adaLN_modulation.1.weight"); tambah(b + "adaLN_modulation.1.bias");
+    }
+    tambah(P + "final_layer.norm.weight"); tambah(P + "final_layer.linear.weight"); tambah(P + "final_layer.linear.bias");
+    const size_t harap = 32 * 99 + 32 + 32 * 32 + 32 + 3 * (32 + 32 + 32 * 32 + 32 + 32 * 32 + 32 + 96 * 32 + 96) + 32 + 3 * 32 + 3;
+    if (nw.size() != harap) die("bobot kepala piksel: " + std::to_string(nw.size()) + " != " + std::to_string(harap));
+    V.nerfw = salin(e, nw.data(), nw.size() * 4);
+    // DCT position table of a 16x16 patch: [p = ky*16 + kx][i*8 + j], freqs = linspace(0, 8, 8)
+    std::vector<float> dct(256 * 64);
+    for (int ky = 0; ky < 16; ++ky) for (int kx = 0; kx < 16; ++kx)
+        for (int i = 0; i < 8; ++i) for (int j = 0; j < 8; ++j) {
+            const float px = float(kx) / 15.0f, py = float(ky) / 15.0f, fx = float(i) * 8.0f / 7.0f, fy = float(j) * 8.0f / 7.0f;
+            dct[(ky * 16 + kx) * 64 + i * 8 + j] = std::cos(px * fx * float(M_PI)) * std::cos(py * fy * float(M_PI)) / (1.0f + fx * fy);
+        }
+    V.dct = salin(e, dct.data(), dct.size() * 4);
+    munmap(f.base, f.size);
+    fprintf(stderr, "▸ VAE: %zu DiCoBlock, siap\n", V.dico.size());
+}
+
+struct VaeKerja {
+    int h = 0, w = 0;
+    id<MTLBuffer> z, H, T1, T2, T3, Q, Kb, Vb, S, X1, X2, A, rs, mx, st, Sc, KH, VT, m, cav, yx, ce, rgbf, rgb8;
+};
+static VaeKerja siapkan_vae(Eng& e, int h, int w) {
+    VaeKerja K; K.h = h; K.w = w;
+    const size_t P = size_t(h) * w, C = 384;
+    auto buf = [&](size_t n) { return [e.dev newBufferWithLength:std::max<size_t>(n, 16) options:MTLResourceStorageModeShared]; };
+    K.z = buf(P * 128 * 4); K.H = buf(P * C * 4); K.T1 = buf(P * C * 4); K.T2 = buf(P * C * 4); K.T3 = buf(P * C * 4);
+    K.Q = buf(P * C * 4); K.Kb = buf(P * C * 4); K.Vb = buf(P * C * 4); K.S = buf(P * C * 4);
+    K.X1 = buf(P * 4 * C * 4); K.X2 = buf(P * C * 4); K.A = buf(P * 9 * C * 2 + P * 4 * C * 2); K.rs = buf(P * 4);
+    K.mx = buf(64); K.st = buf(64 * 4); K.Sc = buf(1024 * 1024 * 4); K.KH = buf(P * C * 2); K.VT = buf(P * C * 2);
+    K.m = buf(C * 4); K.cav = buf(C * 4); K.yx = buf(P * 8192 * 4); K.ce = buf(P * 8192 * 4);
+    K.rgbf = buf(P * 256 * 3 * 4); K.rgb8 = buf(P * 256 * 3);
+    return K;
+}
+static void vae_decode(Eng& e, const Vae& V, VaeKerja& K) {
+    const int h = K.h, w = K.w, P = h * w, C = 384;
+    id<MTLCommandBuffer> cb = [e.q commandBuffer];
+    Enc E{e, [cb computeCommandEncoder]};
+    auto disp = [&](const char* fn, size_t n) {
+        [E.c setComputePipelineState:e.ps[fn]];
+        [E.c dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    };
+    auto nol = [&](int slot) {                       // zero one maximum slot
+        const uint32_t one = 1;
+        [E.c setBuffer:K.mx offset:slot * 4 atIndex:0]; [E.c setBytes:&one length:4 atIndex:1]; disp("zero_u32", 1);
+    };
+    auto absmax = [&](id<MTLBuffer> X, size_t n, int slot) {
+        nol(slot);
+        const uint32_t nn = uint32_t(n);
+        [E.c setBuffer:X offset:0 atIndex:0]; [E.c setBuffer:K.mx offset:slot * 4 atIndex:1]; [E.c setBytes:&nn length:4 atIndex:2];
+        disp("absmax_f32", 65536);
+    };
+    auto conv3 = [&](id<MTLBuffer> X, int Cin, const Lin& L, id<MTLBuffer> Y) {
+        absmax(X, size_t(P) * Cin, 0);
+        struct { uint32_t h, w, C, pad; } p{uint32_t(h), uint32_t(w), uint32_t(Cin), 0};
+        [E.c setBuffer:X offset:0 atIndex:0]; [E.c setBuffer:K.mx offset:0 atIndex:1]; [E.c setBuffer:K.A offset:0 atIndex:2];
+        [E.c setBuffer:K.rs offset:0 atIndex:3]; [E.c setBytes:&p length:sizeof p atIndex:4];
+        disp("im2col3_half", size_t(P) * 9 * Cin);
+        E.gemm(K.A, 0, K.rs, 0, L, Y, 0, P);
+    };
+    auto gn = [&](id<MTLBuffer> X, id<MTLBuffer> ga, id<MTLBuffer> be, id<MTLBuffer> Y, bool silu) {
+        struct { uint32_t P, C, G, silu; } p{uint32_t(P), uint32_t(C), 32, silu ? 1u : 0u};
+        [E.c setComputePipelineState:e.ps["gn_stats"]];
+        [E.c setBuffer:X offset:0 atIndex:0]; [E.c setBuffer:K.st offset:0 atIndex:1]; [E.c setBytes:&p length:sizeof p atIndex:2];
+        [E.c dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [E.c setBuffer:X offset:0 atIndex:0]; [E.c setBuffer:K.st offset:0 atIndex:1]; [E.c setBuffer:ga offset:0 atIndex:2];
+        [E.c setBuffer:be offset:0 atIndex:3]; [E.c setBuffer:Y offset:0 atIndex:4]; [E.c setBytes:&p length:sizeof p atIndex:5];
+        disp("gn_apply", size_t(P) * C);
+    };
+    auto patch = [&](const char* fn, id<MTLBuffer> X, id<MTLBuffer> Y) {
+        struct { uint32_t h, w, C, d; } p{uint32_t(h), uint32_t(w), uint32_t(C), 32};
+        [E.c setBuffer:X offset:0 atIndex:0]; [E.c setBuffer:Y offset:0 atIndex:1]; [E.c setBytes:&p length:sizeof p atIndex:2];
+        disp(fn, size_t(P) * C);
+    };
+    // ---- CoD decoder -> cond (in K.T3 at the end)
+    conv3(K.z, 128, V.conv_in, K.H);
+    for (int i = 0; i < 3; ++i) {
+        const auto& R = V.res[i];
+        gn(K.H, R.n1w, R.n1b, K.T1, true); conv3(K.T1, C, R.c1, K.T2);
+        gn(K.T2, R.n2w, R.n2b, K.T1, true); conv3(K.T1, C, R.c2, K.T2);
+        E.gate(K.H, V.ones, 0, K.T2, P, C);
+        if (i == 2) break;
+        const auto& A = V.att[i];                     // patched attention (32x32 patches), single head of 384
+        gn(K.H, A.nw, A.nb, K.T1, false);
+        patch("patch_gather", K.T1, K.T2);
+        E.rows(K.T2, 0, nil, 0, nil, 0, K.A, 0, K.rs, 0, P, C, 0);
+        E.gemm(K.A, 0, K.rs, 0, A.q, K.Q, 0, P); E.gemm(K.A, 0, K.rs, 0, A.k, K.Kb, 0, P); E.gemm(K.A, 0, K.rs, 0, A.v, K.Vb, 0, P);
+        absmax(K.Kb, size_t(P) * C, 1); absmax(K.Vb, size_t(P) * C, 2);
+        const uint32_t nkc = uint32_t(P * C);
+        [E.c setBuffer:K.Kb offset:0 atIndex:0]; [E.c setBuffer:K.mx offset:4 atIndex:1]; [E.c setBuffer:K.KH offset:0 atIndex:2];
+        [E.c setBytes:&nkc length:4 atIndex:3]; disp("scale_half", nkc);
+        const int np = P / 1024;
+        for (int q = 0; q < np; ++q) {
+            const size_t ro = size_t(q) * 1024;
+            E.rows(K.Q, ro * C * 4, nil, 0, nil, 0, K.A, 0, K.rs, 0, 1024, C, 0);
+            [E.c setBuffer:K.rs offset:0 atIndex:0]; [E.c setBuffer:K.mx offset:4 atIndex:1];
+            const uint32_t n1 = 1024; [E.c setBytes:&n1 length:4 atIndex:2]; disp("rs_mul", 1024);
+            Lin Kl; Kl.N = 1024; Kl.K = C; Kl.w = K.KH;                // this patch's keys: rows ro .. ro + 1023
+            E.gemm(K.A, 0, K.rs, 0, Kl, K.Sc, 0, 1024, ro * C * 2);
+            E.rows(K.Sc, 0, nil, 0, nil, 0, K.A, 0, K.rs, 0, 1024, 1024, 7, 1.0f / std::sqrt(float(C)));
+            const uint32_t nc[2] = {1024, uint32_t(C)};
+            [E.c setBuffer:K.Vb offset:ro * C * 4 atIndex:0]; [E.c setBuffer:K.mx offset:8 atIndex:1];
+            [E.c setBuffer:K.VT offset:0 atIndex:2]; [E.c setBytes:nc length:8 atIndex:3]; disp("transpose_half", 1024 * C);
+            [E.c setBuffer:K.rs offset:0 atIndex:0]; [E.c setBuffer:K.mx offset:8 atIndex:1];
+            [E.c setBytes:&n1 length:4 atIndex:2]; disp("rs_mul", 1024);
+            Lin Vl; Vl.N = C; Vl.K = 1024; Vl.w = K.VT;
+            E.gemm(K.A, 0, K.rs, 0, Vl, K.T2, ro * C * 4, 1024);
+        }
+        E.rows(K.T2, 0, nil, 0, nil, 0, K.A, 0, K.rs, 0, P, C, 0);
+        E.gemm(K.A, 0, K.rs, 0, A.o, K.T1, 0, P);
+        patch("patch_scatter_add", K.H, K.T1);
+    }
+    gn(K.H, V.now, V.nob, K.T1, true);
+    conv3(K.T1, C, V.conv_out, K.T3);                                     // cond
+    // ---- DConv denoiser at t = 0
+    E.rows(K.T3, 0, nil, 0, nil, 0, K.A, 0, K.rs, 0, P, C, 0);
+    E.gemm(K.A, 0, K.rs, 0, V.proj2c, K.S, 0, P);
+    E.gemm(K.A, 0, K.rs, 0, V.yx, K.yx, 0, P);
+    const size_t m6 = size_t(6) * C * 4, c4 = size_t(C) * 4;
+    for (size_t b = 0; b < V.dico.size(); ++b) {
+        const auto& D = V.dico[b];
+        const size_t mo = b * m6;                    // [shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp]
+        E.rows(K.S, 0, V.mods, mo + c4, V.mods, mo, K.A, 0, K.rs, 0, P, C, 1);
+        E.gemm(K.A, 0, K.rs, 0, D.c1, K.X2, 0, P);
+        struct { uint32_t h, w, C, pad; } cp{uint32_t(h), uint32_t(w), uint32_t(C), 0};
+        [E.c setBuffer:K.X2 offset:0 atIndex:0]; [E.c setBuffer:D.dw offset:0 atIndex:1]; [E.c setBuffer:D.dwb offset:0 atIndex:2];
+        [E.c setBuffer:K.T1 offset:0 atIndex:3]; [E.c setBytes:&cp length:sizeof cp atIndex:4]; disp("dwconv3_gelu", size_t(P) * C);
+        const uint32_t pc[2] = {uint32_t(P), uint32_t(C)};
+        [E.c setComputePipelineState:e.ps["col_mean"]];
+        [E.c setBuffer:K.T1 offset:0 atIndex:0]; [E.c setBuffer:K.m offset:0 atIndex:1]; [E.c setBytes:pc length:8 atIndex:2];
+        [E.c dispatchThreadgroups:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        E.rows(K.m, 0, nil, 0, nil, 0, K.A, size_t(P) * 9 * C * 2, K.rs, 0, 1, C, 0);
+        E.gemm(K.A, size_t(P) * 9 * C * 2, K.rs, 0, D.ca, K.cav, 0, 1);
+        E.rows(K.T1, 0, K.cav, 0, nil, 0, K.A, 0, K.rs, 0, P, C, 6);
+        E.gemm(K.A, 0, K.rs, 0, D.c3, K.X2, 0, P);
+        E.gate(K.S, V.mods, mo + 2 * c4, K.X2, P, C);
+        E.rows(K.S, 0, V.mods, mo + 4 * c4, V.mods, mo + 3 * c4, K.A, 0, K.rs, 0, P, C, 1);
+        E.gemm(K.A, 0, K.rs, 0, D.c4, K.X1, 0, P);
+        E.rows(K.X1, 0, nil, 0, nil, 0, K.A, 0, K.rs, 0, P, 4 * C, 5);
+        E.gemm(K.A, 0, K.rs, 0, D.c5, K.X2, 0, P);
+        E.gate(K.S, V.mods, mo + 5 * c4, K.X2, P, C);
+    }
+    E.rows(K.S, 0, nil, 0, nil, 0, K.A, 0, K.rs, 0, P, C, 0);
+    E.gemm(K.A, 0, K.rs, 0, V.ce, K.ce, 0, P);
+    struct { uint32_t h, w, ps, pad; } pp{uint32_t(h * 16), uint32_t(w * 16), 16, 0};
+    [E.c setBuffer:K.yx offset:0 atIndex:0]; [E.c setBuffer:K.ce offset:0 atIndex:1]; [E.c setBuffer:V.nerfw offset:0 atIndex:2];
+    [E.c setBuffer:V.dct offset:0 atIndex:3]; [E.c setBuffer:K.rgbf offset:0 atIndex:4]; [E.c setBuffer:K.rgb8 offset:0 atIndex:5];
+    [E.c setBytes:&pp length:sizeof pp atIndex:6];
+    disp("nerf_px", size_t(P) * 256);
+    [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+}
+
 // reference arrays converted by scripts/mage/npz_ke_bin.py: <dir>/<name>.f32 + index.json {name: shape}
 struct Acuan {
     std::string dir; NSDictionary* idx = nil;
@@ -648,6 +914,36 @@ static int uji_dit(Eng& e, const std::string& model, const std::string& acuan) {
     return ok ? 0 : 1;
 }
 
+// --uji-vae MODEL_DIR ACUAN32_DIR: decode the final latent z of the fp32 reference (acuan32_1024, converted) and
+// compare with its image. Thresholds (set before measuring): PSNR >= 40 dB, decode <= 0.5 s (official MPS 0.32 s).
+static int uji_vae(Eng& e, const std::string& model, const std::string& acuan) {
+    Acuan A;
+    if (!A.buka(acuan)) die("index.json tidak ada di " + acuan + " (jalankan scripts/mage/npz_ke_bin.py)");
+    Vae V;
+    muat_vae(e, model, V);
+    const std::vector<int> sz = A.bentuk("z");
+    const int L = sz[0], hw = int(std::lround(std::sqrt(double(L))));
+    if (hw * hw != L || sz[1] != 128) die("z harus [h*w, 128] persegi");
+    VaeKerja K = siapkan_vae(e, hw, hw);
+    const std::vector<float> z = A.baca("z"), ref = A.baca("rgb");
+    memcpy(K.z.contents, z.data(), z.size() * 4);
+    vae_decode(e, V, K);
+    const uint8_t* g = (const uint8_t*)K.rgb8.contents;
+    double se = 0; int maxd = 0;
+    for (size_t i = 0; i < ref.size(); ++i) { const double d = double(g[i]) - ref[i]; se += d * d; maxd = std::max(maxd, int(std::fabs(d))); }
+    const double psnr = se > 0 ? 10 * std::log10(255.0 * 255.0 / (se / ref.size())) : 99.0;
+    auto t0 = std::chrono::steady_clock::now();
+    vae_decode(e, V, K);
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("== VAE %dx%d latent -> %dx%d gambar\n  PSNR %.2f dB (ambang 40), selisih maks %d / 255\n  decode %.3f s (ambang 0.5 s; MPS resmi 0.32 s)\n",
+           hw, hw, hw * 16, hw * 16, psnr, maxd, dt);
+    FILE* f = fopen("mage_vae_1024.ppm", "wb");
+    if (f) { fprintf(f, "P6 %d %d 255\n", hw * 16, hw * 16); fwrite(g, 1, ref.size(), f); fclose(f); }
+    const bool ok = psnr >= 40 && dt <= 0.5;
+    printf("▸ uji-vae: %s (gambar: mage_vae_1024.ppm)\n", ok ? "LULUS" : "GAGAL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         Eng e;
@@ -659,7 +955,8 @@ int main(int argc, char** argv) {
             if (std::string(argv[i]) == "--uji-gemm") return uji_gemm(e);
             else if (std::string(argv[i]) == "--uji-attn") return uji_attn(e);
             else if (std::string(argv[i]) == "--uji-dit" && i + 2 < argc) return uji_dit(e, argv[i + 1], argv[i + 2]);
-        fprintf(stderr, "pemakaian: bihaba-mage --uji-gemm | --uji-attn | --uji-dit MODEL_DIR ACUAN_DIR\n");
+            else if (std::string(argv[i]) == "--uji-vae" && i + 2 < argc) return uji_vae(e, argv[i + 1], argv[i + 2]);
+        fprintf(stderr, "pemakaian: bihaba-mage --uji-gemm | --uji-attn | --uji-dit MODEL_DIR ACUAN_DIR | --uji-vae MODEL_DIR ACUAN32_DIR\n");
         return 2;
     }
 }

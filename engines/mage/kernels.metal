@@ -456,6 +456,7 @@ kernel void bf16_f32(device const ushort* x [[buffer(0)]], device float* y [[buf
 // Row -> fp16 with its power-of-two scale (A operand of the next GEMM). One threadgroup (256 threads) per row.
 //   mode 0: x          mode 1: LayerNorm(x) * (1 + a[c]) + b[c]   (no affine, as nn.LayerNorm(elementwise_affine=False))
 //   mode 2: GELU tanh  mode 3: SiLU(x)                         mode 4: RMSNorm(x) * a[c]
+//   mode 5: GELU erf   mode 6: x * sigmoid(a[c])               mode 7: softmax(x * eps)
 struct RowP { uint C, mode; float eps; uint pad; };
 constant constexpr int RT = 256, RMAX = 48;       // up to 12288 columns
 inline float tg_sum(float v, threadgroup float* sh, uint t) {
@@ -476,6 +477,31 @@ inline float tg_max(float v, threadgroup float* sh, uint t) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return r;
 }
+inline float tg_maxs(float v, threadgroup float* sh, uint t) {   // signed maximum
+    v = simd_max(v);
+    if (t % 32 == 0) sh[t / 32] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r = -INFINITY;
+    for (int i = 0; i < RT / 32; ++i) r = max(r, sh[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+// erf (Abramowitz & Stegun 7.1.26 has 1.5e-7 absolute error; this uses the W. J. Cody style rational form via
+// the complementary function for |x| > 0.5, accurate to ~1e-7) -- Metal has no erf
+inline float erf_f(float x) {
+    const float ax = abs(x);
+    if (ax < 0.5f) {
+        const float z = x * x;
+        return x * (1.1283791671f + z * (-0.3761263890f + z * (0.1128379167f + z * (-0.0268661706f + z * 0.0052239776f))));
+    }
+    const float t = 1.0f / (1.0f + 0.5f * ax);
+    const float y = t * exp(-ax * ax - 1.26551223f + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f +
+                    t * (-0.18628806f + t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f +
+                    t * (-0.82215223f + t * 0.17087277f)))))))));
+    return x >= 0.0f ? 1.0f - y : y - 1.0f;
+}
+inline float gelu_erf(float x) { return 0.5f * x * (1.0f + erf_f(x * 0.7071067811865476f)); }
+
 kernel void rows_half(device const float* X [[buffer(0)]], device const float* a [[buffer(1)]],
                       device const float* b [[buffer(2)]], device half* Y [[buffer(3)]], device float* rs [[buffer(4)]],
                       constant RowP& p [[buffer(5)]], uint row [[threadgroup_position_in_grid]],
@@ -507,6 +533,18 @@ kernel void rows_half(device const float* X [[buffer(0)]], device const float* a
         }
     } else if (p.mode == 3u) {
         for (int i = 0; i < n; ++i) v[i] = v[i] / (1.0f + exp(-v[i]));
+    } else if (p.mode == 5u) {
+        for (int i = 0; i < n; ++i) v[i] = gelu_erf(v[i]);
+    } else if (p.mode == 6u) {                                   // channel attention: x * sigmoid(a[c])
+        for (int i = 0; i < n; ++i) { const int c = int(t) + i * RT; if (c < C) v[i] *= 1.0f / (1.0f + exp(-a[c])); }
+    } else if (p.mode == 7u) {                                   // softmax(x * eps) over the row (eps = logit scale)
+        float m = -INFINITY;
+        for (int i = 0; i < n; ++i) { const int c = int(t) + i * RT; if (c < C) m = max(m, v[i] * p.eps); }
+        m = tg_maxs(m, sh, t);
+        float s = 0.0f;
+        for (int i = 0; i < n; ++i) { const int c = int(t) + i * RT; v[i] = c < C ? exp(v[i] * p.eps - m) : 0.0f; s += v[i]; }
+        const float inv = 1.0f / tg_sum(s, sh, t);
+        for (int i = 0; i < n; ++i) v[i] *= inv;
     }
     float m = 0.0f;
     for (int i = 0; i < n; ++i) m = max(m, abs(v[i]));
@@ -584,4 +622,186 @@ kernel void joint_half(device const float* J [[buffer(0)]], device const float* 
 }
 kernel void zero_u32(device uint* x [[buffer(0)]], constant uint& n [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
     if (gid < n) x[gid] = 0u;
+}
+
+// ================================================================================================ Mage-VAE decoder
+// Feature maps are channels-last fp32 [h * w][C] (raster order), so 1x1 convolutions are GEMMs. 3x3 convolutions:
+// im2col into fp16 with one power-of-two scale for the whole tensor (an im2col row mixes 9 pixels), then GEMM with
+// OHWI weights flattened as (ky, kx, ci).
+kernel void absmax_f32(device const float* x [[buffer(0)]], device atomic_uint* mx [[buffer(1)]], constant uint& n [[buffer(2)]],
+                       uint gid [[thread_position_in_grid]], uint ln [[thread_index_in_simdgroup]]) {
+    float m = 0.0f;
+    for (uint i = gid; i < n; i += 65536u) m = max(m, abs(x[i]));
+    m = simd_max(m);
+    if (ln == 0) atomic_fetch_max_explicit(mx, as_type<uint>(m), memory_order_relaxed);
+}
+struct ConvP { uint h, w, C; uint pad; };
+kernel void im2col3_half(device const float* X [[buffer(0)]], device const uint* mx [[buffer(1)]], device half* A [[buffer(2)]],
+                         device float* rs [[buffer(3)]], constant ConvP& p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    const uint P = p.h * p.w, C = p.C, K = 9 * C;
+    if (gid >= P * K) return;
+    const uint pix = gid / K, col = gid % K, tap = col / C, ci = col % C;
+    const int y = int(pix / p.w) + int(tap / 3) - 1, x = int(pix % p.w) + int(tap % 3) - 1;
+    const float sc = pow2_scale(as_type<float>(mx[0]));
+    float v = 0.0f;
+    if (y >= 0 && y < int(p.h) && x >= 0 && x < int(p.w)) v = X[(size_t(y) * p.w + x) * C + ci];
+    A[gid] = half(v / sc);
+    if (col == 0) rs[pix] = sc;
+}
+// GroupNorm (32 groups, eps 1e-6, affine): statistics per group in one threadgroup, then apply (+ optional SiLU)
+struct GnP { uint P, C, G, silu; };
+kernel void gn_stats(device const float* X [[buffer(0)]], device float* st [[buffer(1)]], constant GnP& p [[buffer(2)]],
+                     uint g [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]]) {
+    threadgroup float sh[RT / 32];
+    const uint cg = p.C / p.G, n = p.P * cg;
+    float s = 0.0f;
+    for (uint i = t; i < n; i += RT) s += X[size_t(i / cg) * p.C + g * cg + i % cg];
+    const float mean = tg_sum(s, sh, t) / float(n);
+    float q = 0.0f;
+    for (uint i = t; i < n; i += RT) { const float d = X[size_t(i / cg) * p.C + g * cg + i % cg] - mean; q += d * d; }
+    const float var = tg_sum(q, sh, t) / float(n);
+    if (t == 0) { st[2 * g] = mean; st[2 * g + 1] = 1.0f / sqrt(var + 1e-6f); }
+}
+kernel void gn_apply(device const float* X [[buffer(0)]], device const float* st [[buffer(1)]], device const float* ga [[buffer(2)]],
+                     device const float* be [[buffer(3)]], device float* Y [[buffer(4)]], constant GnP& p [[buffer(5)]],
+                     uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.P * p.C) return;
+    const uint c = gid % p.C, g = c / (p.C / p.G);
+    float v = (X[gid] - st[2 * g]) * st[2 * g + 1] * ga[c] + be[c];
+    if (p.silu) v = v / (1.0f + exp(-v));
+    Y[gid] = v;
+}
+// depthwise 3x3 (padding 1) + bias, then GELU (erf); weights [C][9] as (ky, kx)
+kernel void dwconv3_gelu(device const float* X [[buffer(0)]], device const float* w [[buffer(1)]], device const float* b [[buffer(2)]],
+                         device float* Y [[buffer(3)]], constant ConvP& p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.h * p.w * p.C) return;
+    const uint c = gid % p.C, pix = gid / p.C;
+    const int y0 = int(pix / p.w), x0 = int(pix % p.w);
+    float s = b[c];
+    for (int ky = 0; ky < 3; ++ky)
+        for (int kx = 0; kx < 3; ++kx) {
+            const int y = y0 + ky - 1, x = x0 + kx - 1;
+            if (y >= 0 && y < int(p.h) && x >= 0 && x < int(p.w)) s += X[(size_t(y) * p.w + x) * p.C + c] * w[c * 9 + ky * 3 + kx];
+        }
+    Y[gid] = gelu_erf(s);
+}
+// column mean over pixels (adaptive average pool to 1x1)
+kernel void col_mean(device const float* X [[buffer(0)]], device float* m [[buffer(1)]], constant uint2& pc [[buffer(2)]],
+                     uint c [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]]) {
+    threadgroup float sh[RT / 32];
+    float s = 0.0f;
+    for (uint i = t; i < pc.x; i += RT) s += X[size_t(i) * pc.y + c];
+    s = tg_sum(s, sh, t);
+    if (t == 0) m[c] = s / float(pc.x);
+}
+// raster [h*w][C] <-> patch-major [patches][d*d][C] (AttnBlock patches of d x d pixels; h, w multiples of d)
+struct PatchP { uint h, w, C, d; };
+kernel void patch_gather(device const float* X [[buffer(0)]], device float* Y [[buffer(1)]], constant PatchP& p [[buffer(2)]],
+                         uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.h * p.w * p.C) return;
+    const uint c = gid % p.C, q = gid / p.C, dd = p.d * p.d, patch = q / dd, i = q % dd, npw = p.w / p.d;
+    const uint y = (patch / npw) * p.d + i / p.d, x = (patch % npw) * p.d + i % p.d;
+    Y[gid] = X[(size_t(y) * p.w + x) * p.C + c];
+}
+kernel void patch_scatter_add(device float* X [[buffer(0)]], device const float* Y [[buffer(1)]], constant PatchP& p [[buffer(2)]],
+                              uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.h * p.w * p.C) return;
+    const uint c = gid % p.C, q = gid / p.C, dd = p.d * p.d, patch = q / dd, i = q % dd, npw = p.w / p.d;
+    const uint y = (patch / npw) * p.d + i / p.d, x = (patch % npw) * p.d + i % p.d;
+    X[(size_t(y) * p.w + x) * p.C + c] += Y[gid];
+}
+// V [N][C] fp32 -> V^T [C][N] fp16 divided by one power of two (mx), for P.V as a GEMM
+kernel void transpose_half(device const float* V [[buffer(0)]], device const uint* mx [[buffer(1)]], device half* T [[buffer(2)]],
+                           constant uint2& nc [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= nc.x * nc.y) return;
+    const uint n = gid / nc.y, c = gid % nc.y;
+    T[size_t(c) * nc.x + n] = half(V[gid] / pow2_scale(as_type<float>(mx[0])));
+}
+kernel void fill_scale(device const uint* mx [[buffer(0)]], device float* rs [[buffer(1)]], constant uint& n [[buffer(2)]],
+                       uint gid [[thread_position_in_grid]]) {
+    if (gid < n) rs[gid] = pow2_scale(as_type<float>(mx[0]));
+}
+
+// Per-pixel decoder head (DConv denoiser x-pathway at t = 0, zero noise): for pixel p of patch L
+//   feat = [0, 0, 0, yx[L][j * 256 + p] (j < 32), dct[p][0..63]]  -> x_embedder (99 -> 32)
+//   x = input_proj(x); c = ce[L][p * 32 .. + 32]
+//   3 x { shift, scale, gate = W96 . SiLU(c) + b96;  h = LN(x) * w + b, * (1 + scale) + shift;
+//         x += gate * (W2 . SiLU(W1 . h + b1) + b2) }
+//   rgb = W3 . (RMSNorm(x) * wn) + b3, clamp(-1, 1), 127.5 * (v + 1) truncated to uint8 (as .byte())
+// Weights in one buffer, offsets below.
+constant constexpr uint NX_EMB = 0, NX_EMBB = NX_EMB + 32 * 99, NX_IN = NX_EMBB + 32, NX_INB = NX_IN + 32 * 32,
+                        NX_BLK = NX_INB + 32, NX_BLKSZ = 32 + 32 + 32 * 32 + 32 + 32 * 32 + 32 + 96 * 32 + 96,
+                        NX_FN = NX_BLK + 3 * NX_BLKSZ, NX_FL = NX_FN + 32, NX_FLB = NX_FL + 3 * 32, NX_TOTAL = NX_FLB + 3;
+struct PxP { uint h, w, ps; uint pad; };
+kernel void nerf_px(device const float* yx [[buffer(0)]], device const float* ce [[buffer(1)]], device const float* W [[buffer(2)]],
+                    device const float* dct [[buffer(3)]], device float* rgbf [[buffer(4)]], device uchar* rgb8 [[buffer(5)]],
+                    constant PxP& p [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
+    const uint dd = p.ps * p.ps, npw = p.w / p.ps;
+    if (gid >= p.h * p.w) return;
+    const uint L = gid / dd, pp = gid % dd;
+    float f[35 + 64];
+    f[0] = f[1] = f[2] = 0.0f;
+    for (int j = 0; j < 32; ++j) f[3 + j] = yx[size_t(L) * 32 * dd + j * dd + pp];
+    for (int j = 0; j < 64; ++j) f[35 + j] = dct[pp * 64 + j];
+    float x[32], h[32], c[32], s[32];
+    for (int o = 0; o < 32; ++o) {
+        float a = W[NX_EMBB + o];
+        for (int i = 0; i < 99; ++i) a += W[NX_EMB + o * 99 + i] * f[i];
+        h[o] = a;
+    }
+    for (int o = 0; o < 32; ++o) {
+        float a = W[NX_INB + o];
+        for (int i = 0; i < 32; ++i) a += W[NX_IN + o * 32 + i] * h[i];
+        x[o] = a;
+    }
+    for (int i = 0; i < 32; ++i) { const float v = ce[size_t(L) * dd * 32 + pp * 32 + i]; c[i] = v / (1.0f + exp(-v)); }
+    for (int b = 0; b < 3; ++b) {
+        device const float* B = W + NX_BLK + b * NX_BLKSZ;
+        device const float* lnw = B; device const float* lnb = B + 32;
+        device const float* W1 = B + 64; device const float* b1 = W1 + 1024;
+        device const float* W2 = b1 + 32; device const float* b2 = W2 + 1024;
+        device const float* Wa = b2 + 32; device const float* ba = Wa + 96 * 32;
+        float mean = 0.0f;
+        for (int i = 0; i < 32; ++i) mean += x[i];
+        mean /= 32.0f;
+        float var = 0.0f;
+        for (int i = 0; i < 32; ++i) { const float d = x[i] - mean; var += d * d; }
+        const float inv = 1.0f / sqrt(var / 32.0f + 1e-6f);
+        for (int o = 0; o < 32; ++o) {
+            float sh = ba[o], sc = ba[32 + o];
+            for (int i = 0; i < 32; ++i) { sh += Wa[o * 32 + i] * c[i]; sc += Wa[(32 + o) * 32 + i] * c[i]; }
+            h[o] = ((x[o] - mean) * inv * lnw[o] + lnb[o]) * (1.0f + sc) + sh;
+        }
+        for (int o = 0; o < 32; ++o) {
+            float a = b1[o];
+            for (int i = 0; i < 32; ++i) a += W1[o * 32 + i] * h[i];
+            s[o] = a / (1.0f + exp(-a));
+        }
+        for (int o = 0; o < 32; ++o) {
+            float a = b2[o], g = ba[64 + o];
+            for (int i = 0; i < 32; ++i) { a += W2[o * 32 + i] * s[i]; g += Wa[(64 + o) * 32 + i] * c[i]; }
+            h[o] = g * a;
+        }
+        for (int o = 0; o < 32; ++o) x[o] += h[o];
+    }
+    float q = 0.0f;
+    for (int i = 0; i < 32; ++i) q += x[i] * x[i];
+    const float r = rsqrt(q / 32.0f + 1e-6f);
+    const uint y = (L / npw) * p.ps + pp / p.ps, xx = (L % npw) * p.ps + pp % p.ps;
+    for (int o = 0; o < 3; ++o) {
+        float a = W[NX_FLB + o];
+        for (int i = 0; i < 32; ++i) a += W[NX_FL + o * 32 + i] * (x[i] * r * W[NX_FN + i]);
+        const size_t at = (size_t(y) * p.w + xx) * 3 + o;
+        rgbf[at] = a;
+        rgb8[at] = uchar(127.5f * (clamp(a, -1.0f, 1.0f) + 1.0f));
+    }
+}
+// X fp32 -> fp16 divided by one power of two (mx); rs[i] *= that power of two (second operand scale into the GEMM epilogue)
+kernel void scale_half(device const float* X [[buffer(0)]], device const uint* mx [[buffer(1)]], device half* Y [[buffer(2)]],
+                       constant uint& n [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < n) Y[gid] = half(X[gid] / pow2_scale(as_type<float>(mx[0])));
+}
+kernel void rs_mul(device float* rs [[buffer(0)]], device const uint* mx [[buffer(1)]], constant uint& n [[buffer(2)]],
+                   uint gid [[thread_position_in_grid]]) {
+    if (gid < n) rs[gid] *= pow2_scale(as_type<float>(mx[0]));
 }
