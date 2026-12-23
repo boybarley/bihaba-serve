@@ -7,6 +7,8 @@
 //                               the best variant >= 95% of MLX fp16 on the same shapes (6.72 / 6.83 / 6.49 TFLOP/s).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include <CommonCrypto/CommonDigest.h>
 #include "noise.h"
 
@@ -22,6 +24,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <tuple>
 #include <random>
 #include <string>
 #include <vector>
@@ -971,6 +974,23 @@ static std::vector<uint32_t> kunci_gs() {
     return mage::key_words_from_u64(20260720ULL);
 }
 
+// Steps of the official sampler. After each DiT forward, on_v sees the velocity; then the diffusers FlowMatchEuler
+// step as the official pipeline runs it: latent bf16, model output bf16; (sigma_next - sigma) is a 0-dim float32
+// tensor, so dt * v is computed in bf16 (dt rounded to bf16, product rounded to bf16), added to the float32 latent,
+// and the result rounded back to bf16.
+static void denoise(Eng& e, const Dit& M, Kerja& K, std::vector<float>& xs, const std::vector<float>& sg,
+                    const std::function<void(int, const float*)>& on_v) {
+    for (size_t i = 0; i + 1 < sg.size(); ++i) {
+        memcpy(K.x.contents, xs.data(), xs.size() * 4);
+        maju(e, M, K, sg[i]);
+        const float* v = (const float*)K.vout.contents;
+        if (on_v) on_v(int(i), v);
+        const float dt = mage::bf16_round(sg[i + 1] - sg[i]);
+        for (size_t j = 0; j < xs.size(); ++j)
+            xs[j] = mage::bf16_round(xs[j] + mage::bf16_round(dt * mage::bf16_round(v[j])));
+    }
+}
+
 // --uji-gambar MODEL_DIR ACUAN32_DIR BLOK32_DIR: the whole image path except the text encoder (its output comes from
 // the reference): watermarked noise for seed 42, scheduler sigmas, 4 DiT steps with the official bf16 latent update,
 // VAE. Thresholds: noise equal to the reference in every value, sigmas equal, image PSNR >= 40 dB against the fp32
@@ -1014,10 +1034,7 @@ static int uji_gambar(Eng& e, const std::string& model, const std::string& a32, 
     memcpy(K.ctx.contents, ctx.data(), ctx.size() * 4);
     auto jalan = [&](bool cek) {
         std::vector<float> xs = x;
-        for (int i = 0; i < 4; ++i) {
-            memcpy(K.x.contents, xs.data(), xs.size() * 4);
-            maju(e, M, K, sg[i]);
-            const float* v = (const float*)K.vout.contents;
+        denoise(e, M, K, xs, sg, [&](int i, const float* v) {
             if (cek) {
                 const std::vector<float> rv = A.baca("v_" + std::to_string(i));
                 const double c = kosinus(v, rv.data(), rv.size());
@@ -1025,13 +1042,7 @@ static int uji_gambar(Eng& e, const std::string& model, const std::string& a32, 
                 printf("  langkah %d: kosinus velocity %.7f (bf16 resmi %.6f) %s\n", i, c, resmi[i], c >= resmi[i] ? "" : "<");
                 ok &= c >= resmi[i];
             }
-            // diffusers FlowMatchEuler step as the official pipeline runs it: latent bf16, model output bf16;
-            // (sigma_next - sigma) is a 0-dim float32 tensor, so dt * v is computed in bf16 (dt rounded to bf16, product
-            // rounded to bf16), added to the float32 latent, and the result rounded back to bf16
-            const float dt = mage::bf16_round(sg[i + 1] - sg[i]);
-            for (size_t j = 0; j < xs.size(); ++j)
-                xs[j] = mage::bf16_round(xs[j] + mage::bf16_round(dt * mage::bf16_round(v[j])));
-        }
+        });
         memcpy(KV.z.contents, xs.data(), xs.size() * 4);
         vae_decode(e, V, KV);
     };
@@ -1054,6 +1065,105 @@ static int uji_gambar(Eng& e, const std::string& model, const std::string& a32, 
     return ok ? 0 : 1;
 }
 
+// PNG RGB8 via ImageIO, written to a new file with mode 0600 (never through a symlink).
+static bool tulis_png(const std::string& path, const uint8_t* rgb, int W, int H) {
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CFDataRef px = CFDataCreate(nullptr, rgb, CFIndex(size_t(W) * H * 3));
+    CGDataProviderRef pv = CGDataProviderCreateWithCFData(px);
+    CGImageRef img = CGImageCreate(W, H, 8, 24, size_t(W) * 3, cs, kCGBitmapByteOrderDefault | kCGImageAlphaNone,
+                                   pv, nullptr, false, kCGRenderingIntentDefault);
+    CFMutableDataRef out = CFDataCreateMutable(nullptr, 0);
+    CGImageDestinationRef d = CGImageDestinationCreateWithData(out, CFSTR("public.png"), 1, nullptr);
+    bool ok = img && d;
+    if (ok) { CGImageDestinationAddImage(d, img, nullptr); ok = CGImageDestinationFinalize(d); }
+    if (ok) {
+        const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        const CFIndex n = CFDataGetLength(out);
+        ok = fd >= 0 && write(fd, CFDataGetBytePtr(out), size_t(n)) == ssize_t(n);
+        if (fd >= 0) close(fd);
+    }
+    if (d) CFRelease(d);
+    CFRelease(out);
+    if (img) CGImageRelease(img);
+    CGDataProviderRelease(pv); CFRelease(px); CGColorSpaceRelease(cs);
+    return ok;
+}
+
+// --daemon MODEL_DIR: DiT + VAE loaded once; one JSON request per line on stdin, one JSON reply per line on stdout.
+//   {"txt": "/abs/te.f32", "tokens": T, "seed": 42, "width": 1024, "height": 1024, "steps": 4, "shift": 6.0,
+//    "out": "/abs/out.png"}
+// txt = text-encoder output after drop_idx, f32 [T, 2560] (bihaba-transformer cmd "hidden"). The content gate runs
+// BEFORE this, in the caller (python/bihaba_serve/mage.py); this daemon only draws. Noise always carries the
+// Gaussian-Shading watermark. Sizes: multiples of 512 px from 512 to 2048 (the VAE attends 32x32-latent patches);
+// only 1024x1024 is verified against the official pipeline so far.
+static int daemon_mode(Eng& e, const std::string& model) {
+    Dit M; muat_dit(e, model, M);
+    Vae V; muat_vae(e, model, V);
+    const std::vector<uint32_t> key = kunci_gs();
+    std::map<std::tuple<int, int, int>, Kerja> kerja;
+    std::map<std::pair<int, int>, VaeKerja> kerja_vae;
+    printf("{\"ready\":true,\"engine\":\"bihaba-mage\",\"ctx\":%d}\n", M.Ctx);
+    fflush(stdout);
+    char* line = nullptr; size_t cap = 0; ssize_t n;
+    while ((n = getline(&line, &cap, stdin)) > 0) {
+        @autoreleasepool {
+            auto balas = [](NSDictionary* o) {
+                NSData* j = [NSJSONSerialization dataWithJSONObject:o options:0 error:nil];
+                printf("%.*s\n", int(j.length), (const char*)j.bytes); fflush(stdout);
+            };
+            NSDictionary* r = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:size_t(n)] options:0 error:nil];
+            if (![r isKindOfClass:[NSDictionary class]]) { balas(@{@"done": @YES, @"error": @"request bukan JSON"}); continue; }
+            const auto t0 = std::chrono::steady_clock::now();
+            NSString* txt = r[@"txt"]; NSString* out = r[@"out"];
+            const int T = [r[@"tokens"] intValue], W = r[@"width"] ? [r[@"width"] intValue] : 1024;
+            const int H = r[@"height"] ? [r[@"height"] intValue] : 1024, steps = r[@"steps"] ? [r[@"steps"] intValue] : 4;
+            const float shift = r[@"shift"] ? [r[@"shift"] floatValue] : 6.0f;
+            const uint32_t seed = uint32_t([r[@"seed"] unsignedLongLongValue]);
+            std::string err;
+            if (![txt isKindOfClass:[NSString class]] || ![out isKindOfClass:[NSString class]] || ![txt hasPrefix:@"/"] || ![out hasPrefix:@"/"])
+                err = "txt dan out harus path absolut";
+            else if (T < 1 || T > 4096) err = "tokens harus 1..4096";
+            else if (W % 512 || H % 512 || W < 512 || H < 512 || W > 2048 || H > 2048) err = "ukuran harus kelipatan 512 dari 512 sampai 2048";
+            else if (steps < 1 || steps > 50 || !(shift > 0)) err = "steps 1..50, shift > 0";
+            std::vector<float> ctx;
+            if (err.empty()) {
+                ctx.resize(size_t(T) * M.Ctx);
+                FILE* f = fopen([txt UTF8String], "rb");
+                if (!f || fread(ctx.data(), 4, ctx.size(), f) != ctx.size()) err = "file txt tidak bisa dibaca atau ukurannya bukan tokens x ctx";
+                if (f) fclose(f);
+            }
+            if (!err.empty()) { balas(@{@"done": @YES, @"error": [NSString stringWithUTF8String:err.c_str()]}); continue; }
+            const int hh = H / 16, ww = W / 16;
+            auto kk = kerja.find({T, hh, ww});
+            if (kk == kerja.end()) {
+                if (kerja.size() >= 4) kerja.clear();    // only a few shapes stay allocated
+                kk = kerja.emplace(std::make_tuple(T, hh, ww), siapkan(e, M, T, hh, ww)).first;
+            }
+            auto kv = kerja_vae.find({hh, ww});
+            if (kv == kerja_vae.end()) {
+                if (kerja_vae.size() >= 2) kerja_vae.clear();
+                kv = kerja_vae.emplace(std::make_pair(hh, ww), siapkan_vae(e, hh, ww)).first;
+            }
+            Kerja& K = kk->second; VaeKerja& KV = kv->second;
+            memcpy(K.ctx.contents, ctx.data(), ctx.size() * 4);
+            std::vector<float> xs = mage::encode_noise(128, hh, ww, key, seed, sha256s);
+            const auto t1 = std::chrono::steady_clock::now();
+            denoise(e, M, K, xs, mage::sigmas(steps, shift), nullptr);
+            const auto t2 = std::chrono::steady_clock::now();
+            memcpy(KV.z.contents, xs.data(), xs.size() * 4);
+            vae_decode(e, V, KV);
+            const auto t3 = std::chrono::steady_clock::now();
+            const bool ok = tulis_png([out UTF8String], (const uint8_t*)KV.rgb8.contents, W, H);
+            auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            if (!ok) balas(@{@"done": @YES, @"error": @"PNG gagal ditulis"});
+            else balas(@{@"done": @YES, @"ms": @(ms(t0, std::chrono::steady_clock::now())), @"noise_ms": @(ms(t0, t1)),
+                         @"dit_ms": @(ms(t1, t2)), @"vae_ms": @(ms(t2, t3)), @"width": @(W), @"height": @(H)});
+        }
+    }
+    free(line);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         Eng e;
@@ -1067,7 +1177,8 @@ int main(int argc, char** argv) {
             else if (std::string(argv[i]) == "--uji-dit" && i + 2 < argc) return uji_dit(e, argv[i + 1], argv[i + 2]);
             else if (std::string(argv[i]) == "--uji-vae" && i + 2 < argc) return uji_vae(e, argv[i + 1], argv[i + 2]);
             else if (std::string(argv[i]) == "--uji-gambar" && i + 3 < argc) return uji_gambar(e, argv[i + 1], argv[i + 2], argv[i + 3]);
-        fprintf(stderr, "pemakaian: bihaba-mage --uji-gemm | --uji-attn | --uji-dit MODEL_DIR ACUAN_DIR | --uji-vae MODEL_DIR ACUAN32_DIR | --uji-gambar MODEL_DIR ACUAN32_DIR BLOK32_DIR\n");
+            else if (std::string(argv[i]) == "--daemon" && i + 1 < argc) return daemon_mode(e, argv[i + 1]);
+        fprintf(stderr, "pemakaian: bihaba-mage --daemon MODEL_DIR | --uji-gemm | --uji-attn | --uji-dit MODEL_DIR ACUAN_DIR | --uji-vae MODEL_DIR ACUAN32_DIR | --uji-gambar MODEL_DIR ACUAN32_DIR BLOK32_DIR\n");
         return 2;
     }
 }
