@@ -1,6 +1,9 @@
 """Uji /v1/images/generations di server bihaba-serve sungguhan (python3 sistem, seperti produksi).
 
-    ~/ink-env/bin/python scripts/mage/cek_mage_server.py ~/models/Mage-Flow ~/bihaba-acuan/mageflow
+    ~/ink-env/bin/python scripts/mage/cek_mage_server.py ~/models/Mage-Flow ~/bihaba-acuan/mageflow [MODEL_CHAT]
+
+Server butuh satu model chat (--model); default ~/models/Inkling-2-Mini-kisi-4bit.kisi4. Gambar adalah slot opsional
+di sampingnya, seperti STT dan TTS.
 
 Ambang (ditetapkan sebelum mengukur):
   aman      200, satu PNG 1024x1024, PSNR >= 40 dB terhadap kebenaran fp32 acuan32te_1024 (seed 42), total <= 12 s
@@ -38,16 +41,19 @@ def post(body):
 
 def main():
     model, acuan = (os.path.expanduser(a) for a in sys.argv[1:3])
+    chat = os.path.expanduser(sys.argv[3] if len(sys.argv) > 3 else "~/models/Inkling-2-Mini-kisi-4bit.kisi4")
     env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "python"))
-    srv = subprocess.Popen(["python3", "-m", "bihaba_serve.cli", "serve", "--image-model", model, "--port", str(PORT)],
+    srv = subprocess.Popen(["python3", "-m", "bihaba_serve.cli", "serve", "--model", chat, "--image-model", model, "--port", str(PORT)],
                            env=env)
     try:
-        for _ in range(100):
+        for _ in range(600):
+            if srv.poll() is not None:
+                sys.exit("server berhenti sebelum siap (kode %s)" % srv.returncode)
             try:
                 urllib.request.urlopen("http://127.0.0.1:%d/health" % PORT, timeout=1)
                 break
             except Exception:
-                time.sleep(0.2)
+                time.sleep(0.5)
         lulus = True
         prompt = "Pemandangan pelabuhan Sabang saat matahari terbit, foto realistis"
         code, r, dt = post({"prompt": prompt, "seed": 42})
