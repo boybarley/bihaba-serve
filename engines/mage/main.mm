@@ -460,6 +460,17 @@ static Kerja siapkan(Eng& e, const Dit& M, int T, int h, int w) {
     return K;
 }
 
+// BIHABA_MAGE_DEBUG=1: after the prologue and after every stage of block 0, finish the command buffer and print the
+// number of non-finite values and max |x| of the stage's output (to find where a NaN starts).
+static void statistik(const char* nama, id<MTLBuffer> b, size_t n, bool half16) {
+    size_t bad = 0; double mx = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const float v = half16 ? h2f(((const uint16_t*)b.contents)[i]) : ((const float*)b.contents)[i];
+        if (!std::isfinite(v)) ++bad; else mx = std::max(mx, double(std::fabs(v)));
+    }
+    fprintf(stderr, "  [debug] %-22s n=%zu bukan-hingga=%zu maks|x|=%.4g\n", nama, n, bad, mx);
+}
+
 // One DiT forward: K.x (image latent tokens), K.ctx (text-encoder output), sigma -> K.vout (velocity).
 // snap: when set, called after every block with (block, h_img, h_txt) on a finished command buffer (checks only).
 static void maju(Eng& e, const Dit& M, Kerja& K, float sigma,
@@ -473,6 +484,11 @@ static void maju(Eng& e, const Dit& M, Kerja& K, float sigma,
         [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
         cb = [e.q commandBuffer]; E.c = [cb computeCommandEncoder];
     };
+    static const bool dbg = getenv("BIHABA_MAGE_DEBUG") && getenv("BIHABA_MAGE_DEBUG")[0] == '1';
+    auto cek = [&](const char* nama, id<MTLBuffer> b, size_t n, bool h16 = false) {
+        if (!dbg) return;
+        putus(); statistik(nama, b, n, h16);
+    };
     // timestep embedding, modulation vectors (M = 1 GEMMs)
     E.rows(K.proj, 0, nil, 0, nil, 0, K.t16, 0, K.trs, 0, 1, 256, 0);
     E.gemm(K.t16, 0, K.trs, 0, M.t1, K.tmp, 0, 1);
@@ -484,11 +500,14 @@ static void maju(Eng& e, const Dit& M, Kerja& K, float sigma,
         E.gemm(K.temb16, 0, K.trs, 0, M.blok[b].txt_mod, K.mods, (b * 2 + 1) * 6 * D * 4, 1);
     }
     E.gemm(K.temb16, 0, K.trs, 0, M.norm_out, K.nout, 0, 1);
+    cek("proj waktu", K.proj, 256); cek("temb", K.temb, D); cek("silu(temb) fp16", K.temb16, D, true);
+    cek("mods", K.mods, M.blok.size() * 2 * 6 * D); cek("norm_out emb", K.nout, 2 * D);
     // inputs
     E.rows(K.x, 0, nil, 0, nil, 0, K.a16, 0, K.rs, 0, Li, M.Cin, 0);
     E.gemm(K.a16, 0, K.rs, 0, M.img_in, K.himg, 0, Li);
     E.rows(K.ctx, 0, M.txt_norm, 0, nil, 0, K.a16, 0, K.rs, 0, T, M.Ctx, 4);
     E.gemm(K.a16, 0, K.rs, 0, M.txt_in, K.htxt, 0, T);
+    cek("img_in -> h_img", K.himg, size_t(Li) * D); cek("txt_in -> h_txt", K.htxt, size_t(T) * D);
     const size_t md = size_t(6) * D * 4, d4 = size_t(D) * 4;   // bytes of one 6D modulation vector / one D chunk
     for (size_t b = 0; b < M.blok.size(); ++b) {
         const Blok& B = M.blok[b];
@@ -502,6 +521,7 @@ static void maju(Eng& e, const Dit& M, Kerja& K, float sigma,
         E.gemm(K.a16, 0, K.rs, 0, B.aq, K.qt, 0, T);
         E.gemm(K.a16, 0, K.rs, 0, B.ak, K.kt, 0, T);
         E.gemm(K.a16, 0, K.rs, 0, B.av, K.vt, 0, T);
+        if (b == 0) { cek("b0 q img", K.qi, size_t(Li) * D); cek("b0 v img", K.vi, size_t(Li) * D); cek("b0 q txt", K.qt, size_t(T) * D); }
         // q / k norm, RoPE, joint layout, per-head scales, fp16
         const uint32_t n3 = uint32_t(3 * H);
         [E.c setComputePipelineState:e.ps["zero_u32"]];              // per-head maxima start at 0 for every block
@@ -522,6 +542,7 @@ static void maju(Eng& e, const Dit& M, Kerja& K, float sigma,
         [E.c setBuffer:K.J offset:0 atIndex:0]; [E.c setBuffer:K.hs offset:0 atIndex:1]; [E.c setBuffer:K.JH offset:0 atIndex:2];
         [E.c setBytes:hl length:8 atIndex:3];
         [E.c dispatchThreads:MTLSizeMake(size_t(3) * H * Lj * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (b == 0) { cek("b0 joint fp32", K.J, size_t(3) * Lj * D); cek("b0 skala head", K.hs, 3 * H); cek("b0 joint fp16", K.JH, size_t(3) * Lj * D, true); }
         // joint attention
         struct { uint32_t L, H; float scale; uint32_t pad; } ap{uint32_t(Lj), uint32_t(H), 1.0f / std::sqrt(128.0f), 0};
         const size_t plane = size_t(H) * Lj * 128 * 2;
@@ -531,16 +552,20 @@ static void maju(Eng& e, const Dit& M, Kerja& K, float sigma,
         [E.c setBuffer:K.O offset:0 atIndex:4]; [E.c setBytes:&ap length:sizeof ap atIndex:5];
         [E.c dispatchThreadgroups:MTLSizeMake((Lj + 63) / 64, H, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         // output projections (text rows first in the joint order), gated residual
+        if (b == 0) cek("b0 attention O", K.O, size_t(Lj) * D);
         E.rows(K.O, 0, nil, 0, nil, 0, K.a16, 0, K.rs, 0, Lj, D, 0);
         E.gemm(K.a16, 0, K.rs, 0, B.aout, K.yt, 0, T);
         E.gemm(K.a16, size_t(T) * D * 2, K.rs, size_t(T) * 4, B.out, K.y, 0, Li);
         E.gate(K.himg, K.mods, mi + 2 * d4, K.y, Li, D);
         E.gate(K.htxt, K.mods, mt + 2 * d4, K.yt, T, D);
+        if (b == 0) { cek("b0 to_out", K.y, size_t(Li) * D); cek("b0 h_img + attn", K.himg, size_t(Li) * D); }
         // norm2 + modulation -> MLP (GELU tanh) -> gated residual
         E.rows(K.himg, 0, K.mods, mi + 4 * d4, K.mods, mi + 3 * d4, K.a16, 0, K.rs, 0, Li, D, 1);
         E.gemm(K.a16, 0, K.rs, 0, B.img_up, K.up, 0, Li);
+        if (b == 0) cek("b0 mlp naik", K.up, size_t(Li) * M.F);
         E.rows(K.up, 0, nil, 0, nil, 0, K.a16, 0, K.rs, 0, Li, M.F, 2);
         E.gemm(K.a16, 0, K.rs, 0, B.img_down, K.y, 0, Li);
+        if (b == 0) cek("b0 mlp turun", K.y, size_t(Li) * D);
         E.gate(K.himg, K.mods, mi + 5 * d4, K.y, Li, D);
         E.rows(K.htxt, 0, K.mods, mt + 4 * d4, K.mods, mt + 3 * d4, K.a16, 0, K.rs, 0, T, D, 1);
         E.gemm(K.a16, 0, K.rs, 0, B.txt_up, K.up, 0, T);
