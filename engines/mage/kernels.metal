@@ -295,3 +295,11 @@ GEMM16C(gemm16c_64x64k32_ld1, 64, 64, 32, 2, 2, 1)
 GEMM16C(gemm16c_64x64k32_ld2, 64, 64, 32, 2, 2, 2)
 GEMM16C(gemm16c_128x64k32_ld1, 128, 64, 32, 4, 2, 1)
 GEMM16C(gemm16c_64x128k32_ld2, 64, 128, 32, 2, 4, 2)
+
+// LD 1 measured best (6.16-6.23 TFLOP/s, 91-95% of MLX fp16). Next: more fragment reuse per simdgroup. A 32x64
+// simdgroup tile (TM 4, TN 8) loads 12 fragments per 32 multiplies instead of 8 per 16; and BK 64 halves the barriers.
+GEMM16C(gemm16c_64x128k32_ld1w22, 64, 128, 32, 2, 2, 1)
+GEMM16C(gemm16c_128x64k32_ld1w41, 128, 64, 32, 4, 1, 1)
+GEMM16C(gemm16c_64x64k32_ld1w21, 64, 64, 32, 2, 1, 1)
+GEMM16C(gemm16c_128x128k32_ld1w42, 128, 128, 32, 4, 2, 1)
+GEMM16C(gemm16c_64x64k64_ld1, 64, 64, 64, 2, 2, 1)

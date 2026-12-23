@@ -58,10 +58,10 @@ struct Varian { const char* nama; int bm, bn, threads, swz = 0; };
 static int uji_gemm(Eng& e) {
     // gemm16 / gemm16b variants measured in mage-gemm1/2 (best: gemm16b_64x64k16_s0, 5.3 TFLOP/s) stay compiled; only
     // the reference and the new candidates are timed here
-    const Varian var[] = {{"gemm16b_64x64k16_s0", 64, 64, 128, 0},  {"gemm16c_64x64k16_ld1", 64, 64, 128, 0},
-                          {"gemm16c_64x64k16_ld2", 64, 64, 128, 0}, {"gemm16c_64x64k32_ld1", 64, 64, 128, 0},
-                          {"gemm16c_64x64k32_ld2", 64, 64, 128, 0}, {"gemm16c_128x64k32_ld1", 128, 64, 256, 0},
-                          {"gemm16c_64x128k32_ld2", 64, 128, 256, 0}};
+    // measured: gemm16c LD 1 (per-lane fragment loads) is the best so far; the others stay compiled, not timed
+    const Varian var[] = {{"gemm16c_64x64k32_ld1", 64, 64, 128, 0},     {"gemm16c_64x128k32_ld1w22", 64, 128, 128, 0},
+                          {"gemm16c_128x64k32_ld1w41", 128, 64, 128, 0}, {"gemm16c_64x64k32_ld1w21", 64, 64, 64, 0},
+                          {"gemm16c_128x128k32_ld1w42", 128, 128, 256, 0}, {"gemm16c_64x64k64_ld1", 64, 64, 128, 0}};
     struct Bentuk { const char* nama; int M, N, K; double mlx; };
     const Bentuk bentuk[] = {{"q/k/v/out", 4128, 3072, 3072, 6.72}, {"mlp naik", 4128, 12288, 3072, 6.83},
                              {"mlp turun", 4128, 3072, 12288, 6.49}};
