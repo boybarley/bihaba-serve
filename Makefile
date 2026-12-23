@@ -5,9 +5,9 @@ FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framewo
 
 BUILD_DIR  := build
 
-.PHONY: all qwen35 kisi transformer supertonic inkling clean install uninstall
+.PHONY: all qwen35 kisi transformer supertonic inkling mage clean install uninstall
 
-all: qwen35 kisi transformer supertonic inkling
+all: qwen35 kisi transformer supertonic inkling mage
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -39,6 +39,12 @@ inkling: $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) engines/inkling/main.mm $(FRAMEWORKS) -o $(BUILD_DIR)/bihaba-inkling
 	@cp engines/inkling/kernels.metal $(BUILD_DIR)/inkling_kernels.metal
 	@echo "✓ Built $(BUILD_DIR)/bihaba-inkling"
+
+mage: $(BUILD_DIR)
+	@echo "▸ Compiling bihaba-mage (Mage-Flow image generation; stage 1: kernels)..."
+	$(CXX) $(CXXFLAGS) engines/mage/main.mm $(FRAMEWORKS) -o $(BUILD_DIR)/bihaba-mage
+	@cp engines/mage/kernels.metal $(BUILD_DIR)/mage_kernels.metal
+	@echo "✓ Built $(BUILD_DIR)/bihaba-mage"
 
 supertonic: $(BUILD_DIR)
 	@echo "▸ Compiling bihaba-supertonic (Supertonic 3 TTS, Metal + Accelerate, native TTS)..."
