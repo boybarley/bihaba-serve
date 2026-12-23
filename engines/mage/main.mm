@@ -62,7 +62,7 @@ static int uji_gemm(Eng& e) {
                           {"gemm16b_64x64k16_s0", 64, 64, 128, 0}, {"gemm16b_64x64k16_s1", 64, 64, 128, 1},
                           {"gemm16b_64x64k16_s2", 64, 64, 128, 2}, {"gemm16b_64x64k16_s1p", 64, 64, 128, 1},
                           {"gemm16b_64x64k32_s1p", 64, 64, 128, 1}, {"gemm16b_64x64k32_s2p", 64, 64, 128, 2},
-                          {"gemm16b_128x64k16_s1p", 128, 64, 256, 1}, {"gemm16b_64x128k32_s1p", 64, 128, 256, 1}};
+                          {"gemm16b_128x64k32_s1p", 128, 64, 256, 1}, {"gemm16b_64x128k32_s1p", 64, 128, 256, 1}};
     struct Bentuk { const char* nama; int M, N, K; double mlx; };
     const Bentuk bentuk[] = {{"q/k/v/out", 4128, 3072, 3072, 6.72}, {"mlp naik", 4128, 12288, 3072, 6.83},
                              {"mlp turun", 4128, 3072, 12288, 6.49}};
