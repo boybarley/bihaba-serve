@@ -8,10 +8,16 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <chrono>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <random>
 #include <string>
@@ -240,6 +246,383 @@ static int uji_attn(Eng& e) {
     return ok ? 0 : 1;
 }
 
+// ============================================================================================== DiT (stage 2)
+// Mage-Flow DiT: 12 double-stream blocks, D 3072, 24 heads x 128, MLP 4x (GELU tanh), 2-D multi-scale RoPE on image
+// tokens, timestep embedding with the bf16 rounding the model was trained with. Weights: the MLX 8-bit checkpoint
+// (~/models/Mage-Flow/transformer), dequantized once to fp16 through bf16 (as MLX rounds).
+struct Lin { id<MTLBuffer> w, b; int N = 0, K = 0; };
+struct Blok {
+    Lin img_mod, txt_mod, q, k, v, out, aq, ak, av, aout, img_up, img_down, txt_up, txt_down;
+    id<MTLBuffer> nq, nk, naq, nak;   // RMSNorm weights [128] fp32
+};
+struct Dit {
+    int D = 3072, H = 24, F = 12288, Cin = 128, Ctx = 2560;
+    Lin img_in, txt_in, t1, t2, norm_out, proj_out;
+    id<MTLBuffer> txt_norm;
+    std::vector<Blok> blok;
+};
+
+struct Safet {
+    void* base = nullptr; size_t size = 0; size_t data0 = 0;
+    NSDictionary* hdr = nil;
+    bool open(const std::string& path) {
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        struct stat st{}; fstat(fd, &st); size = size_t(st.st_size);
+        base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (base == MAP_FAILED) return false;
+        uint64_t n; memcpy(&n, base, 8); data0 = 8 + n;
+        NSData* d = [NSData dataWithBytesNoCopy:(char*)base + 8 length:n freeWhenDone:NO];
+        hdr = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        return hdr != nil;
+    }
+    NSDictionary* get(const std::string& k) const { return hdr[[NSString stringWithUTF8String:k.c_str()]]; }
+    const void* ptr(NSDictionary* t) const { return (const char*)base + data0 + [t[@"data_offsets"][0] unsignedLongLongValue]; }
+    size_t bytes(NSDictionary* t) const { return [t[@"data_offsets"][1] unsignedLongLongValue] - [t[@"data_offsets"][0] unsignedLongLongValue]; }
+};
+
+static void run1(Eng& e, const char* fn, std::initializer_list<id<MTLBuffer>> bufs, const void* p, size_t plen, size_t n) {
+    id<MTLCommandBuffer> cb = [e.q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:e.ps[fn]];
+    int i = 0;
+    for (id<MTLBuffer> b : bufs) [enc setBuffer:b offset:0 atIndex:i++];
+    [enc setBytes:p length:plen atIndex:i];
+    [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+}
+static id<MTLBuffer> salin(Eng& e, const void* p, size_t n) {
+    return [e.dev newBufferWithBytes:p length:std::max<size_t>(n, 4) options:MTLResourceStorageModeShared];
+}
+static id<MTLBuffer> vek_f32(Eng& e, const Safet& f, const std::string& nama) {    // bf16 or f32 vector -> f32
+    NSDictionary* t = f.get(nama);
+    if (!t) die("tensor tidak ada: " + nama);
+    const std::string dt = [t[@"dtype"] UTF8String];
+    const size_t nb = f.bytes(t);
+    if (dt == "F32") return salin(e, f.ptr(t), nb);
+    if (dt != "BF16") die(nama + ": dtype " + dt);
+    const uint32_t n = uint32_t(nb / 2);
+    id<MTLBuffer> src = salin(e, f.ptr(t), nb), out = [e.dev newBufferWithLength:size_t(n) * 4 options:MTLResourceStorageModeShared];
+    run1(e, "bf16_f32", {src, out}, &n, 4, n);
+    return out;
+}
+static Lin muat_lin(Eng& e, const Safet& f, const std::string& nama, bool bias = true) {
+    Lin L;
+    NSDictionary* w = f.get(nama + ".weight");
+    if (!w) die("tensor tidak ada: " + nama + ".weight");
+    NSArray* sh = w[@"shape"];
+    L.N = [sh[0] intValue];
+    const std::string dt = [w[@"dtype"] UTF8String];
+    NSDictionary* sc = f.get(nama + ".scales");
+    if (sc) {
+        NSDictionary* bi = f.get(nama + ".biases");
+        const int words = [sh[1] intValue], sc_cols = [sc[@"shape"][1] intValue];
+        L.K = words * 4;                                           // 8-bit: 4 values per U32 word
+        if (dt != "U32" || !bi || L.K % sc_cols) die(nama + ": format kuantisasi tak dikenal");
+        struct { uint32_t N, K, G; } p{uint32_t(L.N), uint32_t(L.K), uint32_t(L.K / sc_cols)};
+        if (p.G != 32 && p.G != 64 && p.G != 128) die(nama + ": grup " + std::to_string(p.G));
+        id<MTLBuffer> q = salin(e, f.ptr(w), f.bytes(w)), s = salin(e, f.ptr(sc), f.bytes(sc)), b = salin(e, f.ptr(bi), f.bytes(bi));
+        L.w = [e.dev newBufferWithLength:size_t(L.N) * L.K * 2 options:MTLResourceStorageModeShared];
+        run1(e, "deq8_half", {q, s, b, L.w}, &p, sizeof p, size_t(L.N) * words);
+    } else {
+        L.K = [sh[1] intValue];
+        if (dt != "BF16") die(nama + ": dtype " + dt);
+        const uint32_t n = uint32_t(size_t(L.N) * L.K);
+        id<MTLBuffer> src = salin(e, f.ptr(w), f.bytes(w));
+        L.w = [e.dev newBufferWithLength:size_t(n) * 2 options:MTLResourceStorageModeShared];
+        run1(e, "bf16_half", {src, L.w}, &n, 4, n);
+    }
+    if (L.K % 32) die(nama + ": K " + std::to_string(L.K) + " bukan kelipatan 32");
+    if (bias && f.get(nama + ".bias")) L.b = vek_f32(e, f, nama + ".bias");
+    return L;
+}
+static void muat_dit(Eng& e, const std::string& dir, Dit& M) {
+    Safet f;
+    const std::string path = dir + "/transformer/diffusion_pytorch_model.safetensors";
+    if (!f.open(path)) die("tidak bisa membuka " + path);
+    auto t0 = std::chrono::steady_clock::now();
+    M.img_in = muat_lin(e, f, "img_in");
+    M.txt_in = muat_lin(e, f, "txt_in");
+    M.txt_norm = vek_f32(e, f, "txt_norm.weight");
+    M.t1 = muat_lin(e, f, "time_text_embed.timestep_embedder.linear_1");
+    M.t2 = muat_lin(e, f, "time_text_embed.timestep_embedder.linear_2");
+    M.norm_out = muat_lin(e, f, "norm_out.linear");
+    M.proj_out = muat_lin(e, f, "proj_out");
+    for (int i = 0;; ++i) {
+        const std::string b = "transformer_blocks." + std::to_string(i) + ".";
+        if (!f.get(b + "img_mod.1.weight")) break;
+        Blok k;
+        k.img_mod = muat_lin(e, f, b + "img_mod.1");     k.txt_mod = muat_lin(e, f, b + "txt_mod.1");
+        k.q = muat_lin(e, f, b + "attn.to_q");           k.k = muat_lin(e, f, b + "attn.to_k");
+        k.v = muat_lin(e, f, b + "attn.to_v");           k.out = muat_lin(e, f, b + "attn.to_out.0");
+        k.aq = muat_lin(e, f, b + "attn.add_q_proj");    k.ak = muat_lin(e, f, b + "attn.add_k_proj");
+        k.av = muat_lin(e, f, b + "attn.add_v_proj");    k.aout = muat_lin(e, f, b + "attn.to_add_out");
+        k.img_up = muat_lin(e, f, b + "img_mlp.net.0.proj"); k.img_down = muat_lin(e, f, b + "img_mlp.net.2");
+        k.txt_up = muat_lin(e, f, b + "txt_mlp.net.0.proj"); k.txt_down = muat_lin(e, f, b + "txt_mlp.net.2");
+        k.nq = vek_f32(e, f, b + "attn.norm_q.weight");   k.nk = vek_f32(e, f, b + "attn.norm_k.weight");
+        k.naq = vek_f32(e, f, b + "attn.norm_added_q.weight"); k.nak = vek_f32(e, f, b + "attn.norm_added_k.weight");
+        M.blok.push_back(k);
+    }
+    munmap(f.base, f.size);
+    if (M.blok.empty()) die("tidak ada transformer_blocks di " + path);
+    fprintf(stderr, "▸ DiT: %zu blok, bobot fp16 siap dalam %.1f s\n", M.blok.size(),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
+// timestep projection with the training-time rounding: sigma, the frequency table and the sinusoid in bf16
+static float bf16r(float v) { uint32_t u; memcpy(&u, &v, 4); u += 0x7FFFu + ((u >> 16) & 1u); u &= 0xFFFF0000u; memcpy(&v, &u, 4); return v; }
+static std::vector<float> proj_waktu(float sigma) {
+    const int half = 128;
+    std::vector<float> out(256);
+    const float sb = bf16r(sigma);
+    for (int i = 0; i < half; ++i) {
+        const float ex = -std::log(10000.0f) * float(i) / float(half);
+        const float a = (sb * bf16r(std::exp(ex))) * 1000.0f;
+        out[i] = bf16r(std::cos(a));             // flip_sin_to_cos: [cos, sin]
+        out[half + i] = bf16r(std::sin(a));
+    }
+    return out;
+}
+// RoPE cos / sin per image token (h x w grid, frame 0) and pair index: axes 16 / 56 / 56 (8 / 28 / 28 pairs),
+// scale_rope: row r -> position r - (h - h/2), column c -> c - (w - w/2); angle = pos / 10000^(2j / dim)
+static std::vector<float> tabel_rope(int h, int w) {
+    std::vector<float> t(size_t(h) * w * 128);
+    const int axes[3] = {16, 56, 56};
+    for (int r = 0; r < h; ++r)
+        for (int c = 0; c < w; ++c) {
+            float* o = &t[(size_t(r) * w + c) * 128];
+            int j = 0;
+            for (int a = 0; a < 3; ++a) {
+                const int pos = a == 0 ? 0 : a == 1 ? r - (h - h / 2) : c - (w - w / 2);
+                for (int i = 0; i < axes[a] / 2; ++i, ++j) {
+                    const float inv = 1.0f / std::pow(10000.0f, float(2 * i) / float(axes[a]));
+                    const float ang = float(pos) * inv;
+                    o[2 * j] = std::cos(ang); o[2 * j + 1] = std::sin(ang);
+                }
+            }
+        }
+    return t;
+}
+
+// Encoder helpers -------------------------------------------------------------------------------------------------
+struct Enc {
+    Eng& e; id<MTLComputeCommandEncoder> c;
+    void gemm(id<MTLBuffer> A, size_t aoff, id<MTLBuffer> rs, size_t rsoff, const Lin& L, id<MTLBuffer> C, size_t coff, int M) {
+        GemmP p{uint32_t(M), uint32_t(L.N), uint32_t(L.K), L.b ? 1u : 0u};
+        [c setComputePipelineState:e.ps["gemm16c_64x64k32_ld1"]];
+        [c setBuffer:A offset:aoff atIndex:0]; [c setBuffer:L.w offset:0 atIndex:1];
+        [c setBuffer:rs offset:rsoff atIndex:2]; [c setBuffer:(L.b ? L.b : L.w) offset:0 atIndex:3];
+        [c setBuffer:C offset:coff atIndex:4]; [c setBytes:&p length:sizeof p atIndex:5];
+        [c dispatchThreadgroups:MTLSizeMake((L.N + 63) / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    void rows(id<MTLBuffer> X, size_t xoff, id<MTLBuffer> a, size_t aoff, id<MTLBuffer> b, size_t boff, id<MTLBuffer> Y,
+              size_t yoff, id<MTLBuffer> rs, size_t rsoff, int R, int C, uint32_t mode, float eps = 1e-6f) {
+        struct { uint32_t C, mode; float eps; uint32_t pad; } p{uint32_t(C), mode, eps, 0};
+        [c setComputePipelineState:e.ps["rows_half"]];
+        [c setBuffer:X offset:xoff atIndex:0]; [c setBuffer:(a ? a : X) offset:aoff atIndex:1];
+        [c setBuffer:(b ? b : X) offset:boff atIndex:2]; [c setBuffer:Y offset:yoff atIndex:3];
+        [c setBuffer:rs offset:rsoff atIndex:4]; [c setBytes:&p length:sizeof p atIndex:5];
+        [c dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    void gate(id<MTLBuffer> H, id<MTLBuffer> g, size_t goff, id<MTLBuffer> Y, int R, int C) {
+        struct { uint32_t R, C; } p{uint32_t(R), uint32_t(C)};
+        [c setComputePipelineState:e.ps["gate_add"]];
+        [c setBuffer:H offset:0 atIndex:0]; [c setBuffer:g offset:goff atIndex:1]; [c setBuffer:Y offset:0 atIndex:2];
+        [c setBytes:&p length:sizeof p atIndex:3];
+        [c dispatchThreads:MTLSizeMake(size_t(R) * C / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+};
+
+struct Kerja {                                   // buffers of one forward for T text + Li image tokens
+    int T = 0, Li = 0, h = 0, w = 0;
+    id<MTLBuffer> x, ctx, himg, htxt, a16, rs, rs2, qi, ki, vi, qt, kt, vt, J, JH, mx, hs, O, y, yt, up, temb, temb16,
+        mods, nout, vout, cs, proj, t16, trs, tmp;
+};
+static Kerja siapkan(Eng& e, const Dit& M, int T, int h, int w) {
+    Kerja K; K.T = T; K.h = h; K.w = w; K.Li = h * w;
+    const int Li = K.Li, Lj = T + Li, D = M.D;
+    auto buf = [&](size_t n) { return [e.dev newBufferWithLength:std::max<size_t>(n, 16) options:MTLResourceStorageModeShared]; };
+    K.x = buf(size_t(Li) * M.Cin * 4); K.ctx = buf(size_t(T) * M.Ctx * 4);
+    K.himg = buf(size_t(Li) * D * 4); K.htxt = buf(size_t(T) * D * 4);
+    K.a16 = buf(size_t(std::max(Lj, Li)) * M.F * 2); K.rs = buf(size_t(Lj) * 4); K.rs2 = buf(size_t(Lj) * 4);
+    K.qi = buf(size_t(Li) * D * 4); K.ki = buf(size_t(Li) * D * 4); K.vi = buf(size_t(Li) * D * 4);
+    K.qt = buf(size_t(T) * D * 4); K.kt = buf(size_t(T) * D * 4); K.vt = buf(size_t(T) * D * 4);
+    K.J = buf(size_t(3) * Lj * D * 4); K.JH = buf(size_t(3) * Lj * D * 2);
+    K.mx = buf(3 * M.H * 4); K.hs = buf(3 * M.H * 4);
+    K.O = buf(size_t(Lj) * D * 4); K.y = buf(size_t(Li) * D * 4); K.yt = buf(size_t(T) * D * 4);
+    K.up = buf(size_t(Li) * M.F * 4);
+    K.temb = buf(D * 4); K.temb16 = buf(D * 2); K.t16 = buf(256 * 2); K.trs = buf(16); K.proj = buf(256 * 4); K.tmp = buf(D * 4);
+    K.mods = buf(size_t(M.blok.size()) * 2 * 6 * D * 4); K.nout = buf(2 * D * 4);
+    K.vout = buf(size_t(Li) * M.Cin * 4);
+    const std::vector<float> tb = tabel_rope(h, w);
+    K.cs = salin(e, tb.data(), tb.size() * 4);
+    return K;
+}
+
+// One DiT forward: K.x (image latent tokens), K.ctx (text-encoder output), sigma -> K.vout (velocity).
+// snap: when set, called after every block with (block, h_img, h_txt) on a finished command buffer (checks only).
+static void maju(Eng& e, const Dit& M, Kerja& K, float sigma,
+                 const std::function<void(int, id<MTLBuffer>, id<MTLBuffer>)>& snap = nullptr) {
+    const int D = M.D, H = M.H, T = K.T, Li = K.Li, Lj = T + Li;
+    const std::vector<float> pw = proj_waktu(sigma);
+    memcpy(K.proj.contents, pw.data(), 256 * 4);
+    id<MTLCommandBuffer> cb = [e.q commandBuffer];
+    Enc E{e, [cb computeCommandEncoder]};
+    auto putus = [&]() {                         // end the command buffer (for snapshots) and start a new one
+        [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        cb = [e.q commandBuffer]; E.c = [cb computeCommandEncoder];
+    };
+    // timestep embedding, modulation vectors (M = 1 GEMMs)
+    E.rows(K.proj, 0, nil, 0, nil, 0, K.t16, 0, K.trs, 0, 1, 256, 0);
+    E.gemm(K.t16, 0, K.trs, 0, M.t1, K.tmp, 0, 1);
+    E.rows(K.tmp, 0, nil, 0, nil, 0, K.temb16, 0, K.trs, 0, 1, D, 3);
+    E.gemm(K.temb16, 0, K.trs, 0, M.t2, K.temb, 0, 1);
+    E.rows(K.temb, 0, nil, 0, nil, 0, K.temb16, 0, K.trs, 0, 1, D, 3);         // SiLU(temb)
+    for (size_t b = 0; b < M.blok.size(); ++b) {
+        E.gemm(K.temb16, 0, K.trs, 0, M.blok[b].img_mod, K.mods, (b * 2) * 6 * D * 4, 1);
+        E.gemm(K.temb16, 0, K.trs, 0, M.blok[b].txt_mod, K.mods, (b * 2 + 1) * 6 * D * 4, 1);
+    }
+    E.gemm(K.temb16, 0, K.trs, 0, M.norm_out, K.nout, 0, 1);
+    // inputs
+    E.rows(K.x, 0, nil, 0, nil, 0, K.a16, 0, K.rs, 0, Li, M.Cin, 0);
+    E.gemm(K.a16, 0, K.rs, 0, M.img_in, K.himg, 0, Li);
+    E.rows(K.ctx, 0, M.txt_norm, 0, nil, 0, K.a16, 0, K.rs, 0, T, M.Ctx, 4);
+    E.gemm(K.a16, 0, K.rs, 0, M.txt_in, K.htxt, 0, T);
+    const size_t md = size_t(6) * D * 4, d4 = size_t(D) * 4;   // bytes of one 6D modulation vector / one D chunk
+    for (size_t b = 0; b < M.blok.size(); ++b) {
+        const Blok& B = M.blok[b];
+        const size_t mi = b * 2 * md, mt = mi + md;            // [shift1, scale1, gate1, shift2, scale2, gate2]
+        // norm1 + modulation -> q / k / v of both streams
+        E.rows(K.himg, 0, K.mods, mi + d4, K.mods, mi, K.a16, 0, K.rs, 0, Li, D, 1);
+        E.gemm(K.a16, 0, K.rs, 0, B.q, K.qi, 0, Li);
+        E.gemm(K.a16, 0, K.rs, 0, B.k, K.ki, 0, Li);
+        E.gemm(K.a16, 0, K.rs, 0, B.v, K.vi, 0, Li);
+        E.rows(K.htxt, 0, K.mods, mt + d4, K.mods, mt, K.a16, 0, K.rs, 0, T, D, 1);
+        E.gemm(K.a16, 0, K.rs, 0, B.aq, K.qt, 0, T);
+        E.gemm(K.a16, 0, K.rs, 0, B.ak, K.kt, 0, T);
+        E.gemm(K.a16, 0, K.rs, 0, B.av, K.vt, 0, T);
+        // q / k norm, RoPE, joint layout, per-head scales, fp16
+        const uint32_t n3 = uint32_t(3 * H);
+        [E.c setComputePipelineState:e.ps["zero_u32"]];              // per-head maxima start at 0 for every block
+        [E.c setBuffer:K.mx offset:0 atIndex:0]; [E.c setBytes:&n3 length:4 atIndex:1];
+        [E.c dispatchThreads:MTLSizeMake(n3, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        struct { uint32_t T, Li, H; float eps; } pp{uint32_t(T), uint32_t(Li), uint32_t(H), 1e-6f};
+        [E.c setComputePipelineState:e.ps["qkv_prep"]];
+        id<MTLBuffer> pb[] = {K.qi, K.ki, K.vi, K.qt, K.kt, K.vt, B.nq, B.nk, B.naq, B.nak, K.cs, K.J, K.mx};
+        for (int i = 0; i < 13; ++i) [E.c setBuffer:pb[i] offset:0 atIndex:i];
+        [E.c setBytes:&pp length:sizeof pp atIndex:13];
+        [E.c dispatchThreadgroups:MTLSizeMake((H + 7) / 8, Lj, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        const uint32_t Hh = uint32_t(H);
+        [E.c setComputePipelineState:e.ps["head_scales"]];
+        [E.c setBuffer:K.mx offset:0 atIndex:0]; [E.c setBuffer:K.hs offset:0 atIndex:1]; [E.c setBytes:&Hh length:4 atIndex:2];
+        [E.c dispatchThreads:MTLSizeMake(3 * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        const uint32_t hl[2] = {uint32_t(H), uint32_t(Lj)};
+        [E.c setComputePipelineState:e.ps["joint_half"]];
+        [E.c setBuffer:K.J offset:0 atIndex:0]; [E.c setBuffer:K.hs offset:0 atIndex:1]; [E.c setBuffer:K.JH offset:0 atIndex:2];
+        [E.c setBytes:hl length:8 atIndex:3];
+        [E.c dispatchThreads:MTLSizeMake(size_t(3) * H * Lj * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        // joint attention
+        struct { uint32_t L, H; float scale; uint32_t pad; } ap{uint32_t(Lj), uint32_t(H), 1.0f / std::sqrt(128.0f), 0};
+        const size_t plane = size_t(H) * Lj * 128 * 2;
+        [E.c setComputePipelineState:e.ps["attn16_s8k32"]];
+        [E.c setBuffer:K.JH offset:0 atIndex:0]; [E.c setBuffer:K.JH offset:plane atIndex:1];
+        [E.c setBuffer:K.JH offset:2 * plane atIndex:2]; [E.c setBuffer:K.hs offset:0 atIndex:3];
+        [E.c setBuffer:K.O offset:0 atIndex:4]; [E.c setBytes:&ap length:sizeof ap atIndex:5];
+        [E.c dispatchThreadgroups:MTLSizeMake((Lj + 63) / 64, H, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        // output projections (text rows first in the joint order), gated residual
+        E.rows(K.O, 0, nil, 0, nil, 0, K.a16, 0, K.rs, 0, Lj, D, 0);
+        E.gemm(K.a16, 0, K.rs, 0, B.aout, K.yt, 0, T);
+        E.gemm(K.a16, size_t(T) * D * 2, K.rs, size_t(T) * 4, B.out, K.y, 0, Li);
+        E.gate(K.himg, K.mods, mi + 2 * d4, K.y, Li, D);
+        E.gate(K.htxt, K.mods, mt + 2 * d4, K.yt, T, D);
+        // norm2 + modulation -> MLP (GELU tanh) -> gated residual
+        E.rows(K.himg, 0, K.mods, mi + 4 * d4, K.mods, mi + 3 * d4, K.a16, 0, K.rs, 0, Li, D, 1);
+        E.gemm(K.a16, 0, K.rs, 0, B.img_up, K.up, 0, Li);
+        E.rows(K.up, 0, nil, 0, nil, 0, K.a16, 0, K.rs, 0, Li, M.F, 2);
+        E.gemm(K.a16, 0, K.rs, 0, B.img_down, K.y, 0, Li);
+        E.gate(K.himg, K.mods, mi + 5 * d4, K.y, Li, D);
+        E.rows(K.htxt, 0, K.mods, mt + 4 * d4, K.mods, mt + 3 * d4, K.a16, 0, K.rs, 0, T, D, 1);
+        E.gemm(K.a16, 0, K.rs, 0, B.txt_up, K.up, 0, T);
+        E.rows(K.up, 0, nil, 0, nil, 0, K.a16, 0, K.rs, 0, T, M.F, 2);
+        E.gemm(K.a16, 0, K.rs, 0, B.txt_down, K.yt, 0, T);
+        E.gate(K.htxt, K.mods, mt + 5 * d4, K.yt, T, D);
+        if (snap) { putus(); snap(int(b), K.himg, K.htxt); }
+    }
+    // final AdaLayerNorm (scale first, then shift) and projection
+    E.rows(K.himg, 0, K.nout, 0, K.nout, d4, K.a16, 0, K.rs, 0, Li, D, 1);
+    E.gemm(K.a16, 0, K.rs, 0, M.proj_out, K.vout, 0, Li);
+    [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+}
+
+// reference arrays converted by scripts/mage/npz_ke_bin.py: <dir>/<name>.f32 + index.json {name: shape}
+struct Acuan {
+    std::string dir; NSDictionary* idx = nil;
+    bool buka(const std::string& d) {
+        dir = d;
+        NSData* j = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(d + "/index.json").c_str()]];
+        if (j) idx = [NSJSONSerialization JSONObjectWithData:j options:0 error:nil];
+        return idx != nil;
+    }
+    std::vector<int> bentuk(const std::string& n) const {
+        std::vector<int> s; for (NSNumber* x in idx[[NSString stringWithUTF8String:n.c_str()]]) s.push_back([x intValue]); return s;
+    }
+    std::vector<float> baca(const std::string& n) const {
+        std::vector<float> v;
+        FILE* f = fopen((dir + "/" + n + ".f32").c_str(), "rb");
+        if (!f) die("acuan tidak ada: " + dir + "/" + n + ".f32");
+        fseek(f, 0, SEEK_END); v.resize(size_t(ftell(f)) / 4); fseek(f, 0, SEEK_SET);
+        if (fread(v.data(), 4, v.size(), f) != v.size()) die("baca " + n);
+        fclose(f);
+        return v;
+    }
+};
+static double kosinus(const float* a, const float* b, size_t n) {
+    double ab = 0, aa = 0, bb = 0;
+    for (size_t i = 0; i < n; ++i) { ab += double(a[i]) * b[i]; aa += double(a[i]) * a[i]; bb += double(b[i]) * b[i]; }
+    return ab / std::sqrt(aa * bb + 1e-300);
+}
+
+// --uji-dit MODEL_DIR ACUAN_DIR: one forward at step 0 of the 1024x1024 reference, block by block against the fp32
+// reference with training-time timestep rounding (dump_dit32.py). Thresholds (set before measuring): every block's
+// image and text state cosine >= 0.9999, velocity cosine >= 0.99995, one forward <= 2.5 s (official PyTorch MPS 4.33 s).
+static int uji_dit(Eng& e, const std::string& model, const std::string& acuan) {
+    Acuan A;
+    if (!A.buka(acuan)) die("index.json tidak ada di " + acuan + " (jalankan scripts/mage/npz_ke_bin.py)");
+    Dit M;
+    muat_dit(e, model, M);
+    const std::vector<int> si = A.bentuk("img_in"), st = A.bentuk("txt_in");
+    const int Li = si[0], T = st[0], hw = int(std::lround(std::sqrt(double(Li))));
+    if (hw * hw != Li) die("uji ini memakai gambar persegi");
+    Kerja K = siapkan(e, M, T, hw, hw);
+    const std::vector<float> x = A.baca("img_in"), c = A.baca("txt_in"), sg = A.baca("sigma");
+    memcpy(K.x.contents, x.data(), x.size() * 4);
+    memcpy(K.ctx.contents, c.data(), c.size() * 4);
+    printf("== DiT satu langkah: %d token gambar (%dx%d) + %d token teks, sigma %.6f\n", Li, hw, hw, T, sg[0]);
+    bool ok = true;
+    double cmin = 1;
+    maju(e, M, K, sg[0], [&](int b, id<MTLBuffer> hi, id<MTLBuffer> ht) {
+        const std::vector<float> ri = A.baca("img_" + std::to_string(b)), rt = A.baca("txt_" + std::to_string(b));
+        const double ci = kosinus((const float*)hi.contents, ri.data(), ri.size());
+        const double ct = kosinus((const float*)ht.contents, rt.data(), rt.size());
+        cmin = std::min({cmin, ci, ct});
+        printf("  blok %2d: kosinus gambar %.7f  teks %.7f %s\n", b, ci, ct, ci >= 0.9999 && ct >= 0.9999 ? "" : "<");
+        ok &= ci >= 0.9999 && ct >= 0.9999;
+    });
+    const std::vector<float> rv = A.baca("v");
+    const double cv = kosinus((const float*)K.vout.contents, rv.data(), rv.size());
+    printf("  velocity: kosinus %.7f (ambang 0.99995)\n", cv);
+    ok &= cv >= 0.99995;
+    maju(e, M, K, sg[0]);                                         // warm
+    auto t0 = std::chrono::steady_clock::now();
+    maju(e, M, K, sg[0]);
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("  satu langkah DiT: %.2f s (ambang 2.5 s; PyTorch MPS resmi 4.33 s)\n", dt);
+    ok &= dt <= 2.5;
+    printf("▸ uji-dit: %s\n", ok ? "LULUS" : "GAGAL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         Eng e;
@@ -250,7 +633,8 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i)
             if (std::string(argv[i]) == "--uji-gemm") return uji_gemm(e);
             else if (std::string(argv[i]) == "--uji-attn") return uji_attn(e);
-        fprintf(stderr, "pemakaian: bihaba-mage --uji-gemm | --uji-attn\n");
+            else if (std::string(argv[i]) == "--uji-dit" && i + 2 < argc) return uji_dit(e, argv[i + 1], argv[i + 2]);
+        fprintf(stderr, "pemakaian: bihaba-mage --uji-gemm | --uji-attn | --uji-dit MODEL_DIR ACUAN_DIR\n");
         return 2;
     }
 }

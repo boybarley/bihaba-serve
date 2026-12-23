@@ -408,3 +408,178 @@ ATTN16(attn16_s4k16, 4, 16)
 ATTN16(attn16_s4k32, 4, 32)
 ATTN16(attn16_s8k16, 8, 16)
 ATTN16(attn16_s8k32, 8, 32)
+
+// ================================================================================================ DiT (stage 2)
+// Power-of-two row scale: e = max(0, ceil(log2(max|x|)) - 14), so |x| / 2^e <= 2^14 and the division is exact.
+inline float pow2_scale(float m) {
+    if (!(m > 0.0f)) return 1.0f;
+    int ex;
+    const float f = frexp(m, ex);                 // m = f * 2^ex, f in [0.5, 1)
+    const int c = (f == 0.5f) ? ex - 1 : ex;      // ceil(log2(m))
+    return ldexp(1.0f, max(0, c - 14));
+}
+
+// Weights: MLX affine 8-bit (U32 words, bf16 scales / biases per group) -> fp16, through bf16 exactly as MLX's
+// dequantize (and the bf16 reference weights) round: w = bf16(s * q + b).
+inline float bf16f(ushort u) { return as_type<float>(uint(u) << 16); }
+inline float round_bf16(float v) {
+    uint u = as_type<uint>(v);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return as_type<float>(u & 0xFFFF0000u);
+}
+struct DeqP { uint N, K, G; };                    // K logical columns, G group size
+kernel void deq8_half(device const uint* q [[buffer(0)]], device const ushort* s [[buffer(1)]],
+                      device const ushort* b [[buffer(2)]], device half* w [[buffer(3)]], constant DeqP& p [[buffer(4)]],
+                      uint gid [[thread_position_in_grid]]) {
+    const uint words = p.K / 4;
+    if (gid >= p.N * words) return;
+    const uint n = gid / words, c0 = (gid % words) * 4, g = n * (p.K / p.G) + c0 / p.G;
+    const float sc = bf16f(s[g]), bi = bf16f(b[g]);
+    const uint u = q[gid];
+    half4 o;
+    for (int i = 0; i < 4; ++i) {
+        float t = sc * float((u >> (8 * i)) & 0xFFu);
+        t = t + bi;
+        o[i] = half(round_bf16(t));
+    }
+    *(device half4*)(w + size_t(n) * p.K + c0) = o;
+}
+kernel void bf16_half(device const ushort* x [[buffer(0)]], device half* y [[buffer(1)]], constant uint& n [[buffer(2)]],
+                      uint gid [[thread_position_in_grid]]) {
+    if (gid < n) y[gid] = half(bf16f(x[gid]));
+}
+kernel void bf16_f32(device const ushort* x [[buffer(0)]], device float* y [[buffer(1)]], constant uint& n [[buffer(2)]],
+                     uint gid [[thread_position_in_grid]]) {
+    if (gid < n) y[gid] = bf16f(x[gid]);
+}
+
+// Row -> fp16 with its power-of-two scale (A operand of the next GEMM). One threadgroup (256 threads) per row.
+//   mode 0: x          mode 1: LayerNorm(x) * (1 + a[c]) + b[c]   (no affine, as nn.LayerNorm(elementwise_affine=False))
+//   mode 2: GELU tanh  mode 3: SiLU(x)                         mode 4: RMSNorm(x) * a[c]
+struct RowP { uint C, mode; float eps; uint pad; };
+constant constexpr int RT = 256, RMAX = 48;       // up to 12288 columns
+inline float tg_sum(float v, threadgroup float* sh, uint t) {
+    v = simd_sum(v);
+    if (t % 32 == 0) sh[t / 32] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r = 0.0f;
+    for (int i = 0; i < RT / 32; ++i) r += sh[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+inline float tg_max(float v, threadgroup float* sh, uint t) {
+    v = simd_max(v);
+    if (t % 32 == 0) sh[t / 32] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r = 0.0f;
+    for (int i = 0; i < RT / 32; ++i) r = max(r, sh[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+kernel void rows_half(device const float* X [[buffer(0)]], device const float* a [[buffer(1)]],
+                      device const float* b [[buffer(2)]], device half* Y [[buffer(3)]], device float* rs [[buffer(4)]],
+                      constant RowP& p [[buffer(5)]], uint row [[threadgroup_position_in_grid]],
+                      uint t [[thread_position_in_threadgroup]]) {
+    threadgroup float sh[RT / 32];
+    const int C = int(p.C), n = (C + RT - 1) / RT;
+    device const float* x = X + size_t(row) * C;
+    float v[RMAX];
+    for (int i = 0; i < n; ++i) { const int c = int(t) + i * RT; v[i] = c < C ? x[c] : 0.0f; }
+    if (p.mode == 1u) {
+        float s = 0.0f;
+        for (int i = 0; i < n; ++i) s += v[i];
+        const float mean = tg_sum(s, sh, t) / float(C);
+        float q = 0.0f;
+        for (int i = 0; i < n; ++i) { const int c = int(t) + i * RT; if (c < C) { const float d = v[i] - mean; q += d * d; } }
+        const float inv = 1.0f / sqrt(tg_sum(q, sh, t) / float(C) + p.eps);
+        for (int i = 0; i < n; ++i) { const int c = int(t) + i * RT; if (c < C) v[i] = (v[i] - mean) * inv * (1.0f + a[c]) + b[c]; }
+    } else if (p.mode == 4u) {
+        float q = 0.0f;
+        for (int i = 0; i < n; ++i) q += v[i] * v[i];
+        const float inv = rsqrt(tg_sum(q, sh, t) / float(C) + p.eps);
+        for (int i = 0; i < n; ++i) { const int c = int(t) + i * RT; if (c < C) v[i] = v[i] * inv * a[c]; }
+    } else if (p.mode == 2u) {
+        for (int i = 0; i < n; ++i) {
+            const float z = v[i];
+            v[i] = 0.5f * z * (1.0f + tanh(0.7978845608028654f * (z + 0.044715f * z * z * z)));
+        }
+    } else if (p.mode == 3u) {
+        for (int i = 0; i < n; ++i) v[i] = v[i] / (1.0f + exp(-v[i]));
+    }
+    float m = 0.0f;
+    for (int i = 0; i < n; ++i) m = max(m, abs(v[i]));
+    const float sc = pow2_scale(tg_max(m, sh, t)), inv = 1.0f / sc;
+    device half* y = Y + size_t(row) * C;
+    for (int i = 0; i < n; ++i) { const int c = int(t) + i * RT; if (c < C) y[c] = half(v[i] * inv); }
+    if (t == 0) rs[row] = sc;
+}
+
+// H[r, c] += g[c] * Y[r, c]   (gated residual of the double-stream block, fp32)
+struct GateP { uint R, C; };
+kernel void gate_add(device float* H [[buffer(0)]], device const float* g [[buffer(1)]], device const float* Y [[buffer(2)]],
+                     constant GateP& p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+    const uint n = p.R * p.C / 4;
+    if (gid >= n) return;
+    const uint c = (gid * 4) % p.C;
+    ((device float4*)H)[gid] += *(device const float4*)(g + c) * ((device const float4*)Y)[gid];
+}
+
+// q / k / v of both streams -> joint fp32 [H][T + Li][128] in the order [text, image]; per-head RMSNorm on q and k
+// (weights wq / wk for the image stream, wqa / wka for text), RoPE on image q and k (adjacent pairs, cos / sin per image
+// token and pair index), and the per-head maximum |x| (atomic, float bits of a non-negative number order as uint).
+// One simdgroup per (joint token, head): lane l holds dims 4l .. 4l + 3.
+struct PrepP { uint T, Li, H; float eps; };
+kernel void qkv_prep(device const float* qi [[buffer(0)]], device const float* ki [[buffer(1)]], device const float* vi [[buffer(2)]],
+                     device const float* qt [[buffer(3)]], device const float* kt [[buffer(4)]], device const float* vt [[buffer(5)]],
+                     device const float* wq [[buffer(6)]], device const float* wk [[buffer(7)]],
+                     device const float* wqa [[buffer(8)]], device const float* wka [[buffer(9)]],
+                     device const float2* cs [[buffer(10)]], device float* J [[buffer(11)]],
+                     device atomic_uint* mx [[buffer(12)]], constant PrepP& p [[buffer(13)]],
+                     uint2 gp [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint ln [[thread_index_in_simdgroup]]) {
+    const uint H = p.H, Lj = p.T + p.Li, j = gp.y, h = gp.x * 8 + sg;
+    if (h >= H || j >= Lj) return;
+    const bool img = j >= p.T;
+    const uint r = img ? j - p.T : j, d = ln * 4, D = H * 128;
+    const size_t src = size_t(r) * D + h * 128 + d;
+    float4 q = img ? *(device const float4*)(qi + src) : *(device const float4*)(qt + src);
+    float4 k = img ? *(device const float4*)(ki + src) : *(device const float4*)(kt + src);
+    const float4 v = img ? *(device const float4*)(vi + src) : *(device const float4*)(vt + src);
+    q *= rsqrt(simd_sum(dot(q, q)) / 128.0f + p.eps) * *(device const float4*)((img ? wq : wqa) + d);
+    k *= rsqrt(simd_sum(dot(k, k)) / 128.0f + p.eps) * *(device const float4*)((img ? wk : wka) + d);
+    if (img) {
+        const float2 c0 = cs[size_t(r) * 64 + ln * 2], c1 = cs[size_t(r) * 64 + ln * 2 + 1];
+        q = float4(q.x * c0.x - q.y * c0.y, q.x * c0.y + q.y * c0.x, q.z * c1.x - q.w * c1.y, q.z * c1.y + q.w * c1.x);
+        k = float4(k.x * c0.x - k.y * c0.y, k.x * c0.y + k.y * c0.x, k.z * c1.x - k.w * c1.y, k.z * c1.y + k.w * c1.x);
+    }
+    const size_t dst = (size_t(h) * Lj + j) * 128 + d, plane = size_t(H) * Lj * 128;
+    *(device float4*)(J + dst) = q;
+    *(device float4*)(J + plane + dst) = k;
+    *(device float4*)(J + 2 * plane + dst) = v;
+    const float mq = simd_max(max(max(abs(q.x), abs(q.y)), max(abs(q.z), abs(q.w))));
+    const float mk = simd_max(max(max(abs(k.x), abs(k.y)), max(abs(k.z), abs(k.w))));
+    const float mv = simd_max(max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))));
+    if (ln == 0) {
+        atomic_fetch_max_explicit(&mx[h], as_type<uint>(mq), memory_order_relaxed);
+        atomic_fetch_max_explicit(&mx[H + h], as_type<uint>(mk), memory_order_relaxed);
+        atomic_fetch_max_explicit(&mx[2 * H + h], as_type<uint>(mv), memory_order_relaxed);
+    }
+}
+// hs[3h + t] = 2^e of tensor t (q, k, v) of head h
+kernel void head_scales(device const uint* mx [[buffer(0)]], device float* hs [[buffer(1)]], constant uint& H [[buffer(2)]],
+                        uint gid [[thread_position_in_grid]]) {
+    if (gid >= 3 * H) return;
+    const uint t = gid / H, h = gid % H;
+    hs[3 * h + t] = pow2_scale(as_type<float>(mx[gid]));
+}
+// joint fp32 -> fp16 divided by the head's scale (q, k, v planes)
+kernel void joint_half(device const float* J [[buffer(0)]], device const float* hs [[buffer(1)]], device half* Q [[buffer(2)]],
+                       constant uint2& hl [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+    const uint H = hl.x, Lj = hl.y, plane4 = H * Lj * 32;
+    if (gid >= 3 * plane4) return;
+    const uint t = gid / plane4, h = (gid % plane4) / (Lj * 32);
+    ((device half4*)Q)[gid] = half4(((device const float4*)J)[gid] / hs[3 * h + t]);
+}
+kernel void zero_u32(device uint* x [[buffer(0)]], constant uint& n [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < n) x[gid] = 0u;
+}
