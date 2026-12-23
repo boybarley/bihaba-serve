@@ -611,6 +611,8 @@ struct TransformerEngine {
         };
         std::string pfx = has_key("language_model.model.norm.weight") ? "language_model."
                         : (has_key("thinker.model.norm.weight") ? "thinker." : "");   // 1.8.5: Qwen3-ASR resmi
+        // Awalan bobot model bahasa. Qwen3-VL (mis. text encoder Mage-Flow, MLX): "model.language_model.*", lm_head di akar.
+        const std::string mpx = has_key("model.language_model.norm.weight") ? "model.language_model." : pfx + "model.";
 
         struct RawRef { int shard; uint64_t off, len; std::string dtype; std::vector<int64_t> shape; };
         auto find_tensor = [&](const std::string& k) -> RawRef {
@@ -686,7 +688,7 @@ struct TransformerEngine {
         }
         uint64_t cos_off_sm = append_small(cos_f16.data(), cos_f16.size() * 2);
         uint64_t sin_off_sm = append_small(sin_f16.data(), sin_f16.size() * 2);
-        uint64_t fn_off_sm  = load_small_f16(pfx + "model.norm.weight");
+        uint64_t fn_off_sm  = load_small_f16(mpx + "norm.weight");
 
         int misaligned_copies = 0;
         auto bind_zero_copy = [&](const RawRef& r, size_t req_align) -> BufSlice {
@@ -725,7 +727,7 @@ struct TransformerEngine {
             return QTensor{sw.buf, ss.buf, sb.buf, sw.off, ss.off, sb.off, bits, gs, (gs == 32) ? 5 : 6, N, K_expect};
         };
 
-        embed   = qt_from_st(pfx + "model.embed_tokens", dim);
+        embed   = qt_from_st(mpx + "embed_tokens", dim);
         lm_head = has_key(pfx + "lm_head.weight") ? qt_from_st(pfx + "lm_head", dim) : embed;
 
         struct SmallRef { BufSlice* dst; uint64_t off; };
@@ -737,7 +739,7 @@ struct TransformerEngine {
 
         layers.resize(n_layers);
         for (int i = 0; i < n_layers; ++i) {
-            std::string sp = pfx + "model.layers." + std::to_string(i);
+            std::string sp = mpx + "layers." + std::to_string(i);
             std::string sa = sp + ".self_attn", mp = sp + ".mlp";
             auto& L = layers[i];
             small_refs.push_back({&L.in_norm,   load_small_f16(sp + ".input_layernorm.weight")});
@@ -1670,6 +1672,13 @@ struct TransformerEngine {
         for (int l = 0; l < n_layers; ++l) enc_layer(e, M, l, pos);
 
         const int HM = head_last_only ? 1 : M;
+        if (hidden_mode && !run_head) {   // encode_hidden: norm akhir untuk semua M baris → b_xn, tanpa lm_head
+            NormParams np{dim, rms_eps};
+            set_pso(e, pso_rms);
+            [e setBuffer:b_x offset:0 atIndex:0]; [e setBuffer:fnorm_s.buf offset:fnorm_s.off atIndex:1];
+            [e setBuffer:b_xn offset:0 atIndex:2]; [e setBytes:&np length:sizeof(np) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         if (run_head) {
             NormParams np{dim, rms_eps};
             set_pso(e, pso_rms);
@@ -1827,6 +1836,30 @@ struct TransformerEngine {
         }
     }
 
+
+    // Text encoder (Mage-Flow): hidden state setelah norm akhir untuk SEMUA token, posisi 0..L-1, tanpa lm_head.
+    // KV yang terisi bukan percakapan → dibuang; snapshot prefix di RAM (ram_snap) tidak disentuh.
+    bool hidden_mode = false;
+    bool encode_hidden(const std::vector<int32_t>& ids, std::vector<float>& out) {
+        if (ids.empty() || int(ids.size()) + 9 > max_seq) return false;
+        for (int32_t t : ids) if (t < 0 || t >= vocab) return false;
+        reset_states();
+        hidden_mode = true;
+        const RepRowsParams no_rp{};
+        const int chunk_max = std::max(1, std::min(prefill_chunk, int(MAX_P)));
+        out.assign(ids.size() * size_t(dim), 0.0f);
+        int pos = 0;
+        for (size_t i = 0; i < ids.size(); i += size_t(chunk_max)) {
+            const int chunk = int(std::min<size_t>(size_t(chunk_max), ids.size() - i));
+            run_step_m(ids.data() + i, chunk, pos, nullptr, false, no_rp, nullptr, false, nullptr, nullptr, /*prefill=*/true, false);
+            const __fp16* h = (const __fp16*)[b_xn contents];
+            for (size_t j = 0; j < size_t(chunk) * size_t(dim); ++j) out[i * size_t(dim) + j] = float(h[j]);
+            pos += chunk;
+        }
+        hidden_mode = false;
+        reset_states();
+        return true;
+    }
 
     void prefill_range(const std::vector<int32_t>& pids, size_t start, size_t end, int& pos,
                        bool run_last_head, bool want_top64, int32_t* last_out_id,
@@ -2714,6 +2747,23 @@ int main(int argc, char** argv) {
                     printf("{\"cleared\":true,\"mb\":%.1f}\n", freed);
                     fflush(stdout);
                     continue;
+                }
+                if (cmd && [cmd isEqualToString:@"hidden"]) {
+                    // Text encoder: {"cmd":"hidden","prompt_ids":[...],"path":"/abs/out.f32"} → f32 LE [L, dim], file 0600.
+                    std::vector<int32_t> ids;
+                    for (NSNumber* num in req[@"prompt_ids"]) ids.push_back([num intValue]);
+                    std::string out_p = req[@"path"] ? [req[@"path"] UTF8String] : "";
+                    auto th0 = std::chrono::high_resolution_clock::now();
+                    std::vector<float> hs;
+                    bool ok = !out_p.empty() && out_p[0] == '/' && eng.encode_hidden(ids, hs);
+                    if (ok) {
+                        int fd = open(out_p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                        ok = fd >= 0 && write(fd, hs.data(), hs.size() * sizeof(float)) == ssize_t(hs.size() * sizeof(float));
+                        if (fd >= 0) close(fd);
+                    }
+                    double hms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - th0).count();
+                    printf("{\"hidden\":%s,\"tokens\":%zu,\"dim\":%d,\"ms\":%.1f}\n", ok ? "true" : "false", ids.size(), eng.dim, hms);
+                    fflush(stdout); continue;
                 }
                 if (cmd && [cmd isEqualToString:@"bake"]) {
                     std::vector<int32_t> pids;
