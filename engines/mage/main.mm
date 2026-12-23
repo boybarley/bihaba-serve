@@ -59,9 +59,9 @@ static int uji_gemm(Eng& e) {
     // gemm16 / gemm16b variants measured in mage-gemm1/2 (best: gemm16b_64x64k16_s0, 5.3 TFLOP/s) stay compiled; only
     // the reference and the new candidates are timed here
     // measured: gemm16c LD 1 (per-lane fragment loads) is the best so far; the others stay compiled, not timed
-    const Varian var[] = {{"gemm16c_64x64k32_ld1", 64, 64, 128, 0},     {"gemm16c_64x128k32_ld1w22", 64, 128, 128, 0},
-                          {"gemm16c_128x64k32_ld1w41", 128, 64, 128, 0}, {"gemm16c_64x64k32_ld1w21", 64, 64, 64, 0},
-                          {"gemm16c_128x128k32_ld1w42", 128, 128, 256, 0}, {"gemm16c_64x64k64_ld1", 64, 64, 128, 0}};
+    // winner so far (mage-gemm3/4): gemm16c LD 1, 64x64, BK 32. Larger simdgroup tiles spill registers (0.15-0.45
+    // TFLOP/s) and BK 64 is slower; they stay compiled, only the winner is timed
+    const Varian var[] = {{"gemm16c_64x64k32_ld1", 64, 64, 128, 0}};
     struct Bentuk { const char* nama; int M, N, K; double mlx; };
     const Bentuk bentuk[] = {{"q/k/v/out", 4128, 3072, 3072, 6.72}, {"mlp naik", 4128, 12288, 3072, 6.83},
                              {"mlp turun", 4128, 3072, 12288, 6.49}};
@@ -147,6 +147,99 @@ static int uji_gemm(Eng& e) {
     return ok ? 0 : 1;
 }
 
+// --uji-attn: joint attention of 4096 image + 32 text tokens, 24 heads x 128 (one 1024x1024 DiT block).
+// Thresholds (set before measuring): error <= 2e-3 of the row's largest |value| (P is rounded to fp16), and the best
+// variant >= 95% of MLX fp16 SDPA on the same shape (5.65 TFLOP/s).
+struct AttnP { uint32_t L, H; float scale; uint32_t pad; };
+
+static int uji_attn(Eng& e) {
+    const int L = 4128, H = 24, D = 128;
+    const double mlx = 5.65;
+    struct V { const char* nama; int nsg; } var[] = {{"attn16_s4k16", 4}, {"attn16_s4k32", 4}, {"attn16_s8k16", 8}, {"attn16_s8k32", 8}};
+    std::mt19937 rng(11);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const size_t n = size_t(H) * L * D;
+    id<MTLBuffer> Q = [e.dev newBufferWithLength:n * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> K = [e.dev newBufferWithLength:n * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> Vb = [e.dev newBufferWithLength:n * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> hs = [e.dev newBufferWithLength:size_t(H) * 3 * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> O = [e.dev newBufferWithLength:size_t(L) * H * D * 4 options:MTLResourceStorageModeShared];
+    uint16_t* q = (uint16_t*)Q.contents; uint16_t* k = (uint16_t*)K.contents; uint16_t* v = (uint16_t*)Vb.contents;
+    float* s = (float*)hs.contents;
+    // q, k as after RMSNorm (|x| ~ 1-4, a few large), stored divided by 2^e; v up to a few thousand
+    for (size_t i = 0; i < n; ++i) { q[i] = f2h(nd(rng) * 2.f); k[i] = f2h(nd(rng) * 2.f); v[i] = f2h(nd(rng) * 3000.f); }
+    for (int h = 0; h < H; ++h) { s[3 * h] = 1.f; s[3 * h + 1] = std::ldexp(1.f, int(rng() % 2)); s[3 * h + 2] = std::ldexp(1.f, int(rng() % 4)); }
+    AttnP p{uint32_t(L), uint32_t(H), 1.f / std::sqrt(float(D)), 0};
+    // reference: 12 (head, row) pairs, double precision
+    std::vector<std::pair<int, int>> sel;
+    for (int t = 0; t < 11; ++t) sel.push_back({int(rng() % H), int(rng() % L)});
+    sel.push_back({H - 1, L - 1});
+    std::vector<std::vector<double>> ref;
+    std::vector<double> rmax;
+    for (auto [h, r] : sel) {
+        std::vector<double> lg(L), o(D, 0.0);
+        double mx = -1e300;
+        for (int j = 0; j < L; ++j) {
+            double d = 0;
+            for (int c = 0; c < D; ++c)
+                d += double(h2f(q[(size_t(h) * L + r) * D + c])) * h2f(k[(size_t(h) * L + j) * D + c]);
+            lg[j] = d * p.scale * s[3 * h] * s[3 * h + 1];
+            mx = std::max(mx, lg[j]);
+        }
+        double sum = 0;
+        for (int j = 0; j < L; ++j) { lg[j] = std::exp(lg[j] - mx); sum += lg[j]; }
+        for (int j = 0; j < L; ++j)
+            for (int c = 0; c < D; ++c) o[c] += lg[j] / sum * h2f(v[(size_t(h) * L + j) * D + c]);
+        double m = 0;
+        for (int c = 0; c < D; ++c) { o[c] *= s[3 * h + 2]; m = std::max(m, std::fabs(o[c])); }
+        ref.push_back(o); rmax.push_back(m);
+    }
+    const double flop = 4.0 * L * L * D * H;
+    printf("== attention %d token x %d head x %d (MLX fp16 %.2f TFLOP/s, ambang 95%% = %.2f)\n", L, H, D, mlx, 0.95 * mlx);
+    double terbaik = 0;
+    bool ok = true;
+    for (const auto& vv : var) {
+        id<MTLComputePipelineState> pso = e.ps[vv.nama];
+        auto enc1 = [&](id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:Q offset:0 atIndex:0]; [enc setBuffer:K offset:0 atIndex:1];
+            [enc setBuffer:Vb offset:0 atIndex:2]; [enc setBuffer:hs offset:0 atIndex:3];
+            [enc setBuffer:O offset:0 atIndex:4]; [enc setBytes:&p length:sizeof p atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((L + vv.nsg * 8 - 1) / (vv.nsg * 8), H, 1)
+                threadsPerThreadgroup:MTLSizeMake(vv.nsg * 32, 1, 1)];
+        };
+        memset(O.contents, 0, size_t(L) * H * D * 4);
+        {
+            id<MTLCommandBuffer> cb = [e.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            enc1(enc); [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+        const float* o = (const float*)O.contents;
+        double maxerr = 0;
+        for (size_t t = 0; t < sel.size(); ++t) {
+            auto [h, r] = sel[t];
+            for (int c = 0; c < D; ++c)
+                maxerr = std::max(maxerr, std::fabs(o[size_t(r) * H * D + h * D + c] - ref[t][c]) / rmax[t]);
+        }
+        const int reps = 5;
+        id<MTLCommandBuffer> cb = [e.q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        for (int i = 0; i < 1 + reps; ++i) enc1(enc);
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        const double dt = (cb.GPUEndTime - cb.GPUStartTime) / (1 + reps);
+        const double tf = flop / dt / 1e12;
+        const bool benar = maxerr <= 2e-3;
+        ok &= benar;
+        if (benar) terbaik = std::max(terbaik, tf);
+        printf("  %-16s %6.2f TFLOP/s (%6.2f ms)  galat %.2e %s\n", vv.nama, tf, dt * 1e3, maxerr, benar ? "" : "SALAH");
+    }
+    const bool cepat = terbaik >= 0.95 * mlx;
+    printf("  terbaik %.2f TFLOP/s = %.0f%% MLX fp16 -> %s\n", terbaik, 100 * terbaik / mlx, cepat ? "lulus" : "BELUM");
+    ok &= cepat;
+    printf("▸ uji-attn: %s\n", ok ? "LULUS" : "GAGAL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         Eng e;
@@ -156,7 +249,8 @@ int main(int argc, char** argv) {
         compile(e);
         for (int i = 1; i < argc; ++i)
             if (std::string(argv[i]) == "--uji-gemm") return uji_gemm(e);
-        fprintf(stderr, "pemakaian: bihaba-mage --uji-gemm\n");
+            else if (std::string(argv[i]) == "--uji-attn") return uji_attn(e);
+        fprintf(stderr, "pemakaian: bihaba-mage --uji-gemm | --uji-attn\n");
         return 2;
     }
 }

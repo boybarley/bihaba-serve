@@ -303,3 +303,108 @@ GEMM16C(gemm16c_128x64k32_ld1w41, 128, 64, 32, 4, 1, 1)
 GEMM16C(gemm16c_64x64k32_ld1w21, 64, 64, 32, 2, 1, 1)
 GEMM16C(gemm16c_128x128k32_ld1w42, 128, 128, 32, 4, 2, 1)
 GEMM16C(gemm16c_64x64k64_ld1, 64, 64, 64, 2, 2, 1)
+
+// ---------------------------------------------------------------------------------------------- attention (fp16)
+// Joint attention of a double-stream block: one sequence (image + text tokens), no mask, head dim 128.
+// Q, K, V: fp16 [H][L][128], each head divided by its own power of two (hs[3h + 0/1/2] = sq, sk, sv), the scheme that
+// tracks fp32 in the reference (scaled per head). Softmax in fp32 (exp2, online, as flash attention), P rounded to
+// fp16 for the P.V product, fp32 accumulation. O: fp32 [L][H * 128] (token-major, the to_out GEMM's input layout),
+// multiplied back by sv. One threadgroup = NSG simdgroups x 8 query rows of one head; K / V tiles of BK keys through
+// threadgroup memory. Fragments are loaded per lane (the layout that made the GEMM fastest).
+struct AttnP { uint L, H; float scale; uint pad; };
+
+template <int NSG, int BK>
+inline void attn16_impl(device const half* Q, device const half* Kx, device const half* Vx, device const float* hs,
+                        device float* O, constant AttnP& p, threadgroup half* Ks, threadgroup half* Vs,
+                        uint2 tg, uint sg, uint ln, uint tid) {
+    constexpr int D = 128, LDK = D + 8, NT = NSG * 32, CH = BK * D / 8;   // uint4 chunks per K (or V) tile
+    const int L = int(p.L), H = int(p.H), h = int(tg.y);
+    const int qrow = int(tg.x) * NSG * 8 + int(sg) * 8;
+    const int qid = int(ln) / 4, fm = (qid & 4) + ((int(ln) / 2) % 4), fn = (qid & 2) * 2 + (int(ln) % 2) * 2;
+    device const half* Qh = Q + size_t(h) * L * D;
+    device const half* Kh = Kx + size_t(h) * L * D;
+    device const half* Vh = Vx + size_t(h) * L * D;
+    const float sc = p.scale * hs[3 * h] * hs[3 * h + 1] * 1.4426950408889634f;   // logits in log2 units
+    simdgroup_matrix<half, 8, 8> qf[D / 8];
+    {
+        device const half* qr = Qh + size_t(min(qrow + fm, L - 1)) * D + fn;
+        for (int i = 0; i < D / 8; ++i) reinterpret_cast<thread half2&>(qf[i].thread_elements()) = *(device const half2*)(qr + i * 8);
+    }
+    simdgroup_matrix<float, 8, 8> of[D / 8];
+    for (int i = 0; i < D / 8; ++i) of[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    float mrow = -1e30f, lrow = 0.0f;
+    for (int k0 = 0; k0 < L; k0 += BK) {
+        for (int c = int(tid); c < CH; c += NT) {
+            const int r = c / (D / 8), dc = (c % (D / 8)) * 8, gk = min(k0 + r, L - 1);
+            *(threadgroup uint4*)(Ks + r * LDK + dc) = *(device const uint4*)(Kh + size_t(gk) * D + dc);
+            *(threadgroup uint4*)(Vs + r * LDK + dc) = *(device const uint4*)(Vh + size_t(gk) * D + dc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_matrix<float, 8, 8> s[BK / 8];
+        for (int kb = 0; kb < BK / 8; ++kb) {
+            s[kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            threadgroup const half* kr = Ks + (kb * 8 + fn) * LDK + fm;
+            for (int i = 0; i < D / 8; ++i) {
+                simdgroup_matrix<half, 8, 8> kf;                              // K^T: rows d, columns keys
+                reinterpret_cast<thread half2&>(kf.thread_elements()) = half2(kr[i * 8], kr[i * 8 + LDK]);
+                simdgroup_multiply_accumulate(s[kb], qf[i], kf, s[kb]);
+            }
+        }
+        float mx = -1e30f;
+        float2 sv[BK / 8];
+        for (int kb = 0; kb < BK / 8; ++kb) {
+            const auto e = s[kb].thread_elements();
+            const int key = k0 + kb * 8 + fn;
+            sv[kb] = float2(key < L ? e[0] * sc : -1e30f, key + 1 < L ? e[1] * sc : -1e30f);
+            mx = max(mx, max(sv[kb].x, sv[kb].y));
+        }
+        mx = max(mx, simd_shuffle_xor(mx, 1));
+        mx = max(mx, simd_shuffle_xor(mx, 8));
+        const float mnew = max(mrow, mx), alpha = exp2(mrow - mnew);
+        float sum = 0.0f;
+        simdgroup_matrix<half, 8, 8> pf[BK / 8];
+        for (int kb = 0; kb < BK / 8; ++kb) {
+            const float2 pr = exp2(sv[kb] - mnew);
+            sum += pr.x + pr.y;
+            reinterpret_cast<thread half2&>(pf[kb].thread_elements()) = half2(pr);
+        }
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 8);
+        lrow = lrow * alpha + sum;
+        mrow = mnew;
+        for (int d = 0; d < D / 8; ++d) {
+            reinterpret_cast<thread float2&>(of[d].thread_elements()) *= alpha;
+            for (int kb = 0; kb < BK / 8; ++kb) {
+                simdgroup_matrix<half, 8, 8> vf;                              // rows keys, columns d
+                reinterpret_cast<thread half2&>(vf.thread_elements()) =
+                    *(threadgroup const half2*)(Vs + (kb * 8 + fm) * LDK + d * 8 + fn);
+                simdgroup_multiply_accumulate(of[d], pf[kb], vf, of[d]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int row = qrow + fm;
+    if (row >= L) return;
+    const float f = hs[3 * h + 2] / lrow;
+    device float* orow = O + size_t(row) * H * D + h * D + fn;
+    for (int d = 0; d < D / 8; ++d) {
+        const auto e = of[d].thread_elements();
+        *(device float2*)(orow + d * 8) = float2(e[0], e[1]) * f;
+    }
+}
+
+#define ATTN16(NAME, NSG, BK)                                                                                         \
+    kernel void NAME(device const half* Q [[buffer(0)]], device const half* K [[buffer(1)]],                          \
+                     device const half* V [[buffer(2)]], device const float* hs [[buffer(3)]],                        \
+                     device float* O [[buffer(4)]], constant AttnP& p [[buffer(5)]],                                  \
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],           \
+                     uint ln [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {               \
+        threadgroup half Ks[BK * 136];                                                                                \
+        threadgroup half Vs[BK * 136];                                                                                \
+        attn16_impl<NSG, BK>(Q, K, V, hs, O, p, Ks, Vs, tg, sg, ln, tid);                                             \
+    }
+
+ATTN16(attn16_s4k16, 4, 16)
+ATTN16(attn16_s4k32, 4, 32)
+ATTN16(attn16_s8k16, 8, 16)
+ATTN16(attn16_s8k32, 8, 32)
