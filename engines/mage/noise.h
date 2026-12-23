@@ -90,7 +90,11 @@ struct Pcg64 {
 // ---------------------------------------------------------------- inverse normal CDF (double)
 // Acklam's rational approximation, then two Halley steps with erfc: accurate to a few ulp, far below the bf16
 // rounding the noise goes through.
-inline double ndtri(double p) {
+inline double ndtri_lower(double p);
+// p > 0.5 is solved as -ndtri(1 - p): 1 - p is exact there (Sterbenz), and the Newton residual in the lower tail keeps
+// full relative precision (in the upper tail Phi(x) - p cancels and loses ~1e-11 of x)
+inline double ndtri(double p) { return p > 0.5 ? -ndtri_lower(1.0 - p) : ndtri_lower(p); }
+inline double ndtri_lower(double p) {
     static const double a[] = {-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02,
                                1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00};
     static const double b[] = {-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02,
