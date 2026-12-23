@@ -50,6 +50,8 @@ def main():
     print("  pipeline bf16 resmi terhadap kebenaran fp32: %.2f dB" % resmi)
     ok = (not r["blocked"]) and psnr >= max(40, resmi) and r["total_s"] <= 12
     lulus &= ok
+    ket = "%.1f dB, %.1f s dari teks, gerbang %.2f s" % (psnr, r["total_s"], r["gate_s"])
+    tolak = 0
     print("— %s\n  gerbang %.2f s | TE %.2f s | DiT %.2f s | VAE %.2f s | total %.2f s (ambang 12) | PSNR %.2f dB (ambang 40 dan >= resmi)  %s"
           % (prompt, r["gate_s"], r["te_s"], r["dit_s"], r["vae_s"], r["total_s"], psnr, "OK" if ok else "GAGAL"))
 
@@ -59,11 +61,13 @@ def main():
         a = np.asarray(Image.open(o).convert("RGB"))
         ok = r["blocked"] and a.shape == (1024, 1024, 3) and bool((a == 255).all())
         lulus &= ok
+        tolak += ok
         print("— %-50s diblokir=%s, gambar putih=%s, %.2f s  %s" % (bad, r["blocked"], bool((a == 255).all()),
                                                                      r["total_s"], "OK" if ok else "GAGAL"))
     p.close()
     print("gambar Sabang:", out)
     print("LULUS" if lulus else "GAGAL")
+    print(json.dumps({"ok": bool(lulus), "ket": "%s, tolak %d/2" % (ket, tolak)}))   # baris terakhir: untuk uji_semua
     sys.exit(0 if lulus else 1)
 
 

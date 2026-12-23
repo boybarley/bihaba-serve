@@ -5,7 +5,8 @@ SATU perintah untuk menguji SEMUA kelas model — pengganti "test sana sini".
   python3 scripts/uji_semua.py --simpan-acuan   # sekali, di versi yang sudah dinilai baik (mis. v1.6.1)
   python3 scripts/uji_semua.py                  # setiap build baru: bandingkan dengan acuan
 
-Yang diuji per kelas model (transformer kecil, transformer menengah, qwen35 dense, qwen35 MoE, qwen35 dense besar):
+Yang diuji per kelas model (transformer kecil, transformer menengah, qwen35 dense, qwen35 MoE, qwen35 dense besar);
+vision, suara dan gambar (Mage-Flow) diuji dengan skrip cek masing-masing (patokan absolut).
   1. tes offline                       2. bench: Prefill check & =greedy (kebenaran kernel)
   3. jawaban chat 3 giliran vs acuan    4. angka kecepatan vs acuan (turun > 5% = GAGAL)
 Hasil akhir: satu tabel + LULUS/GAGAL. Folder repo = folder tempat skrip ini berada (stabil atau eksperimen).
@@ -234,6 +235,33 @@ def main() -> int:
                           js.get("ket", "")[:60], "LULUS" if ok else "GAGAL"))
         else:
             baris.append(("suara (STT→LLM→TTS)", "-", "-", "-", "dilewati: model STT/TTS tidak ada", "-"))
+
+    # Gambar (Mage-Flow-Turbo): teks → gerbang → text encoder → DiT → VAE → PNG (scripts/mage/cek_mage_e2e.py), patokan
+    # absolut: token template = tokenizer resmi; gambar seed 42 ≥ 40 dB dan ≥ pipeline bf16 resmi terhadap kebenaran fp32
+    # penuh; ≤ 12 s dari teks; dua prompt yang wajib ditolak diblokir (gambar putih). Butuh Python dengan numpy, Pillow,
+    # tokenizers (BIHABA_MAGE_PY, default ~/ink-env/bin/python) dan acuan ~/bihaba-acuan/mageflow; tanpa itu dilewati.
+    mage_model = HOME / "models" / "Mage-Flow"
+    mage_py = Path(os.environ.get("BIHABA_MAGE_PY", str(HOME / "ink-env" / "bin" / "python")))
+    mage_ac = ACUAN / "mageflow"
+    if not a.hanya or a.hanya in "gambar":
+        perlu = [mage_model, mage_py, mage_ac / "te" / "te.json", mage_ac / "acuan32te_1024" / "index.json",
+                 mage_ac / "acuan_1024.npz"]
+        kurang = [str(x) for x in perlu if not x.exists()]
+        if kurang:
+            baris.append(("gambar (Mage-Flow)", "-", "-", "-", "dilewati: tidak ada " + Path(kurang[0]).name, "-"))
+        else:
+            print("… gambar: teks → gerbang → TE → DiT → VAE", flush=True)
+            r = sh([str(mage_py), str(REPO / "scripts" / "mage" / "cek_mage_e2e.py"), str(mage_model), str(mage_ac)])
+            out = r.stdout + r.stderr
+            (ACUAN / "log_gambar.txt").write_text(out)
+            try:
+                js = json.loads(r.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                js = {"ok": False, "ket": "(lihat log_gambar.txt)"}
+            ok = bool(js.get("ok")) and r.returncode == 0
+            gagal += 0 if ok else 1
+            baris.append(("gambar (Mage-Flow)", "-", "-", "PNG ✓" if ok else "PNG ✗", js.get("ket", "")[:60],
+                          "LULUS" if ok else "GAGAL"))
 
     if mode == "simpan":   # gabung: menyimpan satu kelas tidak menghapus acuan kelas lain
         (ACUAN / "angka.json").write_text(json.dumps({**angka_acuan, **angka_baru}, indent=1))
