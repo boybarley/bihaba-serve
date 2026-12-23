@@ -291,6 +291,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     "baked_prefix_tokens": act.baked_toks if act else 0,
                     "asr_model": next(iter(getattr(pool, 'asr_catalog', {})), None),
                     "tts_model": pool.tts_name() if hasattr(pool, "tts_name") else getattr(pool, "tts_spec", None),
+                    "image_model": Path(pool.image_spec).expanduser().name if getattr(pool, "image_spec", None) else None,
                     "total_requests": pool.total_requests,
                     "queued": pool.gate.queued if getattr(pool, "gate", None) else 0,
                     "uptime_sec": round(time.time() - pool.started_at, 1),
