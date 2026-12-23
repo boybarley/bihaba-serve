@@ -129,6 +129,16 @@ inline float bf16_round(float v) {
     return v;
 }
 
+// double -> bf16 with ONE correct rounding (as torch's float64 -> bfloat16 copy). Rounding through float32 first is
+// wrong when float32 lands exactly on a bf16 midpoint (about 1 value in 65536): the intermediate is rounded to odd
+// (truncate, then set the last bit if inexact), which makes the second rounding exact.
+inline float bf16_from_double(double z) {
+    float t = float(z);
+    if (std::fabs(double(t)) > std::fabs(z)) t = std::nextafter(t, 0.0f);      // truncate toward zero
+    if (double(t) != z) { uint32_t u; std::memcpy(&u, &t, 4); u |= 1u; std::memcpy(&t, &u, 4); }
+    return bf16_round(t);
+}
+
 // key as resolve_gs_key normalizes it: a non-negative integer of any size, as little-endian 32-bit words
 inline std::vector<uint32_t> key_words_from_u64(uint64_t k) {
     std::vector<uint32_t> w;
@@ -178,7 +188,7 @@ std::vector<float> encode_noise(int C, int H, int W, const std::vector<uint32_t>
         double arg = (half + u) / 2.0;
         arg = std::min(std::max(arg, 1e-6), 1.0 - 1e-6);
         const size_t c = i / (size_t(H) * W), yx = i % (size_t(H) * W);
-        tok[yx * C + c] = bf16_round(float(ndtri(arg)));
+        tok[yx * C + c] = bf16_from_double(ndtri(arg));
         if (dbg_raw) dbg_raw->push_back({i, arg, ndtri(arg)});
     }
     return tok;
