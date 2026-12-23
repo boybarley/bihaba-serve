@@ -80,3 +80,116 @@ GEMM16(gemm16_128x64k16, 128, 64, 16, 4, 2)
 GEMM16(gemm16_64x128k16, 64, 128, 16, 2, 4)
 GEMM16(gemm16_128x128k16, 128, 128, 16, 4, 4)
 GEMM16(gemm16_64x64k16w4, 64, 64, 16, 4, 1)
+
+// ---- gemm16b: the same arithmetic as gemm16, three changes measured one at a time (uji-gemm):
+//   - loads without branches: a row past M reads row M-1 (valid memory, discarded in the epilogue), pointers advance
+//     by BK instead of being recomputed;
+//   - S: tile order swizzle (as MLX steel): 2^S consecutive threadgroups share one column of W tiles, so W stays in
+//     the GPU caches while several row tiles use it;
+//   - PF: register prefetch with two threadgroup buffers: the next K tile is read from memory while the current one is
+//     multiplied, one barrier per step instead of two.
+template <int BK, int LDS, int TM, int TN>
+inline void mma16(thread simdgroup_matrix<float, 8, 8> (&acc)[TM][TN], threadgroup const half* as,
+                  threadgroup const half* bs, int sm, int sn) {
+    for (int kk = 0; kk < BK; kk += 8) {
+        simdgroup_matrix<half, 8, 8> a[TM], b[TN];
+        for (int i = 0; i < TM; ++i) simdgroup_load(a[i], as + (sm + i * 8) * LDS + kk, LDS);
+        for (int j = 0; j < TN; ++j) simdgroup_load(b[j], bs + (sn + j * 8) * LDS + kk, LDS, ulong2(0, 0), true);
+        for (int i = 0; i < TM; ++i)
+            for (int j = 0; j < TN; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+    }
+}
+
+template <int BM, int BN, int BK, int WM, int WN, int S, int PF>
+inline void gemm16b_impl(device const half* A, device const half* W, device const float* rs, device const float* bias,
+                         device float* C, constant GemmP& p, threadgroup half* As, threadgroup half* Bs,
+                         uint2 tg, uint sg, uint ln, uint tid) {
+    constexpr int LDS = BK + 8, TM = BM / WM / 8, TN = BN / WN / 8, NT = WM * WN * 32;
+    constexpr int CA = BM * BK / 8 / NT, CB = BN * BK / 8 / NT;   // uint4 chunks per thread
+    static_assert(CA >= 1 && CB >= 1 && (BM * BK / 8) % NT == 0 && (BN * BK / 8) % NT == 0, "tile/threads");
+    const int M = int(p.M), N = int(p.N), K = int(p.K);
+    const int tiles_m = (M + BM - 1) / BM;
+    const int tx = int(tg.x) >> S, ty = (int(tg.y) << S) + (int(tg.x) & ((1 << S) - 1));
+    if (ty >= tiles_m) return;
+    const int m0 = ty * BM, n0 = tx * BN;
+    const int sm = int(sg / WN) * (BM / WM), sn = int(sg % WN) * (BN / WN);
+    device const half* pa[CA]; device const half* pb[CB];
+    int oa[CA], ob[CB];
+    for (int u = 0; u < CA; ++u) {
+        const int c = int(tid) + u * NT, r = c / (BK / 8), kc = (c % (BK / 8)) * 8;
+        pa[u] = A + size_t(min(m0 + r, M - 1)) * K + kc; oa[u] = r * LDS + kc;
+    }
+    for (int u = 0; u < CB; ++u) {
+        const int c = int(tid) + u * NT, r = c / (BK / 8), kc = (c % (BK / 8)) * 8;
+        pb[u] = W + size_t(min(n0 + r, N - 1)) * K + kc; ob[u] = r * LDS + kc;
+    }
+    simdgroup_matrix<float, 8, 8> acc[TM][TN];
+    for (int i = 0; i < TM; ++i)
+        for (int j = 0; j < TN; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const int steps = K / BK;
+    if (PF == 0) {
+        for (int s = 0; s < steps; ++s) {
+            for (int u = 0; u < CA; ++u) { *(threadgroup uint4*)(As + oa[u]) = *(device const uint4*)pa[u]; pa[u] += BK; }
+            for (int u = 0; u < CB; ++u) { *(threadgroup uint4*)(Bs + ob[u]) = *(device const uint4*)pb[u]; pb[u] += BK; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            mma16<BK, LDS, TM, TN>(acc, As, Bs, sm, sn);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        constexpr int SA = BM * LDS, SB = BN * LDS;      // second buffer follows the first
+        uint4 ra[CA], rb[CB];
+        for (int u = 0; u < CA; ++u) { ra[u] = *(device const uint4*)pa[u]; pa[u] += BK; }
+        for (int u = 0; u < CB; ++u) { rb[u] = *(device const uint4*)pb[u]; pb[u] += BK; }
+        for (int u = 0; u < CA; ++u) *(threadgroup uint4*)(As + oa[u]) = ra[u];
+        for (int u = 0; u < CB; ++u) *(threadgroup uint4*)(Bs + ob[u]) = rb[u];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int s = 0; s < steps; ++s) {
+            const int cur = s & 1, nxt = cur ^ 1;
+            const bool more = s + 1 < steps;
+            if (more) {
+                for (int u = 0; u < CA; ++u) { ra[u] = *(device const uint4*)pa[u]; pa[u] += BK; }
+                for (int u = 0; u < CB; ++u) { rb[u] = *(device const uint4*)pb[u]; pb[u] += BK; }
+            }
+            mma16<BK, LDS, TM, TN>(acc, As + cur * SA, Bs + cur * SB, sm, sn);
+            if (more) {
+                for (int u = 0; u < CA; ++u) *(threadgroup uint4*)(As + nxt * SA + oa[u]) = ra[u];
+                for (int u = 0; u < CB; ++u) *(threadgroup uint4*)(Bs + nxt * SB + ob[u]) = rb[u];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    const int qid = int(ln) / 4, fm = (qid & 4) + ((int(ln) / 2) % 4), fn = (qid & 2) * 2 + (int(ln) % 2) * 2;
+    for (int i = 0; i < TM; ++i) {
+        const int gm = m0 + sm + i * 8 + fm;
+        if (gm >= M) continue;
+        const float s = rs[gm];
+        for (int j = 0; j < TN; ++j) {
+            const int gn = n0 + sn + j * 8 + fn;
+            if (gn >= N) continue;
+            const auto e = acc[i][j].thread_elements();
+            float2 v = float2(e[0], e[1]) * s;
+            if (p.flags & 1u) v += float2(bias[gn], bias[gn + 1]);
+            *(device float2*)(C + size_t(gm) * N + gn) = v;
+        }
+    }
+}
+
+#define GEMM16B(NAME, BM, BN, BK, WM, WN, S, PF)                                                                      \
+    kernel void NAME(device const half* A [[buffer(0)]], device const half* W [[buffer(1)]],                          \
+                     device const float* rs [[buffer(2)]], device const float* bias [[buffer(3)]],                    \
+                     device float* C [[buffer(4)]], constant GemmP& p [[buffer(5)]],                                  \
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],           \
+                     uint ln [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {               \
+        threadgroup half As[(PF + 1) * BM * (BK + 8)];                                                                \
+        threadgroup half Bs[(PF + 1) * BN * (BK + 8)];                                                                \
+        gemm16b_impl<BM, BN, BK, WM, WN, S, PF>(A, W, rs, bias, C, p, As, Bs, tg, sg, ln, tid);                       \
+    }
+
+GEMM16B(gemm16b_64x64k16_s0, 64, 64, 16, 2, 2, 0, 0)
+GEMM16B(gemm16b_64x64k16_s1, 64, 64, 16, 2, 2, 1, 0)
+GEMM16B(gemm16b_64x64k16_s2, 64, 64, 16, 2, 2, 2, 0)
+GEMM16B(gemm16b_64x64k16_s1p, 64, 64, 16, 2, 2, 1, 1)
+GEMM16B(gemm16b_64x64k32_s1p, 64, 64, 32, 2, 2, 1, 1)
+GEMM16B(gemm16b_64x64k32_s2p, 64, 64, 32, 2, 2, 2, 1)
+GEMM16B(gemm16b_128x64k16_s1p, 128, 64, 16, 4, 2, 1, 1)
+GEMM16B(gemm16b_64x128k32_s1p, 64, 128, 32, 2, 4, 1, 1)

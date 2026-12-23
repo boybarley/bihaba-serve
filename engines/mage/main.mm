@@ -53,12 +53,16 @@ static uint16_t f2h(float f) { __fp16 h = (__fp16)f; uint16_t u; memcpy(&u, &h, 
 static float h2f(uint16_t u) { __fp16 h; memcpy(&h, &u, 2); return (float)h; }
 
 struct GemmP { uint32_t M, N, K, flags; };
-struct Varian { const char* nama; int bm, bn, threads; };
+struct Varian { const char* nama; int bm, bn, threads, swz = 0; };
 
 static int uji_gemm(Eng& e) {
     const Varian var[] = {{"gemm16_64x64k16", 64, 64, 128},   {"gemm16_64x64k32", 64, 64, 128},
                           {"gemm16_128x64k16", 128, 64, 256}, {"gemm16_64x128k16", 64, 128, 256},
-                          {"gemm16_128x128k16", 128, 128, 512}, {"gemm16_64x64k16w4", 64, 64, 128}};
+                          {"gemm16_128x128k16", 128, 128, 512}, {"gemm16_64x64k16w4", 64, 64, 128},
+                          {"gemm16b_64x64k16_s0", 64, 64, 128, 0}, {"gemm16b_64x64k16_s1", 64, 64, 128, 1},
+                          {"gemm16b_64x64k16_s2", 64, 64, 128, 2}, {"gemm16b_64x64k16_s1p", 64, 64, 128, 1},
+                          {"gemm16b_64x64k32_s1p", 64, 64, 128, 1}, {"gemm16b_64x64k32_s2p", 64, 64, 128, 2},
+                          {"gemm16b_128x64k16_s1p", 128, 64, 256, 1}, {"gemm16b_64x128k32_s1p", 64, 128, 256, 1}};
     struct Bentuk { const char* nama; int M, N, K; double mlx; };
     const Bentuk bentuk[] = {{"q/k/v/out", 4128, 3072, 3072, 6.72}, {"mlp naik", 4128, 12288, 3072, 6.83},
                              {"mlp turun", 4128, 3072, 12288, 6.49}};
@@ -109,7 +113,8 @@ static int uji_gemm(Eng& e) {
                 [enc setBuffer:A offset:0 atIndex:0]; [enc setBuffer:W offset:0 atIndex:1];
                 [enc setBuffer:rs offset:0 atIndex:2]; [enc setBuffer:bias offset:0 atIndex:3];
                 [enc setBuffer:C offset:0 atIndex:4]; [enc setBytes:&p length:sizeof p atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((N + v.bn - 1) / v.bn, (M + v.bm - 1) / v.bm, 1)
+                const int tn = (N + v.bn - 1) / v.bn, tm = (M + v.bm - 1) / v.bm;
+                [enc dispatchThreadgroups:MTLSizeMake(size_t(tn) << v.swz, (tm + (1 << v.swz) - 1) >> v.swz, 1)
                     threadsPerThreadgroup:MTLSizeMake(v.threads, 1, 1)];
             };
             memset(C.contents, 0, size_t(M) * N * 4);
@@ -133,7 +138,7 @@ static int uji_gemm(Eng& e) {
             const bool benar = maxerr <= 1e-4;
             ok &= benar;
             if (benar) terbaik = std::max(terbaik, tf);
-            printf("  %-20s %6.2f TFLOP/s (%6.2f ms)  galat %.2e %s\n", v.nama, tf, dt * 1e3, maxerr, benar ? "" : "SALAH");
+            printf("  %-24s %6.2f TFLOP/s (%6.2f ms)  galat %.2e %s\n", v.nama, tf, dt * 1e3, maxerr, benar ? "" : "SALAH");
         }
         const bool cepat = terbaik >= 0.95 * b.mlx;
         ok &= cepat;
