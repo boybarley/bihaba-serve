@@ -5,14 +5,16 @@
 import time
 
 import mlx.core as mx
+import numpy as np
 
 R = 6
+rng = np.random.default_rng(0)
 print("mlx", mx.__version__)
 tot = {1: 0.0, 2: 0.0, 4: 0.0, 8: 0.0}
 for N, K in ((17408, 5120), (5120, 17408)):
     ms = []
     for r in range(R):
-        w = mx.random.bits((N, K // 8))
+        w = mx.array(rng.integers(0, 2 ** 32, (N, K // 8), dtype=np.uint32))
         s = mx.random.uniform(0.004, 0.012, (N, K // 64)).astype(mx.bfloat16)
         ms.append((w, s, (-7.5 * s).astype(mx.bfloat16)))
     mx.eval(ms)

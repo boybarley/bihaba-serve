@@ -139,10 +139,14 @@ static KKerja siapkan_krea(Eng& e, const KDit& M, int T, int h, int w) {
 }
 
 // Precision diagnosis (--diag-krea-dit); the pipeline always runs with the defaults.
-// Production = the defaults: fp16 attention with centered keys (step 0 velocity against the fp32 truth: cosine
-// 0.9999998, without centering 0.9997710; same speed).
+// Production = the defaults: Q * K^T in fp32 (attn 3), P * V in fp16. Step 0 velocity against the fp32 truth: error
+// 0.028%, the same as with the whole attention in fp32 (0.027%), 18.9 s per step. fp16 with centered keys: 0.060%,
+// 18.7 s (BIHABA_KREA_FP16=1). Plain fp16: 2.1%.
 // attn 0: fp16, 1: P and V in fp32, 2: all fp32, 3: Q * K^T in fp32; gemm2: A = hi + lo; tengah: keys centered per head
-struct KOpsi { int attn = 0; bool gemm2 = false, tengah = true; };
+struct KOpsi {
+    int attn = 3; bool gemm2 = false, tengah = false;
+    KOpsi() { const char* v = getenv("BIHABA_KREA_FP16"); if (v && *v == '1') { attn = 0; tengah = true; } }
+};
 static KOpsi g_kopsi;
 
 struct KEnc {

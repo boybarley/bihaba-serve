@@ -59,15 +59,17 @@ int main() {
         std::vector<Var> var = {
             {"1 baris, sekarang (qmv_4b_w16r2)", pso(lama, "qmv_4b_w16r2", true), 1, 8, 128},
             {"8 baris, sekarang (qmm_4b_mma8)", pso(lama, "qmm_4b_mma8", true), 8, 32, 128},
-            {"8 baris, baru h1", pso(baru, "vq4_h1", false), 8, 8, 32},
-            {"8 baris, baru h2", pso(baru, "vq4_h2", false), 8, 16, 32},
-            {"8 baris, baru h4", pso(baru, "vq4_h4", false), 8, 32, 32},
-            {"8 baris, baru h2, grup 4", pso(baru, "vq4_h2", false), 8, 64, 128},
-            {"8 baris, baru f2", pso(baru, "vq4_f2", false), 8, 16, 32},
-            {"8 baris, baru f4", pso(baru, "vq4_f4", false), 8, 32, 32}};
+            {"8 baris, h1 (terbaik lalu)", pso(baru, "vq4_h1", false), 8, 8, 32},
+            {"8 baris, h1, grup 4", pso(baru, "vq4_h1", false), 8, 32, 128},
+            {"8 baris, g1", pso(baru, "vq4g_1", false), 8, 8, 32},
+            {"8 baris, g1, grup 4", pso(baru, "vq4g_1", false), 8, 32, 128},
+            {"8 baris, g2", pso(baru, "vq4g_2", false), 8, 16, 32},
+            {"8 baris, c1", pso(baru, "vq4c_1", false), 8, 8, 32},
+            {"8 baris, c1, grup 4", pso(baru, "vq4c_1", false), 8, 32, 128},
+            {"8 baris, c2", pso(baru, "vq4c_2", false), 8, 16, 32}};
         const int R = 6;
         const int bentuk[2][2] = {{17408, 5120}, {5120, 17408}};
-        double jumlah[8] = {0}, galat[8] = {0};
+        std::vector<double> jumlah(var.size(), 0.0), galat(var.size(), 0.0);
         printf("== %s: 4-bit grup 64, %d matriks per bentuk, waktu GPU per matriks\n", [[dev name] UTF8String], R);
         for (auto& bn : bentuk) {
             const int N = bn[0], K = bn[1];
