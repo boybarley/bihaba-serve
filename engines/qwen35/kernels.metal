@@ -1143,6 +1143,128 @@ DECL_SWIG_MMA(dense_swiglu_6b_mmaP, 6, 4)
 DECL_SWIG_MMA(dense_swiglu_8b_mma8, 8, 1)
 DECL_SWIG_MMA(dense_swiglu_8b_mmaP, 8, 4)
 
+// ─────────────────────── 4G. VB8: verifikasi draft 3..8 baris, 4-bit, tanpa threadgroup memory ───────────────────────
+// Pengganti jalur mma8 untuk 4-bit (engines/dbagah, kernel h1): 0.64x waktunya di M1 Max pada bentuk 27B, galat sama.
+// Tiap lane menyusun dua elemennya dari operand 8x8 langsung di register: tidak ada dequant ke threadgroup memory dan
+// tidak ada barrier. Hasil kali sum_k W[n,k] X[m,k] tidak bergantung urutan k, jadi 128 kolom dibagi ke 16 perkalian
+// (kolom c perkalian i = k + 16 c + i) sehingga satu lane cukup SATU muatan uint4 (32 kode berurutan, satu skala dan
+// bias) dan 16 nilai x berurutan dari dua baris token. Syarat: K kelipatan 128, bobot rata 16 byte, grup >= 32 (vb8_ok).
+inline float2 vb4_acc(device const half* x, device const uint32_t* w, device const ushort* sc, device const ushort* bi,
+                      QMVMultiParams p, int n0, uint lane) {
+    const int qid = int(lane) / 4, fm = (qid & 4) + ((int(lane) / 2) % 4), fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+    const int K = p.K, M = p.M, n = min(n0 + fm, p.N - 1), wo = 16 * fn;
+    device const uint32_t* wr = w + ulong(n) * ulong(K >> 3);
+    const ulong gr = ulong(n) * ulong(K >> p.gs_shift);
+    device const half* x0 = x + ulong(fn < M ? fn : 0) * ulong(K) + 16 * fm;
+    device const half* x1 = x + ulong(fn + 1 < M ? fn + 1 : 0) * ulong(K) + 16 * fm;
+    const half z0 = fn < M ? 1.0h : 0.0h, z1 = fn + 1 < M ? 1.0h : 0.0h;
+    simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (int k = 0; k < K; k += 128) {
+        half4 a0[4], a1[4];
+        _Pragma("unroll")
+        for (int i = 0; i < 4; ++i) {
+            a0[i] = *(device const half4*)(x0 + k + 4 * i) * z0;
+            a1[i] = *(device const half4*)(x1 + k + 4 * i) * z1;
+        }
+        const uint4 q = *(device const uint4*)(wr + ((k + wo) >> 3));
+        const ulong g = gr + ulong((k + wo) >> p.gs_shift);
+        const half2 hs = half2(load_sb_h(sc, g)), hb = half2(load_sb_h(bi, g));
+        _Pragma("unroll")
+        for (int i = 0; i < 16; ++i) {
+            simdgroup_half8x8 X, W;
+            reinterpret_cast<thread half2&>(X.thread_elements()) = half2(a0[i / 4][i % 4], a1[i / 4][i % 4]);
+            const uint2 c = (uint2(q[i / 8], q[2 + i / 8]) >> (uint(i % 8) * 4)) & 0xFu;
+            reinterpret_cast<thread half2&>(W.thread_elements()) = fma(half2(c), hs, hb);
+            simdgroup_multiply_accumulate(C, W, X, C);
+        }
+    }
+    const auto e = C.thread_elements();
+    return float2(e[0], e[1]);
+}
+inline void vb4_store(float2 v, device half* out, QMVMultiParams p, int n0, uint lane) {
+    const int qid = int(lane) / 4, fm = (qid & 4) + ((int(lane) / 2) % 4), fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+    const int n = n0 + fm;
+    if (n >= p.N) return;
+    _Pragma("unroll")
+    for (int j = 0; j < 2; ++j) {
+        const int m = fn + j;
+        if (m >= p.M) continue;
+        if (ADD_RES_C) out[ulong(m) * ulong(p.N) + n] += half(v[j]);
+        else           out[ulong(m) * ulong(p.N) + n]  = half(v[j]);
+    }
+}
+// Tata letak argumen, 32 baris per threadgroup dan 128 thread sama dengan versi mma8, jadi dispatch-nya tidak berubah.
+kernel void qmm_4b_vb8(device const half* x [[buffer(0)]], device const uint32_t* w [[buffer(1)]],
+    device const ushort* s [[buffer(2)]], device const ushort* b [[buffer(3)]], device half* out [[buffer(4)]],
+    constant QMVMultiParams& p [[buffer(5)]], uint tg_x [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int n0 = int(tg_x) * 32 + int(sg) * 8;
+    vb4_store(vb4_acc(x, w, s, b, p, n0, lane), out, p, n0, lane);
+}
+kernel void dense_swiglu_4b_vb8(device const half* x [[buffer(0)]],
+    device const uint32_t* wg [[buffer(1)]], device const ushort* sg_a [[buffer(2)]], device const ushort* bg_a [[buffer(3)]],
+    device const uint32_t* wu [[buffer(4)]], device const ushort* su_a [[buffer(5)]], device const ushort* bu_a [[buffer(6)]],
+    device half* out [[buffer(7)]], constant QMVMultiParams& p [[buffer(8)]],
+    uint tg_x [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    const int n0 = int(tg_x) * 32 + int(sg) * 8;
+    const float2 g = vb4_acc(x, wg, sg_a, bg_a, p, n0, lane), u = vb4_acc(x, wu, su_a, bu_a, p, n0, lane);
+    vb4_store((g / (1.0f + exp(-g))) * u, out, p, n0, lane);
+}
+#define DECL_DN_IN_VB8(NAME) \
+[[max_total_threads_per_threadgroup(128)]] \
+kernel void NAME( \
+    device const half* x [[buffer(0)]], \
+    device const uint32_t* w_qkv [[buffer(1)]], device const ushort* s_qkv [[buffer(2)]], device const ushort* b_qkv [[buffer(3)]], \
+    device const uint32_t* w_z   [[buffer(4)]], device const ushort* s_z   [[buffer(5)]], device const ushort* b_z   [[buffer(6)]], \
+    device const uint32_t* w_a   [[buffer(7)]], device const ushort* s_a   [[buffer(8)]], device const ushort* b_a   [[buffer(9)]], \
+    device const uint32_t* w_b   [[buffer(10)]],device const ushort* s_b   [[buffer(11)]],device const ushort* b_b   [[buffer(12)]], \
+    device half* o_qkv [[buffer(13)]], device half* o_z [[buffer(14)]], device half* o_a [[buffer(15)]], device half* o_b [[buffer(16)]], \
+    constant DeltaNetInParams& p [[buffer(17)]], \
+    uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
+{ \
+    const int t0 = (p.n_qkv + 31) >> 5, t1 = t0 + ((p.n_z + 31) >> 5), \
+              t2 = t1 + ((p.n_a + 31) >> 5), t3 = t2 + ((p.n_b + 31) >> 5); \
+    const int t = int(tg_x); \
+    if (t >= t3) return; \
+    device const uint32_t* wp; device const ushort *sp, *bp; device half* op; \
+    int tile_idx, N; \
+    if (t < t0)      { wp = w_qkv; sp = s_qkv; bp = b_qkv; op = o_qkv; tile_idx = t;      N = p.n_qkv; } \
+    else if (t < t1) { wp = w_z;   sp = s_z;   bp = b_z;   op = o_z;   tile_idx = t - t0; N = p.n_z;   } \
+    else if (t < t2) { wp = w_a;   sp = s_a;   bp = b_a;   op = o_a;   tile_idx = t - t1; N = p.n_a;   } \
+    else             { wp = w_b;   sp = s_b;   bp = b_b;   op = o_b;   tile_idx = t - t2; N = p.n_b;   } \
+    QMVMultiParams mp{p.M, p.K, N, p.gs_shift}; \
+    vb4_store(vb4_acc(x, wp, sp, bp, mp, tile_idx * 32 + int(sg) * 8, lane), op, mp, tile_idx * 32 + int(sg) * 8, lane); \
+}
+DECL_DN_IN_VB8(deltanet_in_proj_4b_vb8)
+
+#define DECL_QKV_VB8(NAME) \
+[[max_total_threads_per_threadgroup(128)]] \
+kernel void NAME( \
+    device const half* x [[buffer(0)]], \
+    device const uint32_t* w_q [[buffer(1)]], device const ushort* s_q [[buffer(2)]], device const ushort* b_q [[buffer(3)]], \
+    device const uint32_t* w_k [[buffer(4)]], device const ushort* s_k [[buffer(5)]], device const ushort* b_k [[buffer(6)]], \
+    device const uint32_t* w_v [[buffer(7)]], device const ushort* s_v [[buffer(8)]], device const ushort* b_v [[buffer(9)]], \
+    device half* o_q [[buffer(10)]], device half* o_k [[buffer(11)]], device half* o_v [[buffer(12)]], \
+    constant FullQKVParams& p [[buffer(13)]], \
+    uint tg_x [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) \
+{ \
+    const int t0 = (p.n_q + 31) >> 5, t1 = t0 + ((p.n_k + 31) >> 5), t2 = t1 + ((p.n_v + 31) >> 5); \
+    const int t = int(tg_x); \
+    if (t >= t2) return; \
+    device const uint32_t* wp; device const ushort *sp, *bp; device half* op; \
+    int tile_idx, N; \
+    if (t < t0)      { wp = w_q; sp = s_q; bp = b_q; op = o_q; tile_idx = t;      N = p.n_q; } \
+    else if (t < t1) { wp = w_k; sp = s_k; bp = b_k; op = o_k; tile_idx = t - t0; N = p.n_k; } \
+    else             { wp = w_v; sp = s_v; bp = b_v; op = o_v; tile_idx = t - t1; N = p.n_v; } \
+    QMVMultiParams mp{p.M, p.K, N, p.gs_shift}; \
+    vb4_store(vb4_acc(x, wp, sp, bp, mp, tile_idx * 32 + int(sg) * 8, lane), op, mp, tile_idx * 32 + int(sg) * 8, lane); \
+}
+DECL_QKV_VB8(q35_qkv_proj_4b_vb8)
+
 // ─────────────────────── 4G. Prefill GEMM (M=9..MAX_P): tile 32 token × 64 baris bobot, grid (N/64, M/32) ───────────────────────
 // 4 simdgroup, masing-masing 16 token × 32 baris = 8 akumulator. Per langkah kk: 2 load A + 4 load B untuk
 // 8 MMA (0.75 load/MMA) vs kernel mmaP 1.25 load/MMA. Dekuantisasi 64 baris dibagi untuk 32 token.

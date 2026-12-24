@@ -589,6 +589,12 @@ struct Qwen35Engine {
     bool w16m = false, w16m_diag = false, w16m3 = false; int w16m_r4_n = 65536, w16m_swrows = 4;
     id<MTLComputePipelineState> pso_qmv_w16m4[4] = {nil, nil, nil, nil}, pso_qmv_w16m4_add[4] = {nil, nil, nil, nil};
     bool w16_fused = true;
+    // VB8: kernel verifikasi 3..8 baris 4-bit tanpa threadgroup memory (bagian 4G). BIHABA_VB8=0 kembali ke mma8;
+    // BIHABA_VB8_MIN=<3..8> baris minimum (bawaan 4, sama dengan ambang mma8).
+    bool vb8 = true; int vb8_min = 4;
+    id<MTLComputePipelineState> pso_qmm4_vb8=nil, pso_qmm4_vb8_add=nil, pso_sw4_vb8=nil, pso_dn_in4_vb8=nil, pso_full_qkv4_vb8=nil;
+    bool vb8_ok(const QTensor& t) const { return t.bits == 4 && (t.K % 128) == 0 && (t.w % 16) == 0 && t.gs_shift >= 5; }
+    bool vb8_m(int M) const { return vb8 && M >= vb8_min && M <= MAX_M; }
     static bool w16_ok(const QTensor& t) { return t.bits == 4 && (t.K % 32) == 0 && (t.w % 16) == 0 && t.gs_shift >= 5; }
     int splitk_min = 8192;
     id<MTLComputePipelineState> pso_qmvm[9], pso_qmvm_add[9], pso_sw[9];
@@ -1575,6 +1581,15 @@ struct Qwen35Engine {
         pso_qmm2_mma8_add = make_pso(dev, lib, "qmm_2b_mma8",             true,  bf);
         pso_sw4_mma8      = make_pso(dev, lib, "dense_swiglu_4b_mma8",    false, bf);
         pso_sw2_mma8      = make_pso(dev, lib, "dense_swiglu_2b_mma8",    false, bf);
+        if (const char* v = getenv("BIHABA_VB8")) vb8 = atoi(v) != 0;
+        if (const char* v = getenv("BIHABA_VB8_MIN")) vb8_min = std::max(3, std::min(8, atoi(v)));
+        if (vb8) {
+            pso_qmm4_vb8      = make_pso(dev, lib, "qmm_4b_vb8",              false, bf);
+            pso_qmm4_vb8_add  = make_pso(dev, lib, "qmm_4b_vb8",              true,  bf);
+            pso_sw4_vb8       = make_pso(dev, lib, "dense_swiglu_4b_vb8",     false, bf);
+            pso_dn_in4_vb8    = make_pso(dev, lib, "deltanet_in_proj_4b_vb8", false, bf);
+            pso_full_qkv4_vb8 = make_pso(dev, lib, "q35_qkv_proj_4b_vb8",     false, bf);
+        }
         for (int bb : {2, 3, 4, 6, 8}) {
             for (int P = 0; P < 2; ++P) {
                 char qn[48], sn[48];
@@ -2116,6 +2131,8 @@ struct Qwen35Engine {
             } else if (qt.bits == 4 && splitk_min > 0 && qt.K >= splitk_min && pso_qmv4sk) {
                 pso = add_res ? pso_qmv4sk_add : pso_qmv4sk; rows_per_tg = 4;
             }
+        } else if (vb8_m(M) && vb8_ok(qt)) {
+            pso = add_res ? pso_qmm4_vb8_add : pso_qmm4_vb8; rows_per_tg = 32;
         } else if (M >= mma_min_m(qt.bits) && mma_ok) {
             pso = pso_mm[qt.bits][M > MAX_M ? 1 : 0][add_res ? 1 : 0];
             rows_per_tg = (M > MAX_M) ? 64 : 32;
@@ -2151,7 +2168,8 @@ struct Qwen35Engine {
             return;
         }
         QMVMultiParams p{M, gp.K, gp.N, gp.gs_shift};
-        const bool use_mma = (M >= mma_min_m(gp.bits) && mma_ok);
+        const bool vb = vb8_m(M) && vb8_ok(gp) && vb8_ok(up) && gp.gs_shift == up.gs_shift && gp.K == up.K;
+        const bool use_mma = vb || (M >= mma_min_m(gp.bits) && mma_ok);
         id<MTLComputePipelineState> pso = use_mma
             ? pso_swm[gp.bits][M > MAX_M ? 1 : 0]
             : ((M == 1 && w16_fused && pso_sw1w && w16_ok(gp) && w16_ok(up)) ? pso_sw1w
@@ -2161,6 +2179,7 @@ struct Qwen35Engine {
         if (!use_mma && pso == pso_sw_w16m[M < 4 ? M : 0] && M >= 2) rows_per_tg = w16m_swrows;
         const bool g64 = use_mma && M > MAX_M && gemm64 && gp.bits == 4 && pso_swm64;
         if (g64) { pso = pso_swm64; rows_per_tg = 32; }
+        if (vb) pso = pso_sw4_vb8;                                 // 32 baris per threadgroup, seperti mma8
         set_pso(e, pso);
         [e setBuffer:inp offset:NSUInteger(row0) * NSUInteger(gp.K) * 2 atIndex:0];
         [e setBuffer:gp.w_buf offset:gp.w atIndex:1]; [e setBuffer:gp.s_buf offset:gp.s atIndex:2]; [e setBuffer:gp.b_buf offset:gp.b atIndex:3];
@@ -2180,9 +2199,11 @@ struct Qwen35Engine {
                 L.in_qkv.gs_shift == L.in_b.gs_shift && M <= MAX_M) {
                 DeltaNetInParams dp{M, dim, L.in_qkv.gs_shift, L.in_qkv.N, L.in_z.N, L.in_a.N, L.in_b.N};
                 int tot_n = L.in_qkv.N + L.in_z.N + L.in_a.N + L.in_b.N;
-                const bool mma = (M >= 4 && (dim % 64 == 0));
+                const bool vb = vb8_m(M) && vb8_ok(L.in_qkv) && vb8_ok(L.in_z) && vb8_ok(L.in_a) && vb8_ok(L.in_b);
+                const bool mma = vb || (M >= 4 && (dim % 64 == 0));
                 id<MTLComputePipelineState> pso_dn = (M == 1) ? pso_dn_in4_m1 : (mma ? (M > MAX_M ? pso_dn_in4_mmaP : pso_dn_in4_mma8) : pso_dn_in4);
                 if (M == 1 && w16_fused && pso_dn_in4_m1w && w16_ok(L.in_qkv) && w16_ok(L.in_z) && w16_ok(L.in_a) && w16_ok(L.in_b)) pso_dn = pso_dn_in4_m1w;
+                if (vb) pso_dn = pso_dn_in4_vb8;
                 int rpt_dn = (M == 1) ? 8 : (mma ? 32 : 4);
                 set_pso(e, pso_dn);
                 [e setBuffer:b_xn offset:0 atIndex:0];
@@ -2211,9 +2232,11 @@ struct Qwen35Engine {
                 L.q.gs_shift == L.v.gs_shift && M <= MAX_M) {
                 FullQKVParams qp{M, dim, L.q.gs_shift, L.q.N, L.k.N, L.v.N};
                 int tot_n = L.q.N + L.k.N + L.v.N;
-                const bool mma = (M >= 4 && (dim % 64 == 0));
+                const bool vb = vb8_m(M) && vb8_ok(L.q) && vb8_ok(L.k) && vb8_ok(L.v);
+                const bool mma = vb || (M >= 4 && (dim % 64 == 0));
                 id<MTLComputePipelineState> pso_fq = (M == 1) ? pso_full_qkv4_m1 : (mma ? (M > MAX_M ? pso_full_qkv4_mmaP : pso_full_qkv4_mma8) : pso_full_qkv4);
                 if (M == 1 && w16_fused && pso_full_qkv4_m1w && w16_ok(L.q) && w16_ok(L.k) && w16_ok(L.v)) pso_fq = pso_full_qkv4_m1w;
+                if (vb) pso_fq = pso_full_qkv4_vb8;
                 int rpt_fq = (M == 1) ? 8 : (mma ? 32 : 4);
                 set_pso(e, pso_fq);
                 [e setBuffer:b_xn offset:0 atIndex:0];
