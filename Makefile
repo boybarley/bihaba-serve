@@ -5,7 +5,7 @@ FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framewo
 
 BUILD_DIR  := build
 
-.PHONY: all qwen35 kisi transformer supertonic inkling mage clean install uninstall
+.PHONY: all qwen35 kisi transformer supertonic inkling mage dbagah-bench clean install uninstall
 
 all: qwen35 kisi transformer supertonic inkling mage
 
@@ -45,6 +45,13 @@ mage: $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) engines/mage/main.mm $(FRAMEWORKS) -o $(BUILD_DIR)/bihaba-mage
 	@cp engines/mage/kernels.metal $(BUILD_DIR)/mage_kernels.metal
 	@echo "✓ Built $(BUILD_DIR)/bihaba-mage"
+
+# Microbenchmark only (not part of `all`): draft-verification kernels against the ones bihaba-qwen35 runs today
+dbagah-bench: $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) engines/dbagah/bench.mm $(FRAMEWORKS) -o $(BUILD_DIR)/bihaba-dbagah-bench
+	@cp engines/dbagah/kernels.metal $(BUILD_DIR)/dbagah_kernels.metal
+	@cp engines/qwen35/kernels.metal $(BUILD_DIR)/qwen35_kernels.metal
+	@echo "✓ Built $(BUILD_DIR)/bihaba-dbagah-bench"
 
 supertonic: $(BUILD_DIR)
 	@echo "▸ Compiling bihaba-supertonic (Supertonic 3 TTS, Metal + Accelerate, native TTS)..."
