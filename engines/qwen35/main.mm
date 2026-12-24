@@ -4617,6 +4617,8 @@ int main(int argc, char** argv) {
         for (int i = 2; i + 1 < argc; ++i) {
             if (strcmp(argv[i], "--uji-dbagah") == 0)
                 return uji_dbagah(eng, argv[i + 1], i + 2 < argc && argv[i + 2][0] != '-' ? std::max(16, atoi(argv[i + 2])) : 200, cost);
+            if (strcmp(argv[i], "--laju-dbagah") == 0 && i + 3 < argc)
+                return laju_dbagah(eng, argv[i + 1], std::max(16, atoi(argv[i + 2])), std::max(1, atoi(argv[i + 3])), cost);
             if (strcmp(argv[i], "--acuan-draf") == 0 && i + 2 < argc) return acuan_draf(eng, argv[i + 1], argv[i + 2]);
         }
 
@@ -5027,11 +5029,13 @@ int main(int argc, char** argv) {
             }
             for (auto* v : {&eng.k_caches, &eng.v_caches, &eng.conv_states, &eng.dn_states, &eng.conv_alt, &eng.dn_alt})
                 for (id<MTLBuffer> b : *v) if (b) rb.push_back(b);
+            if (g_db) rb.insert(rb.end(), g_db->all.begin(), g_db->all.end());
             if (g_rset.start(eng.dev, rb))
                 fprintf(stderr, "▸ residency: %d buffer, %.1f GB dijaga ter-wire GPU hingga %.0f s setelah request terakhir\n",
                         g_rset.n, g_rset.bytes / 1e9, g_rset.keep_s);
-            printf("{\"ready\":true,\"cancel\":true,\"yield\":true,\"lockstep\":true,\"version\":\"v15\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":%d,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d}\n",
-                   eng.arch_name.c_str(), eng.model_dir.c_str(), eng.top_k, max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk);
+            printf("{\"ready\":true,\"cancel\":true,\"yield\":true,\"lockstep\":true,\"version\":\"v15\",\"arch\":\"%s\",\"model_dir\":\"%s\",\"top_k\":%d,\"max_spec\":%d,\"baked_toks\":%d,\"max_seq\":%d,\"prefill_chunk\":%d%s}\n",
+                   eng.arch_name.c_str(), eng.model_dir.c_str(), eng.top_k, max_spec, eng.ram_snap.pos, eng.max_seq, eng.prefill_chunk,
+                   g_db ? ",\"draft\":true" : "");
             fflush(stdout);
             std::string line;
             // vision (dimuat saat gambar pertama datang); vis_tainted = state engine berisi gambar → permintaan berikut
@@ -5183,10 +5187,12 @@ int main(int argc, char** argv) {
                 SpecStats st = generate_adaptive(eng, pids, prefix_len, mt, sp_k, sc, cost, true);
                 int n_dec = std::max(0, int(st.tokens.size()) - 1);
                 double tps = (st.decode_ms > 0.0) ? (n_dec * 1000.0 / st.decode_ms) : 0.0;
-                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"proposed\":%d,\"accepted\":%d,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"ckpt_disk\":%d,\"vit_ms\":%.1f,\"prompt_toks\":%zu,\"vis_reuse\":%s,\"cancelled\":%s}\n",
+                char dbs[96] = "";
+                if (g_db) snprintf(dbs, sizeof dbs, ",\"draft_rounds\":%d,\"draft_accepted\":%d,\"draft_ms\":%.1f", st.db_rounds, st.db_accepted, st.db_ms);
+                printf("{\"done\":true,\"tokens\":%d,\"ms\":%.1f,\"prefill_ms\":%.1f,\"reused\":%d,\"baked_toks\":%d,\"tps\":%.1f,\"tok_per_step\":%.2f,\"proposed\":%d,\"accepted\":%d,\"ckpt\":%d,\"ckpts\":%zu,\"ckpt_mb\":%.0f,\"ckpt_disk\":%d,\"vit_ms\":%.1f,\"prompt_toks\":%zu,\"vis_reuse\":%s,\"cancelled\":%s%s}\n",
                        n_dec, st.decode_ms, st.prefill_ms, st.reused, eng.ram_snap.pos, tps, double(n_dec) / std::max(st.steps, 1),
                        st.proposed, st.accepted, eng.last_ckpt_hit, eng.ckpts.size(), eng.ckpt_bytes() / 1e6, eng.last_dk_hit, vit_ms, pids.size(), vis_compat ? "true" : "false",
-                       g_cancel.load(std::memory_order_relaxed) ? "true" : "false");
+                       g_cancel.load(std::memory_order_relaxed) ? "true" : "false", dbs);
                 fflush(stdout);
                 // setelah "done" terkirim (tidak menambah latensi klien); tidak untuk gambar (token pad sama untuk gambar berbeda)
                 if ((([req[@"snap_end"] boolValue] && !g_cancel.load(std::memory_order_relaxed)) ||

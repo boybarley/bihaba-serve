@@ -5,6 +5,7 @@ Reads config.json to route models cleanly to the right isolated engine binary.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +16,25 @@ QWEN35_ARCHS = {"qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text",
 TRANSFORMER_ARCHS = {"qwen2", "qwen3", "llama", "mistral"}
 ASR_ARCHS = {"qwen3_asr"}
 INKLING_ARCHS = {"inkling2", "inkling2_loop"}   # Inkling 2 Mini (looped MoE + ViT) → engine bihaba-inkling, template Jinja model   # 1.8.5.dev7: Qwen3-ASR (thinker Qwen3 + encoder audio) di engine transformer
+
+
+def resolve_draft(ref: str) -> Path:
+    """Folder draft model DBagah: folder lokal, atau "org/nama" yang SUDAH ada di cache Hugging Face (tidak mengunduh)."""
+    p = Path(ref).expanduser()
+    if (p / "config.json").is_file():
+        return p.resolve()
+    if ref.count("/") == 1 and not ref.startswith((".", "/", "~")):
+        hub = Path(os.environ.get("HF_HUB_CACHE") or
+                   Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub").expanduser()
+        repo = hub / ("models--" + ref.replace("/", "--"))
+        try:
+            s = repo / "snapshots" / (repo / "refs" / "main").read_text().strip()
+        except OSError:
+            s = repo
+        if (s / "config.json").is_file() and any(s.glob("*.safetensors")):
+            return s
+        raise ValueError(f"draft model {ref} belum ada di komputer ini; unduh dulu: hf download {ref}")
+    raise ValueError(f"folder draft model tidak ada atau tanpa config.json: {ref}")
 
 
 @dataclass

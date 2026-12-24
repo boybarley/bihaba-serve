@@ -330,6 +330,7 @@ class EngineDaemon:
         self.can_fork = bool(meta.get("fork", False))       # P6: best-of-k memakai ulang KV prompt
         self.max_branches = int(meta.get("branches", 0) or 0)   # P6b: best-of-k paralel (0 = tidak didukung)
         self.can_lockstep = bool(meta.get("lockstep", False))     # constrained decoding (response_format JSON)
+        self.draft = bool(meta.get("draft", False))         # draft model DBagah aktif di engine ini
         self.step_ms = list(meta.get("step_ms") or [])      # biaya langkah decode M = 1, 2, 4, 8 (dasar keputusan batch)
         self.preempt = None                                 # kait dari ModelPool.session: .should() / .pause() → bool
         self._im_end = self.tok.token_id("<|im_end|>")

@@ -91,7 +91,12 @@ struct DBagah {
         if (it->second.sh != sh) { err = "bentuk tensor tidak cocok: " + n; return nullptr; }
         return &it->second;
     }
-    id<MTLBuffer> buf(size_t n) { mb += double(n) / 1e6; return [eng.dev newBufferWithLength:std::max<size_t>(n, 16) options:MTLResourceStorageModeShared]; }
+    std::vector<id<MTLBuffer>> all;                     // semua buffer draft model, ikut dijaga ter-wire oleh residency set
+    id<MTLBuffer> buf(size_t n) {
+        mb += double(n) / 1e6;
+        all.push_back([eng.dev newBufferWithLength:std::max<size_t>(n, 16) options:MTLResourceStorageModeShared]);
+        return all.back();
+    }
     bool half_buf(const std::string& n, std::vector<long> sh, __strong id<MTLBuffer>& out) {
         const Ten* t = get(n, sh);
         if (!t) return false;

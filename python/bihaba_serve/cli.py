@@ -14,7 +14,7 @@ from pathlib import Path
 from . import __version__
 from .align import align_model_dir
 from .daemon import EngineDaemon, ModelPool, default_prefill_chunk, engine_env, find_engine_binary
-from .detector import detect_model, scan_models_dir
+from .detector import detect_model, resolve_draft, scan_models_dir
 from .server import run_server
 
 
@@ -119,6 +119,10 @@ def main() -> None:
                             "Giliran asisten suara selalu boleh menyela chat (engine qwen35)")
     p_srv.add_argument("--top-k", type=int, default=0, help="Override MoE active experts (e.g. 4)")
     p_srv.add_argument("--spec", type=int, default=7, help="Max speculative draft tokens (0..7)")
+    p_srv.add_argument("--draft", default=os.environ.get("BIHABA_DRAFT"),
+                       help="Draft model DBagah untuk Qwen3.8-27B (folder, atau org/nama di cache Hugging Face, mis. "
+                            "incoai/Qwen3.8-27B-DFlash2): decode lebih cepat, jawaban tetap ditentukan model utama. "
+                            "Model lain di server yang sama berjalan tanpa draft")
     p_srv.add_argument("--max-seq", type=int, default=16384)
     p_srv.add_argument("--temp", type=float, default=None,
                        help="Temperature bawaan bila request tidak menyebut (bawaan 0.6; paket Bihaba Modular: default modelnya)")
@@ -151,6 +155,7 @@ def main() -> None:
     p_chat.add_argument("--model", required=True)
     p_chat.add_argument("--top-k", type=int, default=0)
     p_chat.add_argument("--spec", type=int, default=7)
+    p_chat.add_argument("--draft", default=os.environ.get("BIHABA_DRAFT"), help="Draft model DBagah (lihat `serve --draft`)")
     p_chat.add_argument("--max-seq", type=int, default=16384)
     p_chat.add_argument("--temp", type=float, default=0.6)
     p_chat.add_argument("--rep-penalty", type=float, default=1.0)
@@ -203,6 +208,12 @@ def main() -> None:
 
     args = ap.parse_args()
     repo = _repo_root()
+
+    if getattr(args, "draft", None):   # engine qwen35 membaca env saat start; model yang tidak cocok jalan tanpa draft
+        try:
+            os.environ["BIHABA_DRAFT"] = str(resolve_draft(args.draft))
+        except ValueError as exc:
+            sys.exit(f"✗ {exc}")
 
     if args.cmd == "align":
         rc = 0

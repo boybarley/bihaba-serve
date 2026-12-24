@@ -892,6 +892,8 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
         print(f"   TTS    : {pool.tts_spec} (dimuat saat sintesis pertama)")
     if getattr(pool, 'asr_catalog', {}):
         print(f"   STT    : {', '.join(getattr(pool, 'asr_catalog', {}))} (dimuat saat transkripsi pertama)")
+    if os.environ.get("BIHABA_DRAFT"):
+        print(f"   Draft  : {'DBagah aktif untuk ' + act.model_name if getattr(act, 'draft', False) else 'DBagah TIDAK aktif untuk ' + act.model_name + ' (alasannya di log engine di atas)'}")
     print(f"   Auth   : {'API key aktif' if api_key else 'TANPA API key'} | CORS: {cors_origin or 'mati'} | "
           f"state-dir: {state_dir or '(bake ke file via HTTP mati)'}")
     ck = os.environ.get("BIHABA_CKPT_DIR")

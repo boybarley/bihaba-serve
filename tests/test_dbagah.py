@@ -1,11 +1,13 @@
 """Kebijakan lebar draf DBagah, disimulasikan dengan biaya langkah terukur (27B, M1 Max). Tanpa GPU dan tanpa model."""
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "python"))
 SIM = r'''
 #include "%s"
 #include <cstdio>
@@ -63,6 +65,26 @@ class TestDbagah(unittest.TestCase):
         self.assertNotIn("INFINITY", (ROOT / "engines/dbagah/draf.metal").read_text())
         for f in ("Makefile", "install.sh"):
             self.assertIn("dbagah_draf.metal", (ROOT / f).read_text())
+
+    def test_resolve_draft(self):
+        """--draft: folder lokal atau repo yang sudah ada di cache Hugging Face; tidak pernah mengunduh."""
+        from unittest import mock
+        from bihaba_serve.detector import resolve_draft
+        with tempfile.TemporaryDirectory() as d:
+            s = Path(d) / "models--org--nama" / "snapshots" / "abc"
+            s.mkdir(parents=True)
+            with mock.patch.dict("os.environ", {"HF_HUB_CACHE": d}):
+                with self.assertRaises(ValueError) as e:
+                    resolve_draft("org/nama")
+                self.assertIn("hf download org/nama", str(e.exception))
+                (s / "config.json").write_text("{}")
+                (s / "model.safetensors").write_bytes(b"")
+                (Path(d) / "models--org--nama" / "refs").mkdir()
+                (Path(d) / "models--org--nama" / "refs" / "main").write_text("abc")
+                self.assertEqual(resolve_draft("org/nama"), s)
+                self.assertEqual(resolve_draft(str(s)), s.resolve())
+                with self.assertRaises(ValueError):
+                    resolve_draft(d)
 
 
 if __name__ == "__main__":

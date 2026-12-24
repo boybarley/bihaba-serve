@@ -80,12 +80,39 @@ static int uji_dbagah(Qwen35Engine& eng, const char* path, int n, const double c
     }
     const double ar = sr / double(ps.size());
     printf("kalibrasi keyakinan selector -> diterima:");
-    for (int i = 0; i < 10; ++i) if (db->pol.tot[i] >= 1.0) printf(" %.1f:%.2f", 0.1 * i + 0.05, db->pol.acc[i] / db->pol.tot[i]);
+    for (int i = 0; i < 10; ++i) if (db->pol.tot[i] >= 1.0) printf(" %.2f:%.2f", 0.1 * i + 0.05, db->pol.acc[i] / db->pol.tot[i]);
     printf("\n");
     const bool ok = same_ok && ar >= 1.5 && mr >= 0.95;
     printf("rata-rata rasio %.2fx (ambang 1.5) | terendah %.2fx (ambang 0.95) | waktu total %.2fx | jawaban %s\n", ar, mr, tb / td, same_ok ? "✓" : "✗");
     printf("▸ uji-dbagah: %s\n", ok ? "LULUS" : "GAGAL");
     return ok ? 0 : 1;
+}
+
+// Hanya kecepatan, untuk dibandingkan dengan engine lain: median dari `ulang` kali per prompt. Baris "laju nama tok/s terima".
+static int laju_dbagah(Qwen35Engine& eng, const char* path, int n, int ulang, const double cost[9]) {
+    if (!g_db) { fprintf(stderr, "✗ --laju-dbagah butuh --draft FOLDER_DRAFT_MODEL\n"); return 1; }
+    const auto ps = db_prompts(path, eng.vocab);
+    if (ps.empty()) return 1;
+    SamplingConfig g; g.temperature = 0.0f;
+    auto run = [&](const DbPrompt& p) {
+        eng.reset_states(); eng.ram_snap = StateSnapshot{};
+        return generate_adaptive(eng, p.ids, 0, n, 7, g, cost, false, false);
+    };
+    run(ps[0]);                                                      // pemanasan
+    g_db->pol = DbPolicy{};
+    for (const auto& p : ps) {
+        std::vector<double> v, a;
+        for (int i = 0; i < ulang; ++i) {
+            const SpecStats s = run(p);
+            const double t = double(std::max<size_t>(s.tokens.size(), 1) - 1);
+            v.push_back(t * 1e3 / std::max(s.decode_ms, 0.01)); a.push_back(t / std::max(s.steps, 1));
+        }
+        std::sort(v.begin(), v.end()); std::sort(a.begin(), a.end());
+        const size_t m = v.size() / 2;
+        printf("laju %s %.2f %.2f\n", p.name.c_str(), v.size() % 2 ? v[m] : 0.5 * (v[m - 1] + v[m]), a[m]);
+        fflush(stdout);
+    }
+    return 0;
 }
 
 // Simpan masukan dan keluaran satu ronde draf per prompt, untuk dibandingkan dengan implementasi acuan (fp32).
