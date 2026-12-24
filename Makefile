@@ -17,6 +17,7 @@ qwen35: $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) engines/qwen35/main.mm $(FRAMEWORKS) -o $(BUILD_DIR)/bihaba-qwen35
 	@cp engines/qwen35/kernels.metal $(BUILD_DIR)/qwen35_kernels.metal
 	@cp engines/qwen35/vision.metal $(BUILD_DIR)/qwen35_vision.metal
+	@cp engines/dbagah/draf.metal $(BUILD_DIR)/dbagah_draf.metal
 	@echo "✓ Built $(BUILD_DIR)/bihaba-qwen35"
 
 kisi: $(BUILD_DIR)

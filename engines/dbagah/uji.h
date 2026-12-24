@@ -1,0 +1,117 @@
+// Uji DBagah (dipanggil dari bihaba-qwen35): --uji-dbagah BERKAS [N] dan --acuan-draf BERKAS FOLDER.
+// BERKAS: satu prompt per baris, "nama id id id ..." (dibuat scripts/dbagah/cek_dbagah.py).
+// Ambang ditetapkan sebelum pengukuran pertama (25-12-2026):
+//   jawaban  : sama dengan greedy biasa; bila berbeda, token pertama yang berbeda harus nyaris seri (selisih logit <= 0.125)
+//   kecepatan: rata-rata rasio per prompt >= 1.5x decode biasa, dan tidak ada prompt di bawah 0.95x
+#pragma once
+
+struct DbPrompt { std::string name; std::vector<int32_t> ids; };
+static std::vector<DbPrompt> db_prompts(const char* path, int vocab) {
+    std::vector<DbPrompt> out;
+    FILE* f = fopen(path, "r");
+    if (!f) { fprintf(stderr, "✗ tidak bisa membuka %s\n", path); return out; }
+    char* line = nullptr; size_t cap = 0;
+    while (getline(&line, &cap, f) > 0) {
+        DbPrompt p;
+        char* sv = nullptr;
+        for (char* t = strtok_r(line, " \t\r\n", &sv); t; t = strtok_r(nullptr, " \t\r\n", &sv)) {
+            if (p.name.empty()) { p.name = t; continue; }
+            const long v = strtol(t, nullptr, 10);
+            if (v < 0 || v >= vocab) { fprintf(stderr, "✗ token id di luar vocab: %s\n", t); free(line); fclose(f); return {}; }
+            p.ids.push_back(int32_t(v));
+        }
+        if (!p.ids.empty()) out.push_back(p);
+    }
+    free(line); fclose(f);
+    return out;
+}
+
+static int uji_dbagah(Qwen35Engine& eng, const char* path, int n, const double cost[9]) {
+    DBagah* const db = g_db;
+    if (!db) { fprintf(stderr, "✗ --uji-dbagah butuh --draft FOLDER_DRAFT_MODEL\n"); return 1; }
+    const auto ps = db_prompts(path, eng.vocab);
+    if (ps.empty()) return 1;
+    for (const auto& p : ps) if (int(p.ids.size()) + n + 9 > eng.max_seq) { fprintf(stderr, "✗ prompt %s terlalu panjang\n", p.name.c_str()); return 1; }
+    SamplingConfig g; g.temperature = 0.0f;
+    auto run = [&](const DbPrompt& p, int spec, DBagah* d) {
+        g_db = d;
+        eng.reset_states(); eng.ram_snap = StateSnapshot{};
+        SpecStats s = generate_adaptive(eng, p.ids, 0, n, spec, g, cost, false, false);
+        g_db = db;
+        return s;
+    };
+    auto tps = [](const SpecStats& s) { return double(std::max<size_t>(s.tokens.size(), 1) - 1) * 1e3 / std::max(s.decode_ms, 0.01); };
+    printf("== DBagah: greedy, sampai %d token, terbaik dari 2 kali\n", n);
+    printf("%-10s %7s %7s %7s %6s | %6s %7s %7s | %s\n", "prompt", "biasa", "n-gram", "DBagah", "rasio", "ronde", "terima", "ms/draf", "jawaban");
+    double sr = 0.0, mr = 1e9, tb = 0.0, td = 0.0;
+    bool same_ok = true;
+    run(ps[0], 0, nullptr);                                          // pemanasan
+    run(ps[0], 7, db);
+    db->pol = DbPolicy{};
+    for (const auto& p : ps) {
+        SpecStats a = run(p, 0, nullptr), b = run(p, 7, nullptr), c = run(p, 7, db);
+        SpecStats a2 = run(p, 0, nullptr), b2 = run(p, 7, nullptr), c2 = run(p, 7, db);
+        const double va = std::max(tps(a), tps(a2)), vb = std::max(tps(b), tps(b2)), vc = std::max(tps(c), tps(c2));
+        if (tps(c2) > tps(c)) std::swap(c, c2);
+        std::string ket = "identik";
+        for (const SpecStats* s : {&c, &c2}) {
+            size_t i = 0;
+            while (i < s->tokens.size() && i < a.tokens.size() && s->tokens[i] == a.tokens[i]) ++i;
+            if (i == s->tokens.size() && i == a.tokens.size()) continue;
+            if (i >= s->tokens.size() || i >= a.tokens.size()) { ket = "PANJANG BERBEDA"; same_ok = false; break; }
+            // seberapa dekat kedua token itu di model target sendiri? (prefill sampai tepat sebelum titik berbeda)
+            std::vector<int32_t> q = p.ids;
+            q.insert(q.end(), a.tokens.begin(), a.tokens.begin() + long(i));
+            int pos = 0, re = 0; int32_t ti[64]; float tv[64];
+            eng.reset_states();
+            eng.prefill_incremental(q, 0, pos, re, true, ti, tv);
+            float x = -1e30f, y = -1e30f;
+            for (int k = 0; k < 64; ++k) { if (ti[k] == a.tokens[i]) x = tv[k]; if (ti[k] == s->tokens[i]) y = tv[k]; }
+            const float gap = std::fabs(x - y);
+            char bf[96]; snprintf(bf, sizeof bf, "beda di token %zu, selisih logit %.4f%s", i, gap, gap <= 0.125f ? " (nyaris seri)" : " ✗");
+            ket = bf;
+            if (!(gap <= 0.125f)) { same_ok = false; break; }
+        }
+        const double r = vc / va;
+        sr += r; mr = std::min(mr, r); tb += 1.0 / va; td += 1.0 / vc;
+        printf("%-10s %7.1f %7.1f %7.1f %5.2fx | %6d %7.2f %7.1f | %s\n", p.name.c_str(), va, vb, vc, r, c.db_rounds,
+               double(std::max<size_t>(c.tokens.size(), 1) - 1) / std::max(c.steps, 1), c.db_rounds ? c.db_ms / c.db_rounds : 0.0, ket.c_str());
+        fflush(stdout);
+    }
+    const double ar = sr / double(ps.size());
+    printf("kalibrasi keyakinan selector -> diterima:");
+    for (int i = 0; i < 10; ++i) if (db->pol.tot[i] >= 1.0) printf(" %.1f:%.2f", 0.1 * i + 0.05, db->pol.acc[i] / db->pol.tot[i]);
+    printf("\n");
+    const bool ok = same_ok && ar >= 1.5 && mr >= 0.95;
+    printf("rata-rata rasio %.2fx (ambang 1.5) | terendah %.2fx (ambang 0.95) | waktu total %.2fx | jawaban %s\n", ar, mr, tb / td, same_ok ? "✓" : "✗");
+    printf("▸ uji-dbagah: %s\n", ok ? "LULUS" : "GAGAL");
+    return ok ? 0 : 1;
+}
+
+// Simpan masukan dan keluaran satu ronde draf per prompt, untuk dibandingkan dengan implementasi acuan (fp32).
+static int acuan_draf(Qwen35Engine& eng, const char* path, const std::string& dir) {
+    DBagah* const db = g_db;
+    if (!db) { fprintf(stderr, "✗ --acuan-draf butuh --draft FOLDER_DRAFT_MODEL\n"); return 1; }
+    const auto ps = db_prompts(path, eng.vocab);
+    if (ps.empty()) return 1;
+    for (const auto& p : ps) {
+        if (int(p.ids.size()) > db->window - 1) { printf("  %s dilewati (lebih panjang dari jendela)\n", p.name.c_str()); continue; }
+        eng.reset_states(); eng.ram_snap = StateSnapshot{};
+        int pos = 0, re = 0;
+        const int32_t nx = eng.prefill_incremental(p.ids, 0, pos, re);
+        int32_t out[7]; float conf[7];
+        db->draft(nx, pos, out, conf);
+        FILE* f = fopen((dir + "/" + p.name + ".draf").c_str(), "wb");
+        if (!f) { fprintf(stderr, "✗ tidak bisa menulis ke %s\n", dir.c_str()); return 1; }
+        const int32_t hd[4] = {pos, db->n_tap, db->H, nx};
+        fwrite(hd, 4, 4, f);
+        fwrite([eng.tap_buf contents], 2, size_t(pos) * size_t(db->n_tap) * size_t(db->H), f);   // reset → posisi 0 = slot 0
+        fwrite([db->b_xn contents], 2, size_t(7) * size_t(db->H), f);
+        for (int s = 0; s < 7; ++s) fwrite((const int32_t*)[eng.b_top64_ids contents] + s * 64, 4, DBagah::TOPK, f);
+        fwrite(out, 4, 7, f);
+        fwrite(conf, 4, 7, f);
+        fclose(f);
+        printf("  %-10s %d token | draf %.1f ms (GPU %.1f, termasuk konteks prompt)\n", p.name.c_str(), pos, db->last_ms, db->last_gpu);
+    }
+    return 0;
+}

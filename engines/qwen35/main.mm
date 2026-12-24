@@ -56,6 +56,7 @@ struct HCParams         { int32_t M, dim, hc, lowrank, dn, mode; float eps; };
 struct PLEConvParams    { int32_t M, C, K, dil; };
 struct Q4DmmParams      { int32_t M, N, K; };
 struct IdxParams        { int32_t M, pos, n_heads, hd, rope_half, max_seq, r, kslot_base_div256, nb, k, words, act; float eps; int32_t mrope = 0, mr_hlim = 0, mr_wlim = 0; };
+struct DbTapParams     { int32_t M, dim, slot0, ring, n_tap, j; };   // = DbTapP (engines/dbagah/draf.metal)
 struct QKNormRopeParams { int32_t M, n_heads, n_kv_heads, head_dim, rope_dim, pos, max_seq; float eps; int32_t mrope = 0, mr_hlim = 0, mr_wlim = 0; };
 struct GQA256Params     { int32_t M, n_heads, n_kv_heads, pos, max_seq; };
 struct AttnSplitParams  { int32_t M, n_heads, n_kv_heads, pos, max_seq, n_blk; };
@@ -667,6 +668,41 @@ struct Qwen35Engine {
     bool moe_overlap = true;
     int moe_group = 2;      // 0 lama, 1 berkelompok ubin 4 (bit-identik), 2 MMA ubin 16 (default sejak 1.7.1.dev5, kebijakan B)
 
+    // DBagah (engines/dbagah/draf.h): residual sesudah layer tap_ids disalin ke ring per posisi. tap_buf nil = tidak ada kerja.
+    id<MTLBuffer> tap_buf=nil;
+    id<MTLComputePipelineState> pso_tap=nil;
+    std::vector<int> tap_ids;
+    int tap_ring=0, tap_from=0;         // tap_from: posisi pertama yang residualnya ada di ring untuk state sekarang
+    long tap_epoch=0;                   // naik tiap kali state diganti (reset / snapshot dipulihkan)
+    void enc_tap(id<MTLComputeCommandEncoder> e, int M, int pos, int l) {
+        for (size_t j = 0; j < tap_ids.size(); ++j) {
+            if (tap_ids[j] != l) continue;
+            const DbTapParams tp{M, dim, pos % tap_ring, tap_ring, int(tap_ids.size()), int(j)};
+            set_pso(e, pso_tap);
+            [e setBuffer:b_x offset:0 atIndex:0]; [e setBuffer:tap_buf offset:0 atIndex:1]; [e setBytes:&tp length:sizeof(tp) atIndex:2];
+            [e dispatchThreads:MTLSizeMake(NSUInteger(dim) / 4, NSUInteger(M), 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+    }
+    // Top-64 dari b_logits untuk HM <= MAX_M baris (kernel yang sama dengan jalur sampling di run_step_m)
+    void enc_top64(id<MTLComputeCommandEncoder> e, int HM) {
+        if (topk2 && pso_tk1 && pso_tk2 && b_tk_v && tk_chunks > 1) {
+            set_pso(e, pso_tk1);
+            [e setBuffer:b_logits offset:0 atIndex:0]; [e setBuffer:b_tk_v offset:0 atIndex:1];
+            [e setBuffer:b_tk_i offset:0 atIndex:2];   [e setBuffer:b_tk_ev offset:0 atIndex:3];
+            [e setBytes:&vocab length:sizeof(vocab) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake(tk_chunks, HM, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bar(e);
+            set_pso(e, pso_tk2);
+            [e setBuffer:b_tk_v offset:0 atIndex:0]; [e setBuffer:b_tk_i offset:0 atIndex:1]; [e setBuffer:b_tk_ev offset:0 atIndex:2];
+            [e setBuffer:b_top64_ids offset:0 atIndex:3]; [e setBuffer:b_top64_vals offset:0 atIndex:4];
+            [e setBytes:&tk_chunks length:sizeof(tk_chunks) atIndex:5]; [e setBuffer:b_top64_flag offset:0 atIndex:6];
+        } else {
+            set_pso(e, pso_topk64);
+            [e setBuffer:b_logits offset:0 atIndex:0]; [e setBuffer:b_top64_ids offset:0 atIndex:1]; [e setBuffer:b_top64_vals offset:0 atIndex:2];
+            [e setBytes:&vocab length:sizeof(vocab) atIndex:3]; [e setBuffer:b_top64_flag offset:0 atIndex:4];
+        }
+        [e dispatchThreadgroups:MTLSizeMake(HM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
     id<MTLBuffer> b_tok=nil, b_x=nil, b_xn=nil;
     id<MTLBuffer> b_qkv=nil, b_z=nil, b_a=nil, b_b=nil, b_dn_out=nil;
     id<MTLBuffer> b_q_raw=nil, b_q=nil, b_gate=nil, b_k=nil, b_v=nil, b_att=nil;
@@ -1922,6 +1958,7 @@ struct Qwen35Engine {
         pending_dn_commit = 0;
         q4_spec_ids.clear();
         cached_ids.clear();
+        tap_from = 0; ++tap_epoch;
     }
 
     void flush_pending_commit() {
@@ -1971,6 +2008,7 @@ struct Qwen35Engine {
         pending_dn_commit = 0;
         q4_spec_ids.clear();
         cached_ids = snap.ids;
+        tap_from = snap.pos; ++tap_epoch;   // residual sebelum titik ini tidak ikut disimpan di snapshot
         const size_t head_stride_bytes = size_t(max_seq) * size_t(head_dim) * 2;
         const size_t pos_bytes = size_t(snap.pos) * size_t(head_dim) * 2;
         for (int l = 0; l < n_layers; ++l) {
@@ -3204,6 +3242,7 @@ struct Qwen35Engine {
             const double ta = tick();
             (layers[l].type == 0 ? t_dn : t_fa) += ta;
             enc_layer_ffn(e, M, l);
+            if (tap_buf) enc_tap(e, M, pos, l);   // b_x baru ditulis lagi sesudah barrier layer berikutnya
             dump_point();
             const double tf = tick(); t_ffn += tf;
             if (tf > t_ffn_max) { t_ffn_max = tf; l_ffn_max = l; }
@@ -3970,10 +4009,14 @@ struct Qwen35Engine {
     }
 };
 
+#include "../dbagah/draf.h"
+
 struct SpecStats {
     std::vector<int32_t> tokens;
     double prefill_ms = 0.0, decode_ms = 0.0;
     int reused = 0, steps = 0, proposed = 0, accepted = 0;
+    int db_rounds = 0, db_accepted = 0;   // ronde yang drafnya dari DBagah, dan token draf yang diterima
+    double db_ms = 0.0;                   // waktu menyusun draf
 };
 
 static int choose_best_k(double alpha, const double cost[9], int max_k) {
@@ -4142,6 +4185,9 @@ static SpecStats generate_adaptive(
     if (carry_oa) g_daemon_oa.forget(0.95);
     OrderAlpha& oa = carry_oa ? g_daemon_oa : oa_local;   // daemon: dibawa antar-permintaan; bench: segar (deterministik)
     int32_t batch[8], out_ids[8];
+    // DBagah: hanya percakapan teks; tidak untuk request ber-seed (lebar draf bergantung waktu ukur); tanpa --draft g_db nil dan seluruh cabang di bawah mati
+    DBagah* const db = (g_db && max_spec > 0 && !eng.vis.active && !(stream_stdout && g_req_fresh_oa)) ? g_db : nullptr;
+    if (db) db->pol.begin(cost);
     auto td0 = std::chrono::high_resolution_clock::now();
 
     while ((ignore_eos || !eng.is_eos(nxt)) && int(st.tokens.size()) < max_tokens && pos < eng.max_seq - 9 && !g_cancel.load(std::memory_order_relaxed)) {
@@ -4154,6 +4200,24 @@ static SpecStats generate_adaptive(
         const int kmax = (ord && oa.A[ord] + oa.R[ord] < 1.0) ? std::min(max_spec, explore_k) : max_spec;
         const int kk = ord ? std::min(choose_best_k(oa.alpha(ord), cost, kmax), rem) : 0;
         auto draft = sfx.propose(kk);
+        bool from_db = false;
+        float db_conf[7];
+        const auto tr0 = std::chrono::steady_clock::now();
+        if (db && rem >= 2 && db->pol.due()) {
+            const int kn = int(draft.size());
+            const double a = ord ? oa.alpha(ord) : 0.0, e_ng = kn ? (1.0 - std::pow(a, kn + 1)) / (1.0 - a) / cost[kn + 1] : 0.0;
+            if (e_ng < db->pol.rate()) {         // n-gram gratis menang hanya bila laju harapannya lebih tinggi
+                int32_t dt[7];
+                db->draft(nxt, pos, dt, db_conf);
+                st.db_ms += db->last_ms;
+                db->pol.td = 0.9 * db->pol.td + 0.1 * std::min(db->last_ms, 50.0);
+                const int kd = db->pol.choose(db_conf, std::min(max_spec, rem - 1), cost);
+                draft.assign(dt, dt + kd);
+                from_db = true;
+                ++st.db_rounds;
+                if (kd == 0) { db->pol.after(1, db->last_ms + cost[1], cost); from_db = false; }   // yakin rendah → langkah biasa
+            }
+        }
         int M = 1 + int(draft.size());
         batch[0] = nxt;
         for (int i = 0; i < int(draft.size()); ++i) batch[1 + i] = draft[i];
@@ -4167,6 +4231,7 @@ static SpecStats generate_adaptive(
             // pipe_discard → state DeltaNet/conv kembali ke sebelum langkah itu, jadi cached_ids, snap_end dan
             // kelanjutan setelah yield sama persis dengan jalur tanpa pipa.
             auto want_draft_after = [&]() -> bool {
+                if (db) { db->pol.token(1); if (db->pol.due()) return true; }
                 const int o = (max_spec > 0) ? sfx.match_order() : 0;
                 if (!o) return false;
                 const int km = (oa.A[o] + oa.R[o] < 1.0) ? std::min(max_spec, g_explore_k) : max_spec;
@@ -4253,7 +4318,14 @@ static SpecStats generate_adaptive(
         }
 
         if (M > 1) eng.pending_dn_commit = n_keep;
-        if (ord > 0 && M > 1) oa.update(ord, acc, was_rejected);
+        if (from_db) {
+            db->pol.observe(db_conf, M - 1, acc);
+            db->pol.after(n_keep, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count(), cost);
+            st.db_accepted += acc;
+        } else {
+            if (db) db->pol.token(n_keep);
+            if (ord > 0 && M > 1) oa.update(ord, acc, was_rejected);
+        }
 
         for (int i = 0; i < n_keep; ++i) eng.cached_ids.push_back(batch[i]);
 
@@ -4272,6 +4344,7 @@ static SpecStats generate_adaptive(
 }
 
 #include "vision.h"
+#include "../dbagah/uji.h"
 
 // ── vision V4: siapkan konteks gambar untuk satu permintaan ──
 // pids berisi SATU token pad per gambar (urutan = urutan paths). Tiap gambar: preprocess + ViT (cache per path),
@@ -4350,7 +4423,7 @@ int main(int argc, char** argv) {
             printf("  Opsi:    --prefill-chunk 128 (1..512; 8 = perilaku lama) --max-seq 4096 --temp 0\n");
             return 1;
         }
-        std::string model_path = argv[1], state_path = "";
+        std::string model_path = argv[1], state_path = "", draft_path = "";
         bool do_profile = false, daemon_mode = false, willneed = false, do_qmv_bench = false;
         int bench_toks = 0, override_topk = 0, max_spec = 7, req_max_seq = 4096, prefill_chunk = 128;
         SamplingConfig def_sc;
@@ -4359,6 +4432,7 @@ int main(int argc, char** argv) {
             if (strcmp(argv[i], "--qmv-bench") == 0) do_qmv_bench = true;
             else if (strcmp(argv[i], "--daemon") == 0) daemon_mode = true;
             else if (strcmp(argv[i], "--willneed") == 0) willneed = true;
+            else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft_path = argv[++i];
             else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) bench_toks = atoi(argv[++i]);
             else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) override_topk = atoi(argv[++i]);
             else if (strcmp(argv[i], "--spec") == 0 && i + 1 < argc) max_spec = std::min(7, std::max(0, atoi(argv[++i])));
@@ -4410,6 +4484,18 @@ int main(int argc, char** argv) {
         eng.prefill_chunk = prefill_chunk;
         if (!eng.load(model_path, override_topk, willneed, req_max_seq)) return 1;
         eng.ckpt_disk_init();   // 1.8.6.dev4: opt-in BIHABA_CKPT_DIR
+        std::unique_ptr<DBagah> db_own;   // DBagah: opt-in --draft DIR (atau env BIHABA_DRAFT)
+        const bool draft_flag = !draft_path.empty();
+        if (!draft_flag) if (const char* v = getenv("BIHABA_DRAFT")) draft_path = v;
+        if (!draft_path.empty()) {
+            db_own = std::make_unique<DBagah>(eng);
+            if (db_own->load(draft_path)) g_db = db_own.get();
+            else {
+                fprintf(stderr, "%s DBagah tidak dipakai: %s\n", draft_flag ? "✗" : "⚠", db_own->err.c_str());
+                if (draft_flag) return 1;      // diminta eksplisit → jangan diam-diam lebih lambat
+                db_own.reset();
+            }
+        }
 
         // 1.7.6.dev8 — vision V3: gambar + prompt (id token sudah berisi token pad gambar) → greedy, dibandingkan dengan mlx-vlm
         //   bihaba-qwen35 <model_dir> --vision-gen <gambar> <ids.txt> [n_token]
@@ -4528,6 +4614,11 @@ int main(int argc, char** argv) {
 
         double cost[9] = {0};
         eng.measure_step_costs(cost);
+        for (int i = 2; i + 1 < argc; ++i) {
+            if (strcmp(argv[i], "--uji-dbagah") == 0)
+                return uji_dbagah(eng, argv[i + 1], i + 2 < argc && argv[i + 2][0] != '-' ? std::max(16, atoi(argv[i + 2])) : 200, cost);
+            if (strcmp(argv[i], "--acuan-draf") == 0 && i + 2 < argc) return acuan_draf(eng, argv[i + 1], argv[i + 2]);
+        }
 
         if (do_profile && !daemon_mode) {
             eng.profile_xray(cost);

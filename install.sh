@@ -39,6 +39,7 @@ mkdir -p "${BIN_DIR}" "${SHARE_DIR}"
 cp "${REPO_DIR}/build/bihaba-qwen35" "${SHARE_DIR}/bihaba-qwen35"
 cp "${REPO_DIR}/build/qwen35_kernels.metal" "${SHARE_DIR}/qwen35_kernels.metal"
 if [ -f "${REPO_DIR}/build/qwen35_vision.metal" ]; then cp "${REPO_DIR}/build/qwen35_vision.metal" "${SHARE_DIR}/qwen35_vision.metal"; fi
+if [ -f "${REPO_DIR}/build/dbagah_draf.metal" ]; then cp "${REPO_DIR}/build/dbagah_draf.metal" "${SHARE_DIR}/dbagah_draf.metal"; fi
 if [ -f "${REPO_DIR}/build/bihaba-kisi" ]; then
   cp "${REPO_DIR}/build/bihaba-kisi" "${SHARE_DIR}/bihaba-kisi"
   cp "${REPO_DIR}/build/bihaba_kernels.metal" "${SHARE_DIR}/bihaba_kernels.metal"

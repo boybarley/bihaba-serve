@@ -1,0 +1,69 @@
+"""Kebijakan lebar draf DBagah, disimulasikan dengan biaya langkah terukur (27B, M1 Max). Tanpa GPU dan tanpa model."""
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SIM = r'''
+#include "%s"
+#include <cstdio>
+#include <random>
+// p: rerata peluang terima per posisi; sebar: seberapa beragam antar-ronde. Keyakinan = peluang sejati (+ derau).
+static void sim(const char* nama, double p, double sebar) {
+    const double cost[9] = {0, 51.8, 80.3, 106.9, 107.1, 107.6, 108.2, 108.6, 109.0}, td = 13.0;
+    std::mt19937 r(5); std::uniform_real_distribution<double> u(0, 1); std::normal_distribution<double> g(0, 1);
+    DbPolicy pol; long tok = 0, ronde = 0; double ms = 0;
+    for (int req = 0; req < 40; ++req) {
+        pol.begin(cost);
+        for (int n = 0; n < 200;) {
+            if (!pol.due()) { pol.token(1); ++n; ++tok; ms += cost[1]; continue; }
+            float c[7]; bool y[7]; const double geser = sebar * g(r);
+            for (int i = 0; i < 7; ++i) {
+                const double q = std::min(0.99, std::max(0.02, p + geser + 0.1 * g(r)));
+                c[i] = float(std::min(1.0, std::max(0.0, q + 0.05 * g(r)))); y[i] = u(r) < q;
+            }
+            ++ronde;
+            const int k = pol.choose(c, 7, cost);
+            int a = 0; while (a < k && y[a]) ++a;
+            const double t = td + cost[1 + k];
+            if (k) pol.observe(c, k, a);
+            pol.after(1 + a, t, cost);
+            n += 1 + a; tok += 1 + a; ms += t;
+        }
+    }
+    printf("%%s %%.3f %%ld\n", nama, tok * cost[1] / ms, ronde);
+}
+int main() { sim("acak", 0.10, 0.05); sim("obrolan", 0.45, 0.20); sim("kode", 0.75, 0.15); sim("json", 0.90, 0.08); }
+'''
+
+
+class TestDbagah(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("clang++") or shutil.which("c++"), "butuh kompiler C++")
+    def test_policy_never_much_slower_than_plain(self):
+        cxx = shutil.which("clang++") or shutil.which("c++")
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "s.cpp"
+            src.write_text(SIM % (ROOT / "engines/dbagah/kebijakan.h"))
+            subprocess.run([cxx, "-O2", "-std=c++17", str(src), "-o", f"{d}/s"], check=True)
+            out = subprocess.run([f"{d}/s"], capture_output=True, text=True, check=True).stdout
+        r = {x.split()[0]: float(x.split()[1]) for x in out.splitlines()}
+        self.assertGreaterEqual(r["acak"], 0.95, out)       # teks yang tidak bisa ditebak: hampir tanpa rugi
+        self.assertGreaterEqual(r["obrolan"], 0.97, out)
+        self.assertGreater(r["kode"], 1.2, out)
+        self.assertGreater(r["json"], 1.8, out)
+
+    def test_off_without_draft(self):
+        """Tanpa --draft / BIHABA_DRAFT tidak ada penyadapan residual; kernel draf tidak masuk berkas kernel qwen35."""
+        m = (ROOT / "engines/qwen35/main.mm").read_text()
+        self.assertIn("if (tap_buf) enc_tap(e, M, pos, l);", m)
+        self.assertIn('getenv("BIHABA_DRAFT")', m)
+        self.assertNotIn("db_tap", (ROOT / "engines/qwen35/kernels.metal").read_text())
+        self.assertNotIn("INFINITY", (ROOT / "engines/dbagah/draf.metal").read_text())
+        for f in ("Makefile", "install.sh"):
+            self.assertIn("dbagah_draf.metal", (ROOT / f).read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
