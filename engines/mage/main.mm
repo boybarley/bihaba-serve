@@ -1190,6 +1190,7 @@ int main(int argc, char** argv) {
             else if (std::string(argv[i]) == "--uji-gambar" && i + 3 < argc) return uji_gambar(e, argv[i + 1], argv[i + 2], argv[i + 3]);
             else if (std::string(argv[i]) == "--daemon" && i + 1 < argc) return daemon_mode(e, argv[i + 1]);
             else if (std::string(argv[i]) == "--diag-krea-dit" && i + 2 < argc) return diag_krea_dit(e, argv[i + 1], argv[i + 2]);
+            else if (std::string(argv[i]) == "--uji-krea-gambar" && i + 3 < argc) return uji_krea_gambar(e, argv[i + 1], argv[i + 2], argv[i + 3]);
             else if (std::string(argv[i]) == "--uji-krea-dit" && i + 2 < argc) return uji_krea_dit(e, argv[i + 1], argv[i + 2]);
         fprintf(stderr, "pemakaian: bihaba-mage --daemon MODEL_DIR | --uji-gemm | --uji-attn | --uji-dit MODEL_DIR ACUAN_DIR | --uji-vae MODEL_DIR ACUAN32_DIR | --uji-gambar MODEL_DIR ACUAN32_DIR BLOK32_DIR | --uji-krea-dit KREA_DIR T32_DIR\n");
         return 2;

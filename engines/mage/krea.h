@@ -139,8 +139,10 @@ static KKerja siapkan_krea(Eng& e, const KDit& M, int T, int h, int w) {
 }
 
 // Precision diagnosis (--diag-krea-dit); the pipeline always runs with the defaults.
+// Production = the defaults: fp16 attention with centered keys (step 0 velocity against the fp32 truth: cosine
+// 0.9999998, without centering 0.9997710; same speed).
 // attn 0: fp16, 1: P and V in fp32, 2: all fp32, 3: Q * K^T in fp32; gemm2: A = hi + lo; tengah: keys centered per head
-struct KOpsi { int attn = 0; bool gemm2 = false, tengah = false; };
+struct KOpsi { int attn = 0; bool gemm2 = false, tengah = true; };
 static KOpsi g_kopsi;
 
 struct KEnc {
@@ -365,6 +367,78 @@ static int uji_krea_dit(Eng& e, const std::string& model, const std::string& acu
     printf("  satu langkah DiT: %.2f s (ambang 20 s; PyTorch MPS resmi 37.5 s); pertama dengan teks %.2f s\n", dt, t_awal);
     ok &= dt <= 20.0;
     printf("▸ uji-krea-dit: %s\n", ok ? "LULUS" : "GAGAL");
+    return ok ? 0 : 1;
+}
+
+// Turbo schedule (sampling.timesteps with mu 1.15): linspace(1, 0) time-shifted
+static std::vector<float> krea_ts(int steps, float mu = 1.15f) {
+    std::vector<float> t(steps + 1);
+    const float em = float(std::exp(double(mu)));
+    for (int i = 0; i <= steps; ++i) {
+        const float u = 1.0f - float(i) / float(steps);
+        t[i] = u > 0.0f ? em / (em + (1.0f / u - 1.0f)) : 0.0f;
+    }
+    return t;
+}
+// image tokens [h*w][64] (channel, row, column of the 2x2 patch) -> latent [16][2h][2w]
+static std::vector<float> krea_latent(const float* x, int h, int w) {
+    std::vector<float> z(size_t(16) * 4 * h * w);
+    for (int r = 0; r < h; ++r)
+        for (int q = 0; q < w; ++q)
+            for (int c = 0; c < 16; ++c)
+                for (int a = 0; a < 2; ++a)
+                    for (int b = 0; b < 2; ++b)
+                        z[(size_t(c) * 2 * h + 2 * r + a) * 2 * w + 2 * q + b] = x[(size_t(r) * w + q) * 64 + (c * 2 + a) * 2 + b];
+    return z;
+}
+
+// --uji-krea-gambar MODEL_DIR T32_DIR OUT_Z: all 8 Turbo steps from the truth's noise and text states, our own schedule
+// and an fp32 Euler step. Thresholds (set before measuring): schedule equal (1e-6), velocity cosine of every step
+// >= 0.999 and >= the official bf16 pipeline, latent cosine >= 0.9999, 8 steps <= 160 s (official 300 s).
+// OUT_Z (f32 [16][128][128]) is decoded and compared by scripts/krea/cek_krea_gambar.py.
+static int uji_krea_gambar(Eng& e, const std::string& model, const std::string& acuan, const std::string& outz) {
+    Acuan A;
+    if (!A.buka(acuan)) die("index.json tidak ada di " + acuan);
+    KDit M;
+    muat_krea(e, model, M);
+    const std::vector<int> sh = A.bentuk("hiddens"), sx = A.bentuk("x_0");
+    const int T = sh[0], Li = sx[0], hw = int(std::lround(std::sqrt(double(Li))));
+    if (hw * hw != Li) die("acuan harus persegi");
+    KKerja K = siapkan_krea(e, M, T, hw, hw);
+    const std::vector<float> hid = A.baca("hiddens"), tref = A.baca("ts");
+    std::vector<float> x = A.baca("x_0");
+    memcpy(K.hid.contents, hid.data(), hid.size() * 4);
+    const std::vector<float> ts = krea_ts(8);
+    bool ok = tref.size() == ts.size();
+    for (size_t i = 0; ok && i < ts.size(); ++i) ok &= std::fabs(ts[i] - tref[i]) <= 1e-6f;
+    printf("== Krea 2 Turbo 8 langkah, %d token gambar + %d token teks; jadwal t %s\n", Li, T, ok ? "sama" : "BEDA");
+    const double resmi[8] = {0.999533, 0.998697, 0.997268, 0.996002, 0.992742, 0.991432, 0.990105, 0.987019};
+    double total = 0;
+    for (int i = 0; i < 8; ++i) {
+        memcpy(K.x.contents, x.data(), x.size() * 4);
+        const auto t0 = std::chrono::steady_clock::now();
+        krea_maju(e, M, K, ts[i]);
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        total += dt;
+        const float* v = (const float*)K.vout.contents;
+        const std::vector<float> rv = A.baca("v_" + std::to_string(i));
+        const double c = kosinus(v, rv.data(), rv.size());
+        printf("  langkah %d: kosinus velocity %.7f (bf16 resmi %.6f)  %.2f s %s\n", i, c, resmi[i], dt,
+               c >= 0.999 && c >= resmi[i] ? "" : "<");
+        fflush(stdout);
+        ok &= c >= 0.999 && c >= resmi[i];
+        const float d = ts[i + 1] - ts[i];
+        for (size_t j = 0; j < x.size(); ++j) x[j] += d * v[j];
+    }
+    const std::vector<float> z = krea_latent(x.data(), hw, hw), rz = A.baca("z");
+    if (rz.size() != z.size()) die("bentuk z acuan");
+    const double cz = kosinus(z.data(), rz.data(), z.size());
+    printf("  latent akhir: kosinus %.7f (ambang 0.9999) | 8 langkah %.1f s (ambang 160 s; resmi 300 s)\n", cz, total);
+    ok &= cz >= 0.9999 && total <= 160.0;
+    FILE* f = fopen(outz.c_str(), "wb");
+    if (!f || fwrite(z.data(), 4, z.size(), f) != z.size()) die("tulis " + outz);
+    fclose(f);
+    printf("▸ uji-krea-gambar: %s\n", ok ? "LULUS" : "GAGAL");
     return ok ? 0 : 1;
 }
 
