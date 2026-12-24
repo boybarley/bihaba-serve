@@ -112,7 +112,8 @@ struct KKerja {
     int T = 0, Li = 0, h = 0, w = 0;
     bool ctx_siap = false;
     id<MTLBuffer> x, hid, ctx, hres, a16, rs, q, k, v, g, P, PH, mx, hs, O, y, up, gt, xt, xt2, cs,
-        t256, tmp, tv1, tv16, tvec, mods, lmod, trs, vout;
+        t256, tmp, tv1, tv16, tvec, mods, lmod, trs, vout,
+        a16lo, rslo, tv16lo, trslo, c2;            // diagnosis (gemm2) only
 };
 static KKerja siapkan_krea(Eng& e, const KDit& M, int T, int h, int w) {
     KKerja K; K.T = T; K.h = h; K.w = w; K.Li = h * w;
@@ -137,16 +138,32 @@ static KKerja siapkan_krea(Eng& e, const KDit& M, int T, int h, int w) {
     return K;
 }
 
+// Precision diagnosis (--diag-krea-dit); the pipeline always runs with the defaults.
+struct KOpsi { int attn = 0; bool gemm2 = false; };   // attn 0: fp16, 1: P and V in fp32, 2: all fp32; gemm2: A = hi + lo
+static KOpsi g_kopsi;
+
 struct KEnc {
-    Eng& e; Enc& E;
+    Eng& e; Enc& E; KKerja& W;
+    void gemm(id<MTLBuffer> A, size_t aoff, id<MTLBuffer> rs, size_t rsoff, const Lin& L, id<MTLBuffer> C, size_t coff, int M) {
+        E.gemm(A, aoff, rs, rsoff, L, C, coff, M);
+        if (!g_kopsi.gemm2) return;
+        Lin l0 = L; l0.b = nil;                                    // the residual part has no bias
+        const bool t = A == W.tv16;
+        E.gemm(t ? W.tv16lo : W.a16lo, aoff, t ? W.trslo : W.rslo, rsoff, l0, W.c2, 0, M);
+        axpy(C, coff, W.c2, 1.0f, size_t(M) * L.N);
+    }
     void rows(id<MTLBuffer> X, size_t xoff, id<MTLBuffer> a, size_t aoff, id<MTLBuffer> b, size_t boff, id<MTLBuffer> Y,
               id<MTLBuffer> rs, int R, int C, uint32_t mode) {
         struct { uint32_t C, mode; float eps; uint32_t pad; } p{uint32_t(C), mode, 1e-5f, 0};
-        [E.c setComputePipelineState:e.ps[C > 12288 ? "rows_half64" : "rows_half"]];
-        [E.c setBuffer:X offset:xoff atIndex:0]; [E.c setBuffer:(a ? a : X) offset:aoff atIndex:1];
-        [E.c setBuffer:(b ? b : X) offset:boff atIndex:2]; [E.c setBuffer:Y offset:0 atIndex:3];
-        [E.c setBuffer:rs offset:0 atIndex:4]; [E.c setBytes:&p length:sizeof p atIndex:5];
-        [E.c dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        for (int lo = 0; lo <= (g_kopsi.gemm2 ? 1 : 0); ++lo) {
+            const bool t = Y == W.tv16;
+            [E.c setComputePipelineState:e.ps[lo ? "rows_lo64" : C > 12288 ? "rows_half64" : "rows_half"]];
+            [E.c setBuffer:X offset:xoff atIndex:0]; [E.c setBuffer:(a ? a : X) offset:aoff atIndex:1];
+            [E.c setBuffer:(b ? b : X) offset:boff atIndex:2];
+            [E.c setBuffer:(!lo ? Y : t ? W.tv16lo : W.a16lo) offset:0 atIndex:3];
+            [E.c setBuffer:(!lo ? rs : t ? W.trslo : W.rslo) offset:0 atIndex:4]; [E.c setBytes:&p length:sizeof p atIndex:5];
+            [E.c dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     }
     void axpy(id<MTLBuffer> X, size_t xoff, id<MTLBuffer> Y, float c, size_t n) {
         const float cn[2] = {c, float(n)};
@@ -173,20 +190,20 @@ struct KEnc {
 static void krea_tf(Eng& e, KEnc& G, const KDit& M, KKerja& K, const KTf& B, id<MTLBuffer> X, int R, int S) {
     const int C = M.Ctx, H = M.Ht;
     G.rows(X, 0, B.npre, 0, nil, 0, K.a16, K.rs, R, C, 4);
-    G.E.gemm(K.a16, 0, K.rs, 0, B.wq, K.q, 0, R); G.E.gemm(K.a16, 0, K.rs, 0, B.wk, K.k, 0, R);
-    G.E.gemm(K.a16, 0, K.rs, 0, B.wv, K.v, 0, R); G.E.gemm(K.a16, 0, K.rs, 0, B.gate, K.g, 0, R);
+    G.gemm(K.a16, 0, K.rs, 0, B.wq, K.q, 0, R); G.gemm(K.a16, 0, K.rs, 0, B.wk, K.k, 0, R);
+    G.gemm(K.a16, 0, K.rs, 0, B.wv, K.v, 0, R); G.gemm(K.a16, 0, K.rs, 0, B.gate, K.g, 0, R);
     G.qk(K, R, H, H, false, B.nq, B.nk);
     struct { uint32_t R, H, S; float scale; } ap{uint32_t(R), uint32_t(H), uint32_t(S), 1.0f / std::sqrt(128.0f)};
     [G.E.c setComputePipelineState:e.ps["attn_grp_f32"]];
     [G.E.c setBuffer:K.P offset:0 atIndex:0]; [G.E.c setBuffer:K.O offset:0 atIndex:1]; [G.E.c setBytes:&ap length:sizeof ap atIndex:2];
     [G.E.c dispatchThreadgroups:MTLSizeMake((H + 7) / 8, R, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     G.rows(K.O, 0, K.g, 0, nil, 0, K.a16, K.rs, R, C, 9);
-    G.E.gemm(K.a16, 0, K.rs, 0, B.wo, K.y, 0, R);
+    G.gemm(K.a16, 0, K.rs, 0, B.wo, K.y, 0, R);
     G.axpy(X, 0, K.y, 1.0f, size_t(R) * C);
     G.rows(X, 0, B.npost, 0, nil, 0, K.a16, K.rs, R, C, 4);
-    G.E.gemm(K.a16, 0, K.rs, 0, B.mg, K.gt, 0, R); G.E.gemm(K.a16, 0, K.rs, 0, B.mu, K.up, 0, R);
+    G.gemm(K.a16, 0, K.rs, 0, B.mg, K.gt, 0, R); G.gemm(K.a16, 0, K.rs, 0, B.mu, K.up, 0, R);
     G.rows(K.gt, 0, K.up, 0, nil, 0, K.a16, K.rs, R, M.Ft, 10);
-    G.E.gemm(K.a16, 0, K.rs, 0, B.md, K.y, 0, R);
+    G.gemm(K.a16, 0, K.rs, 0, B.md, K.y, 0, R);
     G.axpy(X, 0, K.y, 1.0f, size_t(R) * C);
 }
 
@@ -200,18 +217,18 @@ static void krea_maju(Eng& e, const KDit& M, KKerja& K, float t,
     memcpy(K.t256.contents, tb.data(), 256 * 4);
     id<MTLCommandBuffer> cb = [e.q commandBuffer];
     Enc E{e, [cb computeCommandEncoder]};
-    KEnc G{e, E};
+    KEnc G{e, E, K};
     auto putus = [&]() {
         [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
         cb = [e.q commandBuffer]; E.c = [cb computeCommandEncoder];
     };
     // time: tmlp (Linear 256 -> D, GELU tanh, Linear) = t_vec; tproj (GELU tanh, Linear D -> 6D) = shared modulation
     G.rows(K.t256, 0, nil, 0, nil, 0, K.tv16, K.trs, 1, 256, 0);
-    E.gemm(K.tv16, 0, K.trs, 0, M.t0, K.tmp, 0, 1);
+    G.gemm(K.tv16, 0, K.trs, 0, M.t0, K.tmp, 0, 1);
     G.rows(K.tmp, 0, nil, 0, nil, 0, K.tv16, K.trs, 1, D, 2);
-    E.gemm(K.tv16, 0, K.trs, 0, M.t2, K.tv1, 0, 1);
+    G.gemm(K.tv16, 0, K.trs, 0, M.t2, K.tv1, 0, 1);
     G.rows(K.tv1, 0, nil, 0, nil, 0, K.tv16, K.trs, 1, D, 2);
-    E.gemm(K.tv16, 0, K.trs, 0, M.tproj, K.tvec, 0, 1);
+    G.gemm(K.tv16, 0, K.trs, 0, M.tproj, K.tvec, 0, 1);
     const uint32_t Du = uint32_t(D);
     [E.c setComputePipelineState:e.ps["klast_prep"]];
     [E.c setBuffer:K.tv1 offset:0 atIndex:0]; [E.c setBuffer:M.lastlin offset:0 atIndex:1];
@@ -228,16 +245,16 @@ static void krea_maju(Eng& e, const KDit& M, KKerja& K, float t,
         [E.c dispatchThreads:MTLSizeMake(size_t(T) * M.Ctx, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         for (const KTf& B : M.rf) krea_tf(e, G, M, K, B, K.xt2, T, T);
         G.rows(K.xt2, 0, M.xnorm, 0, nil, 0, K.a16, K.rs, T, M.Ctx, 4);
-        E.gemm(K.a16, 0, K.rs, 0, M.x1, K.y, 0, T);
+        G.gemm(K.a16, 0, K.rs, 0, M.x1, K.y, 0, T);
         G.rows(K.y, 0, nil, 0, nil, 0, K.a16, K.rs, T, D, 2);
-        E.gemm(K.a16, 0, K.rs, 0, M.x3, K.ctx, 0, T);
+        G.gemm(K.a16, 0, K.rs, 0, M.x3, K.ctx, 0, T);
         putus();
         K.ctx_siap = true;
     }
     memcpy(K.hres.contents, K.ctx.contents, size_t(T) * D * 4);          // combined = [text, image]
     if (snap) { snap(-1, K.hres); }
     G.rows(K.x, 0, nil, 0, nil, 0, K.a16, K.rs, Li, M.Cin, 0);
-    E.gemm(K.a16, 0, K.rs, 0, M.first, K.hres, size_t(T) * D * 4, Li);
+    G.gemm(K.a16, 0, K.rs, 0, M.first, K.hres, size_t(T) * D * 4, Li);
     const size_t d4 = size_t(D) * 4;
     const int P = M.Hq + 2 * M.Hk;
     const size_t plane = size_t(L) * 128 * 2;
@@ -250,8 +267,8 @@ static void krea_maju(Eng& e, const KDit& M, KKerja& K, float t,
         [E.c dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         // attention: RMSNorm + modulation -> q / k / v / gate, qk-norm + RoPE, per-head fp16, GQA flash attention
         G.rows(K.hres, 0, K.mods, 0, K.mods, d4, K.a16, K.rs, L, D, 8);
-        E.gemm(K.a16, 0, K.rs, 0, B.wq, K.q, 0, L); E.gemm(K.a16, 0, K.rs, 0, B.wk, K.k, 0, L);
-        E.gemm(K.a16, 0, K.rs, 0, B.wv, K.v, 0, L); E.gemm(K.a16, 0, K.rs, 0, B.gate, K.g, 0, L);
+        G.gemm(K.a16, 0, K.rs, 0, B.wq, K.q, 0, L); G.gemm(K.a16, 0, K.rs, 0, B.wk, K.k, 0, L);
+        G.gemm(K.a16, 0, K.rs, 0, B.wv, K.v, 0, L); G.gemm(K.a16, 0, K.rs, 0, B.gate, K.g, 0, L);
         G.zero(K.mx, uint32_t(P));
         G.qk(K, L, M.Hq, M.Hk, true, B.nq, B.nk);
         const uint32_t np = uint32_t(P);
@@ -264,25 +281,35 @@ static void krea_maju(Eng& e, const KDit& M, KKerja& K, float t,
         [E.c setBytes:pl length:8 atIndex:3];
         [E.c dispatchThreads:MTLSizeMake(size_t(P) * L * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         struct { uint32_t L, Hq, Hk; float scale; } ap{uint32_t(L), uint32_t(M.Hq), uint32_t(M.Hk), 1.0f / std::sqrt(128.0f)};
-        [E.c setComputePipelineState:e.ps["attn16g_s8k32"]];
+        if (g_kopsi.attn == 2) {                                   // diagnosis: 6 x 8 heads, separate command buffers
+            for (uint32_t h0 = 0; h0 < uint32_t(M.Hq); h0 += 8) {
+                [E.c setComputePipelineState:e.ps["attng_f32"]];
+                [E.c setBuffer:K.P offset:0 atIndex:0]; [E.c setBuffer:K.O offset:0 atIndex:1];
+                [E.c setBytes:&ap length:sizeof ap atIndex:2]; [E.c setBytes:&h0 length:4 atIndex:3];
+                [E.c dispatchThreadgroups:MTLSizeMake(L, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                putus();
+            }
+        } else {
+        [E.c setComputePipelineState:e.ps[g_kopsi.attn == 1 ? "attn16g_pv32" : "attn16g_s8k32"]];
         [E.c setBuffer:K.PH offset:0 atIndex:0]; [E.c setBuffer:K.PH offset:size_t(M.Hq) * plane atIndex:1];
         [E.c setBuffer:K.PH offset:size_t(M.Hq + M.Hk) * plane atIndex:2]; [E.c setBuffer:K.hs offset:0 atIndex:3];
         [E.c setBuffer:K.O offset:0 atIndex:4]; [E.c setBytes:&ap length:sizeof ap atIndex:5];
         [E.c dispatchThreadgroups:MTLSizeMake((L + 63) / 64, M.Hq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         G.rows(K.O, 0, K.g, 0, nil, 0, K.a16, K.rs, L, D, 9);
-        E.gemm(K.a16, 0, K.rs, 0, B.wo, K.y, 0, L);
+        G.gemm(K.a16, 0, K.rs, 0, B.wo, K.y, 0, L);
         E.gate(K.hres, K.mods, 2 * d4, K.y, L, D);
         // SwiGLU MLP
         G.rows(K.hres, 0, K.mods, 3 * d4, K.mods, 4 * d4, K.a16, K.rs, L, D, 8);
-        E.gemm(K.a16, 0, K.rs, 0, B.mg, K.gt, 0, L); E.gemm(K.a16, 0, K.rs, 0, B.mu, K.up, 0, L);
+        G.gemm(K.a16, 0, K.rs, 0, B.mg, K.gt, 0, L); G.gemm(K.a16, 0, K.rs, 0, B.mu, K.up, 0, L);
         G.rows(K.gt, 0, K.up, 0, nil, 0, K.a16, K.rs, L, M.F, 10);
-        E.gemm(K.a16, 0, K.rs, 0, B.md, K.y, 0, L);
+        G.gemm(K.a16, 0, K.rs, 0, B.md, K.y, 0, L);
         E.gate(K.hres, K.mods, 5 * d4, K.y, L, D);
         if (snap && std::find(snap_blok.begin(), snap_blok.end(), int(b)) != snap_blok.end()) { putus(); snap(int(b), K.hres); }
     }
     // last layer on the image rows
     G.rows(K.hres, size_t(T) * d4, K.lmod, 0, K.lmod, d4, K.a16, K.rs, Li, D, 8);
-    E.gemm(K.a16, 0, K.rs, 0, M.last, K.vout, 0, Li);
+    G.gemm(K.a16, 0, K.rs, 0, M.last, K.vout, 0, Li);
     [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
 }
 
@@ -330,4 +357,50 @@ static int uji_krea_dit(Eng& e, const std::string& model, const std::string& acu
     ok &= dt <= 20.0;
     printf("▸ uji-krea-dit: %s\n", ok ? "LULUS" : "GAGAL");
     return ok ? 0 : 1;
+}
+
+// --diag-krea-dit MODEL_DIR T32_DIR: where does the distance from the fp32 truth come from? The same forward with the
+// attention and / or the GEMM operands at higher precision. If the last row does not reach ~1.0, the difference is
+// not rounding but something in our implementation or in the truth.
+static int diag_krea_dit(Eng& e, const std::string& model, const std::string& acuan) {
+    Acuan A;
+    if (!A.buka(acuan)) die("index.json tidak ada di " + acuan);
+    KDit M;
+    muat_krea(e, model, M);
+    const std::vector<int> sh = A.bentuk("hiddens"), sx = A.bentuk("x_0");
+    const int T = sh[0], Li = sx[0], hw = int(std::lround(std::sqrt(double(Li)))), L = T + Li, D = M.D;
+    KKerja K = siapkan_krea(e, M, T, hw, hw);
+    auto buf = [&](size_t n) { return [e.dev newBufferWithLength:n options:MTLResourceStorageModeShared]; };
+    K.a16lo = buf(K.a16.length); K.rslo = buf(K.rs.length); K.tv16lo = buf(K.tv16.length); K.trslo = buf(K.trs.length);
+    K.c2 = buf(std::max(K.up.length, size_t(6) * D * 4));
+    const std::vector<float> hid = A.baca("hiddens"), x = A.baca("x_0"), ts = A.baca("ts"), rv = A.baca("v_0");
+    std::map<int, std::vector<float>> ref;
+    for (int b : {0, 13, 27}) ref[b] = A.baca("blok_" + std::to_string(b));
+    memcpy(K.hid.contents, hid.data(), hid.size() * 4);
+    memcpy(K.x.contents, x.data(), x.size() * 4);
+    struct { const char* nama; int attn; bool g2; } var[] = {
+        {"produksi (fp16)", 0, false}, {"P dan V fp32", 1, false}, {"attention fp32", 2, false},
+        {"GEMM hi+lo", 0, true}, {"attention fp32 + GEMM hi+lo", 2, true}};
+    printf("== galat relatif sqrt(2 (1 - kosinus)) dan kosinus terhadap kebenaran fp32\n");
+    for (auto& v : var) {
+        g_kopsi.attn = v.attn; g_kopsi.gemm2 = v.g2;
+        K.ctx_siap = false;
+        printf("  %-28s", v.nama);
+        const auto t0 = std::chrono::steady_clock::now();
+        krea_maju(e, M, K, ts[0], [&](int b, id<MTLBuffer> hb) {
+            if (b < 0) return;
+            const float* h = (const float*)hb.contents;
+            const double c = kosinus(h, ref[b].data(), size_t(L) * D);
+            if (b == 0)
+                printf(" b0 teks %.7f gambar %.7f |", kosinus(h, ref[b].data(), size_t(T) * D),
+                       kosinus(h + size_t(T) * D, ref[b].data() + size_t(T) * D, size_t(Li) * D));
+            else printf(" b%d %.7f |", b, c);
+        }, {0, 13, 27});
+        const double cv = kosinus((const float*)K.vout.contents, rv.data(), rv.size());
+        printf(" v %.7f (galat %.3f%%) %.0f s\n", cv, 100 * std::sqrt(std::max(0.0, 2 * (1 - cv))),
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        fflush(stdout);
+    }
+    g_kopsi = KOpsi();
+    return 0;
 }
