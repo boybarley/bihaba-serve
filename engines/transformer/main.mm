@@ -612,7 +612,9 @@ struct TransformerEngine {
         std::string pfx = has_key("language_model.model.norm.weight") ? "language_model."
                         : (has_key("thinker.model.norm.weight") ? "thinker." : "");   // 1.8.5: Qwen3-ASR resmi
         // Awalan bobot model bahasa. Qwen3-VL (mis. text encoder Mage-Flow, MLX): "model.language_model.*", lm_head di akar.
-        const std::string mpx = has_key("model.language_model.norm.weight") ? "model.language_model." : pfx + "model.";
+        // Krea 2 (MLX Qwen3VLModel): "language_model.*" tanpa ".model." di tengah.
+        const std::string mpx = has_key("model.language_model.norm.weight") ? "model.language_model."
+                              : (pfx.empty() && has_key("language_model.norm.weight")) ? "language_model." : pfx + "model.";
 
         struct RawRef { int shard; uint64_t off, len; std::string dtype; std::vector<int64_t> shape; };
         auto find_tensor = [&](const std::string& k) -> RawRef {
@@ -654,6 +656,9 @@ struct TransformerEngine {
 
         // Full Split-Half RoPE (supports Standard, Llama-3 frequency scaling, and YaRN!)
         double theta = tc[@"rope_theta"] ? [tc[@"rope_theta"] doubleValue] : 1000000.0;
+        // transformers >= 4.57 menulis rope_theta di dalam "rope_parameters" (mis. text encoder Krea 2)
+        if (!tc[@"rope_theta"] && [tc[@"rope_parameters"] isKindOfClass:[NSDictionary class]] && tc[@"rope_parameters"][@"rope_theta"])
+            theta = [tc[@"rope_parameters"][@"rope_theta"] doubleValue];
         int half_r = head_dim / 2;
         std::vector<double> inv_freq(half_r);
         for (int i = 0; i < half_r; ++i) inv_freq[i] = 1.0 / std::pow(theta, double(2 * i) / double(head_dim));
@@ -1669,7 +1674,20 @@ struct TransformerEngine {
             }
         }
 
-        for (int l = 0; l < n_layers; ++l) enc_layer(e, M, l, pos);
+        for (int l = 0; l < n_layers; ++l) {
+            enc_layer(e, M, l, pos);
+            const int k = (hidden_mode && l < int(hid_slot.size())) ? hid_slot[l] : -1;
+            if (k >= 0) {   // encode_hidden dengan lapis: residual setelah lapis l → b_hid [K][M][dim]
+                const uint32_t n = uint32_t(M) * uint32_t(dim);
+                bar(e);
+                set_pso(e, pso_copy_h);
+                [e setBuffer:b_x offset:0 atIndex:0];
+                [e setBuffer:b_hid offset:size_t(k) * size_t(M) * size_t(dim) * 2 atIndex:1];
+                [e setBytes:&n length:sizeof(n) atIndex:2];
+                [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar(e);
+            }
+        }
 
         const int HM = head_last_only ? 1 : M;
         if (hidden_mode && !run_head) {   // encode_hidden: norm akhir untuk semua M baris → b_xn, tanpa lm_head
@@ -1839,24 +1857,53 @@ struct TransformerEngine {
 
     // Text encoder (Mage-Flow): hidden state setelah norm akhir untuk SEMUA token, posisi 0..L-1, tanpa lm_head.
     // KV yang terisi bukan percakapan → dibuang; snapshot prefix di RAM (ram_snap) tidak disentuh.
+    // layers (opsional): indeks hidden_states gaya HF, 1..n_layers-1 = residual SETELAH lapis (indeks-1), tanpa norm
+    // akhir (Krea 2 memakai 12 lapis). Kosong = norm akhir (Mage-Flow). Keluaran [L][K][dim] (K = 1 bila kosong).
     bool hidden_mode = false;
-    bool encode_hidden(const std::vector<int32_t>& ids, std::vector<float>& out) {
+    std::vector<int> hid_slot;          // per lapis: slot keluaran atau -1
+    id<MTLBuffer> b_hid = nil;
+    size_t b_hid_bytes = 0;
+    bool encode_hidden(const std::vector<int32_t>& ids, std::vector<float>& out, const std::vector<int>& layers = {}) {
         if (ids.empty() || int(ids.size()) + 9 > max_seq) return false;
         for (int32_t t : ids) if (t < 0 || t >= vocab) return false;
+        for (int h : layers) if (h < 1 || h >= n_layers) return false;
+        const int chunk_max = std::max(1, std::min(prefill_chunk, int(MAX_P)));
+        const size_t K = layers.empty() ? 1 : layers.size();
+        hid_slot.assign(size_t(n_layers), -1);
+        for (size_t k = 0; k < layers.size(); ++k) {
+            if (hid_slot[size_t(layers[k] - 1)] >= 0) return false;      // duplikat
+            hid_slot[size_t(layers[k] - 1)] = int(k);
+        }
+        if (layers.empty()) hid_slot.clear();
+        const size_t need = K * size_t(chunk_max) * size_t(dim) * 2;
+        if (!layers.empty() && b_hid_bytes < need) {
+            b_hid = [dev newBufferWithLength:need options:MTLResourceStorageModeShared];
+            b_hid_bytes = b_hid ? need : 0;
+            if (!b_hid) return false;
+        }
         reset_states();
         hidden_mode = true;
         const RepRowsParams no_rp{};
-        const int chunk_max = std::max(1, std::min(prefill_chunk, int(MAX_P)));
-        out.assign(ids.size() * size_t(dim), 0.0f);
+        out.assign(ids.size() * K * size_t(dim), 0.0f);
         int pos = 0;
         for (size_t i = 0; i < ids.size(); i += size_t(chunk_max)) {
             const int chunk = int(std::min<size_t>(size_t(chunk_max), ids.size() - i));
             run_step_m(ids.data() + i, chunk, pos, nullptr, false, no_rp, nullptr, false, nullptr, nullptr, /*prefill=*/true, false);
-            const __fp16* h = (const __fp16*)[b_xn contents];
-            for (size_t j = 0; j < size_t(chunk) * size_t(dim); ++j) out[i * size_t(dim) + j] = float(h[j]);
+            if (layers.empty()) {
+                const __fp16* h = (const __fp16*)[b_xn contents];
+                for (size_t j = 0; j < size_t(chunk) * size_t(dim); ++j) out[i * size_t(dim) + j] = float(h[j]);
+            } else {
+                const __fp16* h = (const __fp16*)[b_hid contents];       // [K][chunk][dim]
+                for (size_t k = 0; k < K; ++k)
+                    for (int r = 0; r < chunk; ++r)
+                        for (int d = 0; d < dim; ++d)
+                            out[((i + size_t(r)) * K + k) * size_t(dim) + size_t(d)] =
+                                float(h[(k * size_t(chunk) + size_t(r)) * size_t(dim) + size_t(d)]);
+            }
             pos += chunk;
         }
         hidden_mode = false;
+        hid_slot.clear();
         reset_states();
         return true;
     }
@@ -2749,20 +2796,24 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (cmd && [cmd isEqualToString:@"hidden"]) {
-                    // Text encoder: {"cmd":"hidden","prompt_ids":[...],"path":"/abs/out.f32"} → f32 LE [L, dim], file 0600.
+                    // Text encoder: {"cmd":"hidden","prompt_ids":[...],"path":"/abs/out.f32"[,"layers":[2,5,...]]}
+                    // → f32 LE [L, dim] (norm akhir) atau [L, K, dim] (residual lapis HF), file 0600.
                     std::vector<int32_t> ids;
                     for (NSNumber* num in req[@"prompt_ids"]) ids.push_back([num intValue]);
+                    std::vector<int> layers;
+                    if ([req[@"layers"] isKindOfClass:[NSArray class]])
+                        for (NSNumber* num in req[@"layers"]) layers.push_back([num intValue]);
                     std::string out_p = req[@"path"] ? [req[@"path"] UTF8String] : "";
                     auto th0 = std::chrono::high_resolution_clock::now();
                     std::vector<float> hs;
-                    bool ok = !out_p.empty() && out_p[0] == '/' && eng.encode_hidden(ids, hs);
+                    bool ok = !out_p.empty() && out_p[0] == '/' && eng.encode_hidden(ids, hs, layers);
                     if (ok) {
                         int fd = open(out_p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
                         ok = fd >= 0 && write(fd, hs.data(), hs.size() * sizeof(float)) == ssize_t(hs.size() * sizeof(float));
                         if (fd >= 0) close(fd);
                     }
                     double hms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - th0).count();
-                    printf("{\"hidden\":%s,\"tokens\":%zu,\"dim\":%d,\"ms\":%.1f}\n", ok ? "true" : "false", ids.size(), eng.dim, hms);
+                    printf("{\"hidden\":%s,\"tokens\":%zu,\"dim\":%d,\"layers\":%zu,\"ms\":%.1f}\n", ok ? "true" : "false", ids.size(), eng.dim, layers.size(), hms);
                     fflush(stdout); continue;
                 }
                 if (cmd && [cmd isEqualToString:@"bake"]) {
