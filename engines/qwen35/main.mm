@@ -590,8 +590,9 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_qmv_w16m4[4] = {nil, nil, nil, nil}, pso_qmv_w16m4_add[4] = {nil, nil, nil, nil};
     bool w16_fused = true;
     // VB8: kernel verifikasi 3..8 baris 4-bit tanpa threadgroup memory (bagian 4G). BIHABA_VB8=0 kembali ke mma8;
-    // BIHABA_VB8_MIN=<3..8> baris minimum (bawaan 4, sama dengan ambang mma8).
-    bool vb8 = true; int vb8_min = 4;
+    // BIHABA_VB8_MIN=<3..8> baris minimum. Bawaan 3: di 27B n3 lama 133 ms, sedangkan VB8 memadatkan ke 8 baris
+    // dengan biaya tetap (n4 = n8 = 107-109 ms); n2 tetap w16m (81 ms).
+    bool vb8 = true; int vb8_min = 3;
     id<MTLComputePipelineState> pso_qmm4_vb8=nil, pso_qmm4_vb8_add=nil, pso_sw4_vb8=nil, pso_dn_in4_vb8=nil, pso_full_qkv4_vb8=nil;
     bool vb8_ok(const QTensor& t) const { return t.bits == 4 && (t.K % 128) == 0 && (t.w % 16) == 0 && t.gs_shift >= 5; }
     bool vb8_m(int M) const { return vb8 && M >= vb8_min && M <= MAX_M; }

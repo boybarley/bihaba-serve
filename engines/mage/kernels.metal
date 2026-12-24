@@ -503,6 +503,7 @@ inline float erf_f(float x) {
 inline float gelu_erf(float x) { return 0.5f * x * (1.0f + erf_f(x * 0.7071067811865476f)); }
 
 // Krea 2: mode 8: RMSNorm(x) * a[c] + b[c]  (a = (1 + norm scale) * (1 + modulation scale), b = shift)
+//         mode 11: mode 7 times 1024 (rs / 1024): over 16384 keys a uniform softmax is 6e-5, at the fp16 subnormal edge
 //         mode 9: x * sigmoid(a[row, c])   (gated attention)   mode 10: SiLU(x) * a[row, c]   (SwiGLU)
 // rows_half: up to 12288 columns (Mage-Flow); rows_half64: up to 16384 (Krea 2 MLP); the same code.
 // LO: write the fp16 rounding residual instead, times 1024 (A = hi + lo / 1024; only for the Krea precision diagnosis).
@@ -539,13 +540,13 @@ inline void rows_impl(device const float* X, device const float* a, device const
         for (int i = 0; i < n; ++i) v[i] = gelu_erf(v[i]);
     } else if (p.mode == 6u) {                                   // channel attention: x * sigmoid(a[c])
         for (int i = 0; i < n; ++i) { const int c = int(t) + i * RT; if (c < C) v[i] *= 1.0f / (1.0f + exp(-a[c])); }
-    } else if (p.mode == 7u) {                                   // softmax(x * eps) over the row (eps = logit scale)
+    } else if (p.mode == 7u || p.mode == 11u) {                                   // softmax(x * eps) over the row (eps = logit scale)
         float m = -INFINITY;
         for (int i = 0; i < n; ++i) { const int c = int(t) + i * RT; if (c < C) m = max(m, v[i] * p.eps); }
         m = tg_maxs(m, sh, t);
         float s = 0.0f;
         for (int i = 0; i < n; ++i) { const int c = int(t) + i * RT; v[i] = c < C ? exp(v[i] * p.eps - m) : 0.0f; s += v[i]; }
-        const float inv = 1.0f / tg_sum(s, sh, t);
+        const float inv = (p.mode == 11u ? 1024.0f : 1.0f) / tg_sum(s, sh, t);
         for (int i = 0; i < n; ++i) v[i] *= inv;
     } else if (p.mode == 8u) {
         float q = 0.0f;
@@ -572,7 +573,7 @@ inline void rows_impl(device const float* X, device const float* a, device const
         return;
     }
     for (int i = 0; i < n; ++i) { const int c = int(t) + i * RT; if (c < C) y[c] = half(v[i] * inv); }
-    if (t == 0) rs[row] = sc;
+    if (t == 0) rs[row] = p.mode == 11u ? sc / 1024.0f : sc;
 }
 kernel void rows_half(device const float* X [[buffer(0)]], device const float* a [[buffer(1)]],
                       device const float* b [[buffer(2)]], device half* Y [[buffer(3)]], device float* rs [[buffer(4)]],
@@ -1147,4 +1148,47 @@ kernel void kcenter(device float4* P [[buffer(0)]], device uint* mx [[buffer(1)]
         for (uint i = 0; i < 8; ++i) a = max(a, S[i].x);
         mx[Hq + h] = as_type<uint>(a);
     }
+}
+
+// ================================================================================================ Qwen-Image VAE
+// Decoder of Krea 2 for ONE image: a causal 3D convolution on the first frame only sees its last time slice, so every
+// layer is a 2D convolution = im2col + GEMM. States are fp32 [pixels][C]; a convolution runs in bands of rows.
+// Band of the im2col operand, fp16 with one power-of-two scale: A[pixel][K], columns tap * C + c (tap = 3 ky + kx), zeros
+// outside the image and in the padding columns >= taps * C. up = 2: the input is read through a nearest 2x upsampling.
+struct KColP { uint h, w, C, K, y0, rows, up, taps; };
+kernel void kvae_col(device const float* X [[buffer(0)]], device const uint* mx [[buffer(1)]], device half4* A [[buffer(2)]],
+                     constant KColP& p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+    const uint K4 = p.K / 4;
+    if (gid >= p.rows * p.w * K4) return;
+    const uint pix = gid / K4, col = (gid % K4) * 4, tap = col / p.C, ci = col - tap * p.C;
+    float4 v = 0.0f;
+    if (tap < p.taps) {
+        int y = int(p.y0 + pix / p.w), x = int(pix % p.w);
+        if (p.taps == 9) { y += int(tap / 3) - 1; x += int(tap % 3) - 1; }
+        if (y >= 0 && y < int(p.h) && x >= 0 && x < int(p.w))
+            v = *(device const float4*)(X + (size_t(uint(y) / p.up) * (p.w / p.up) + uint(x) / p.up) * p.C + ci);
+    }
+    A[gid] = half4(v / pow2_scale(as_type<float>(mx[0])));
+}
+// x / max(|x|, 1e-12) * sqrt(C) * gamma[c] over the channels of a pixel, + SiLU. One simdgroup per pixel; Y may be X.
+struct KNormP { uint P, C, silu, pad; };
+kernel void kvae_norm(device const float4* X [[buffer(0)]], device const float4* g [[buffer(1)]], device float4* Y [[buffer(2)]],
+                      constant KNormP& p [[buffer(3)]], uint tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint ln [[thread_index_in_simdgroup]]) {
+    const uint pix = tg * 8 + sg, C4 = p.C / 4;
+    if (pix >= p.P) return;
+    device const float4* x = X + size_t(pix) * C4;
+    float s = 0.0f;
+    for (uint c = ln; c < C4; c += 32) s += dot(x[c], x[c]);
+    s = sqrt(float(p.C)) / max(sqrt(simd_sum(s)), 1e-12f);
+    for (uint c = ln; c < C4; c += 32) {
+        float4 v = x[c] * s * g[c];
+        if (p.silu) v = v / (1.0f + exp(-v));
+        Y[size_t(pix) * C4 + c] = v;
+    }
+}
+// X[row][c] -= m[c]
+kernel void kvae_sub(device float* X [[buffer(0)]], device const float* m [[buffer(1)]], constant uint2& pc [[buffer(2)]],
+                     uint gid [[thread_position_in_grid]]) {
+    if (gid < pc.x * pc.y) X[gid] -= m[gid % pc.y];
 }

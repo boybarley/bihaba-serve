@@ -447,6 +447,16 @@ static int uji_krea_gambar(Eng& e, const std::string& model, const std::string& 
     FILE* f = fopen(outz.c_str(), "wb");
     if (!f || fwrite(z.data(), 4, z.size(), f) != z.size()) die("tulis " + outz);
     fclose(f);
+    // native VAE: the whole image without PyTorch (threshold 40 dB; official bf16 pipeline 23.95)
+    KVae V;
+    muat_kvae(e, model, V);
+    const auto tv = std::chrono::steady_clock::now();
+    const std::vector<float> rgb = kvae_decode(e, V, z.data(), 2 * hw, 2 * hw);
+    const double dv = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count();
+    int mk = 0;
+    const double db = kvae_nilai(rgb, A.baca("rgb8"), outz + ".png", 16 * hw, 16 * hw, &mk);
+    printf("  gambar (VAE native, %.2f s): %.2f dB terhadap fp32 (ambang 40; bf16 resmi 23.95) -> %s.png\n", dv, db, outz.c_str());
+    ok &= db >= 40;
     printf("▸ uji-krea-gambar: %s\n", ok ? "LULUS" : "GAGAL");
     return ok ? 0 : 1;
 }
