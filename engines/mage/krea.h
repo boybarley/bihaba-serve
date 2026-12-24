@@ -1,0 +1,333 @@
+// bihaba-mage — Krea 2 Turbo DiT (included by main.mm after the shared helpers). Created by Boy Barley (Bihaba —
+// Team Pasai Aceh)
+//
+// Krea 2 (krea-ai/krea-2, mmdit.py): single-stream DiT, 28 blocks, D 6144, GQA 48 / 12 heads x 128, gated attention
+// (out = wo(attn * sigmoid(gate(x)))), SwiGLU 16384, RMSNorm eps 1e-5 with weight (scale + 1), shared modulation
+// tproj(t) + per-block lin, 3-axis RoPE (axes 32 / 48 / 48, theta 1000; text positions 0 = identity), text fusion
+// (2 blocks across the 12 encoder layers of each token, projector 12 -> 1, 2 refiner blocks over the text, 20 heads,
+// SwiGLU 6912), txtmlp, last layer modulated by tmlp(t). Weights: MLX mixed 4 / 8-bit, group 64
+// (~/models/krea2/transformer_mixed_4_8.safetensors), dequantized once to fp16 through bf16.
+//
+// Text is COMPACT (no 512 padding): the official pipeline masks the padding and transformers 4.57.1 (pinned by Krea)
+// gives the real tokens positions from the attention mask, so the real tokens see exactly what the compact sequence
+// gives (proved by dump_krea32.py / ref_krea2.py: text encoder 0.999944 against the fp32 truth). The combined
+// sequence's padding to a multiple of 256 is masked as well, so it is left out.
+
+struct KTf {                                   // text-fusion block (no modulation)
+    Lin wq, wk, wv, gate, wo, mg, mu, md;
+    id<MTLBuffer> npre, npost, nq, nk;         // 1 + scale
+};
+struct KBlok {
+    Lin wq, wk, wv, gate, wo, mg, mu, md;
+    id<MTLBuffer> lin, npre, npost, nq, nk;    // lin [6D]; norms 1 + scale
+};
+struct KDit {
+    int D = 6144, Hq = 48, Hk = 12, F = 16384, Cin = 64, Ctx = 2560, Ht = 20, Ft = 6912, NL = 12;
+    Lin first, t0, t2, tproj, x1, x3, last;
+    id<MTLBuffer> projw, xnorm, lastn, lastlin;  // projector [12]; txtmlp norm, last norm (1 + scale); last lin [2D]
+    std::vector<KTf> lw, rf;
+    std::vector<KBlok> blok;
+};
+
+static id<MTLBuffer> vek_plus1(Eng& e, const Safet& f, const std::string& n) {
+    id<MTLBuffer> b = vek_f32(e, f, n);
+    float* p = (float*)b.contents;
+    for (size_t i = 0; i < b.length / 4; ++i) p[i] += 1.0f;
+    return b;
+}
+static std::string cari_krea(const std::string& dir) {
+    for (const char* n : {"transformer_mixed_4_8.safetensors", "transformer.safetensors"}) {
+        const std::string p = dir + "/" + n;
+        if (access(p.c_str(), R_OK) == 0) return p;
+    }
+    die("bobot Krea 2 tidak ditemukan di " + dir + " (transformer_mixed_4_8.safetensors)");
+}
+static void muat_krea(Eng& e, const std::string& dir, KDit& M) {
+    Safet f;
+    const std::string path = cari_krea(dir);
+    if (!f.open(path)) die("tidak bisa membuka " + path);
+    auto t0 = std::chrono::steady_clock::now();
+    auto L = [&](const std::string& n) { return muat_lin(e, f, n, true, 64); };
+    M.first = L("first"); M.t0 = L("tmlp.0"); M.t2 = L("tmlp.2"); M.tproj = L("tproj.1");
+    M.x1 = L("txtmlp.1"); M.x3 = L("txtmlp.3"); M.last = L("last.linear");
+    M.xnorm = vek_plus1(e, f, "txtmlp.0.scale"); M.lastn = vek_plus1(e, f, "last.norm.scale");
+    M.lastlin = vek_f32(e, f, "last.modulation.lin"); M.projw = vek_f32(e, f, "txtfusion.projector.weight");
+    auto tf = [&](const std::string& b) {
+        KTf k;
+        k.wq = L(b + "attn.wq"); k.wk = L(b + "attn.wk"); k.wv = L(b + "attn.wv"); k.gate = L(b + "attn.gate");
+        k.wo = L(b + "attn.wo"); k.mg = L(b + "mlp.gate"); k.mu = L(b + "mlp.up"); k.md = L(b + "mlp.down");
+        k.npre = vek_plus1(e, f, b + "prenorm.scale"); k.npost = vek_plus1(e, f, b + "postnorm.scale");
+        k.nq = vek_plus1(e, f, b + "attn.qknorm.qnorm.scale"); k.nk = vek_plus1(e, f, b + "attn.qknorm.knorm.scale");
+        return k;
+    };
+    for (int i = 0; i < 2; ++i) M.lw.push_back(tf("txtfusion.layerwise_blocks." + std::to_string(i) + "."));
+    for (int i = 0; i < 2; ++i) M.rf.push_back(tf("txtfusion.refiner_blocks." + std::to_string(i) + "."));
+    for (int i = 0;; ++i) {
+        const std::string b = "blocks." + std::to_string(i) + ".";
+        if (!f.get(b + "mod.lin")) break;
+        KBlok k;
+        k.wq = L(b + "attn.wq"); k.wk = L(b + "attn.wk"); k.wv = L(b + "attn.wv"); k.gate = L(b + "attn.gate");
+        k.wo = L(b + "attn.wo"); k.mg = L(b + "mlp.gate"); k.mu = L(b + "mlp.up"); k.md = L(b + "mlp.down");
+        k.lin = vek_f32(e, f, b + "mod.lin");
+        k.npre = vek_plus1(e, f, b + "prenorm.scale"); k.npost = vek_plus1(e, f, b + "postnorm.scale");
+        k.nq = vek_plus1(e, f, b + "attn.qknorm.qnorm.scale"); k.nk = vek_plus1(e, f, b + "attn.qknorm.knorm.scale");
+        M.blok.push_back(k);
+    }
+    munmap(f.base, f.size);
+    if (M.blok.size() != 28 || M.blok[0].mg.N != M.F || M.blok[0].wk.N != M.Hk * 128 || M.first.K != M.Cin)
+        die("bentuk Krea 2 tidak sesuai (blok " + std::to_string(M.blok.size()) + ")");
+    fprintf(stderr, "▸ Krea 2 DiT: %zu blok + text fusion, bobot fp16 siap dalam %.1f s\n", M.blok.size(),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
+// temb (mmdit.temb) with t rounded to bf16 first (the official t tensor has the latent's dtype, bf16), fp32 after
+static std::vector<float> krea_temb(float t) {
+    const float tt = bf16r(t) * 1000.0f, c = float(-std::log(1e4));
+    std::vector<float> v(256);
+    for (int k = 0; k < 128; ++k) {
+        const float fr = std::exp(c * float(k) / 128.0f), a = tt * fr;
+        v[k] = std::cos(a); v[128 + k] = std::sin(a);
+    }
+    return v;
+}
+// RoPE (cos, sin) per token and pair: text rows identity; image token r * w + c: pairs 0..15 axis 0 (position 0),
+// 16..39 row, 40..63 column, omega_k = 1 / 1000^(2k / 48), computed in float64 like the official rope()
+static std::vector<float> krea_rope(int T, int h, int w) {
+    std::vector<float> cs(size_t(T + h * w) * 128, 0.0f);
+    for (size_t j = 0; j < size_t(T + h * w); ++j)
+        for (int i = 0; i < 64; ++i) cs[j * 128 + i * 2] = 1.0f;
+    for (int r = 0; r < h; ++r)
+        for (int c = 0; c < w; ++c) {
+            float* row = cs.data() + (size_t(T) + size_t(r) * w + c) * 128;
+            for (int k = 0; k < 24; ++k) {
+                const double om = 1.0 / std::pow(1000.0, double(2 * k) / 48.0);
+                row[(16 + k) * 2] = float(std::cos(r * om)); row[(16 + k) * 2 + 1] = float(std::sin(r * om));
+                row[(40 + k) * 2] = float(std::cos(c * om)); row[(40 + k) * 2 + 1] = float(std::sin(c * om));
+            }
+        }
+    return cs;
+}
+
+struct KKerja {
+    int T = 0, Li = 0, h = 0, w = 0;
+    bool ctx_siap = false;
+    id<MTLBuffer> x, hid, ctx, hres, a16, rs, q, k, v, g, P, PH, mx, hs, O, y, up, gt, xt, xt2, cs,
+        t256, tmp, tv1, tv16, tvec, mods, lmod, trs, vout;
+};
+static KKerja siapkan_krea(Eng& e, const KDit& M, int T, int h, int w) {
+    KKerja K; K.T = T; K.h = h; K.w = w; K.Li = h * w;
+    const int L = T + K.Li, R = T * M.NL, D = M.D, rows = std::max(L, R);
+    auto buf = [&](size_t n) { return [e.dev newBufferWithLength:std::max<size_t>(n, 16) options:MTLResourceStorageModeShared]; };
+    K.x = buf(size_t(K.Li) * M.Cin * 4); K.hid = buf(size_t(R) * M.Ctx * 4); K.ctx = buf(size_t(T) * D * 4);
+    K.hres = buf(size_t(L) * D * 4);
+    K.a16 = buf(size_t(rows) * M.F * 2); K.rs = buf(size_t(rows) * 4);
+    K.q = buf(size_t(rows) * D * 4); K.k = buf(size_t(rows) * D * 4); K.v = buf(size_t(rows) * D * 4);
+    K.g = buf(size_t(rows) * D * 4);
+    const int planes = std::max(M.Hq + 2 * M.Hk, 3 * M.Ht);
+    K.P = buf(size_t(planes) * rows * 128 * 4); K.PH = buf(size_t(planes) * rows * 128 * 2);
+    K.mx = buf(size_t(planes) * 4); K.hs = buf(size_t(planes) * 4);
+    K.O = buf(size_t(rows) * D * 4); K.y = buf(size_t(rows) * D * 4);
+    K.up = buf(size_t(rows) * M.F * 4); K.gt = buf(size_t(rows) * M.F * 4);
+    K.xt = buf(size_t(R) * M.Ctx * 4); K.xt2 = buf(size_t(T) * M.Ctx * 4);
+    const std::vector<float> cs = krea_rope(T, h, w);
+    K.cs = salin(e, cs.data(), cs.size() * 4);
+    K.t256 = buf(256 * 4); K.tmp = buf(D * 4); K.tv1 = buf(D * 4); K.tv16 = buf(size_t(D) * 2); K.tvec = buf(size_t(6) * D * 4);
+    K.mods = buf(size_t(6) * D * 4); K.lmod = buf(size_t(2) * D * 4); K.trs = buf(16);
+    K.vout = buf(size_t(K.Li) * M.Cin * 4);
+    return K;
+}
+
+struct KEnc {
+    Eng& e; Enc& E;
+    void rows(id<MTLBuffer> X, size_t xoff, id<MTLBuffer> a, size_t aoff, id<MTLBuffer> b, size_t boff, id<MTLBuffer> Y,
+              id<MTLBuffer> rs, int R, int C, uint32_t mode) {
+        struct { uint32_t C, mode; float eps; uint32_t pad; } p{uint32_t(C), mode, 1e-5f, 0};
+        [E.c setComputePipelineState:e.ps[C > 12288 ? "rows_half64" : "rows_half"]];
+        [E.c setBuffer:X offset:xoff atIndex:0]; [E.c setBuffer:(a ? a : X) offset:aoff atIndex:1];
+        [E.c setBuffer:(b ? b : X) offset:boff atIndex:2]; [E.c setBuffer:Y offset:0 atIndex:3];
+        [E.c setBuffer:rs offset:0 atIndex:4]; [E.c setBytes:&p length:sizeof p atIndex:5];
+        [E.c dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    void axpy(id<MTLBuffer> X, size_t xoff, id<MTLBuffer> Y, float c, size_t n) {
+        const float cn[2] = {c, float(n)};
+        [E.c setComputePipelineState:e.ps["axpy_f32"]];
+        [E.c setBuffer:X offset:xoff atIndex:0]; [E.c setBuffer:Y offset:0 atIndex:1]; [E.c setBytes:cn length:8 atIndex:2];
+        [E.c dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    void zero(id<MTLBuffer> b, uint32_t n) {
+        [E.c setComputePipelineState:e.ps["zero_u32"]];
+        [E.c setBuffer:b offset:0 atIndex:0]; [E.c setBytes:&n length:4 atIndex:1];
+        [E.c dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    void qk(KKerja& K, int L, int Hq, int Hk, bool rope, id<MTLBuffer> nq, id<MTLBuffer> nk) {
+        struct { uint32_t L, Hq, Hk, rope; float eps; } p{uint32_t(L), uint32_t(Hq), uint32_t(Hk), rope ? 1u : 0u, 1e-5f};
+        [E.c setComputePipelineState:e.ps["kqk_prep"]];
+        id<MTLBuffer> bs[] = {K.q, K.k, K.v, nq, nk, K.cs, K.P, K.mx};
+        for (int i = 0; i < 8; ++i) [E.c setBuffer:bs[i] offset:0 atIndex:i];
+        [E.c setBytes:&p length:sizeof p atIndex:8];
+        [E.c dispatchThreadgroups:MTLSizeMake((Hq + Hk + 7) / 8, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+};
+
+// text-fusion block on X [R][2560] (fp32, in place): attention over groups of S rows, no RoPE, no modulation
+static void krea_tf(Eng& e, KEnc& G, const KDit& M, KKerja& K, const KTf& B, id<MTLBuffer> X, int R, int S) {
+    const int C = M.Ctx, H = M.Ht;
+    G.rows(X, 0, B.npre, 0, nil, 0, K.a16, K.rs, R, C, 4);
+    G.E.gemm(K.a16, 0, K.rs, 0, B.wq, K.q, 0, R); G.E.gemm(K.a16, 0, K.rs, 0, B.wk, K.k, 0, R);
+    G.E.gemm(K.a16, 0, K.rs, 0, B.wv, K.v, 0, R); G.E.gemm(K.a16, 0, K.rs, 0, B.gate, K.g, 0, R);
+    G.qk(K, R, H, H, false, B.nq, B.nk);
+    struct { uint32_t R, H, S; float scale; } ap{uint32_t(R), uint32_t(H), uint32_t(S), 1.0f / std::sqrt(128.0f)};
+    [G.E.c setComputePipelineState:e.ps["attn_grp_f32"]];
+    [G.E.c setBuffer:K.P offset:0 atIndex:0]; [G.E.c setBuffer:K.O offset:0 atIndex:1]; [G.E.c setBytes:&ap length:sizeof ap atIndex:2];
+    [G.E.c dispatchThreadgroups:MTLSizeMake((H + 7) / 8, R, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    G.rows(K.O, 0, K.g, 0, nil, 0, K.a16, K.rs, R, C, 9);
+    G.E.gemm(K.a16, 0, K.rs, 0, B.wo, K.y, 0, R);
+    G.axpy(X, 0, K.y, 1.0f, size_t(R) * C);
+    G.rows(X, 0, B.npost, 0, nil, 0, K.a16, K.rs, R, C, 4);
+    G.E.gemm(K.a16, 0, K.rs, 0, B.mg, K.gt, 0, R); G.E.gemm(K.a16, 0, K.rs, 0, B.mu, K.up, 0, R);
+    G.rows(K.gt, 0, K.up, 0, nil, 0, K.a16, K.rs, R, M.Ft, 10);
+    G.E.gemm(K.a16, 0, K.rs, 0, B.md, K.y, 0, R);
+    G.axpy(X, 0, K.y, 1.0f, size_t(R) * C);
+}
+
+// One Krea 2 DiT forward: K.x (image tokens [Li][64]), K.hid (12 encoder layers [T*12][2560]), t -> K.vout.
+// The text fusion + txtmlp does not depend on t: computed once (K.ctx) and reused while K.ctx_siap.
+// snap(-1, h) after the text path, snap(b, h) after block b (finished command buffer; checks only).
+static void krea_maju(Eng& e, const KDit& M, KKerja& K, float t,
+                      const std::function<void(int, id<MTLBuffer>)>& snap = nullptr, const std::vector<int>& snap_blok = {}) {
+    const int D = M.D, T = K.T, Li = K.Li, L = T + Li, R = T * M.NL;
+    const std::vector<float> tb = krea_temb(t);
+    memcpy(K.t256.contents, tb.data(), 256 * 4);
+    id<MTLCommandBuffer> cb = [e.q commandBuffer];
+    Enc E{e, [cb computeCommandEncoder]};
+    KEnc G{e, E};
+    auto putus = [&]() {
+        [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        cb = [e.q commandBuffer]; E.c = [cb computeCommandEncoder];
+    };
+    // time: tmlp (Linear 256 -> D, GELU tanh, Linear) = t_vec; tproj (GELU tanh, Linear D -> 6D) = shared modulation
+    G.rows(K.t256, 0, nil, 0, nil, 0, K.tv16, K.trs, 1, 256, 0);
+    E.gemm(K.tv16, 0, K.trs, 0, M.t0, K.tmp, 0, 1);
+    G.rows(K.tmp, 0, nil, 0, nil, 0, K.tv16, K.trs, 1, D, 2);
+    E.gemm(K.tv16, 0, K.trs, 0, M.t2, K.tv1, 0, 1);
+    G.rows(K.tv1, 0, nil, 0, nil, 0, K.tv16, K.trs, 1, D, 2);
+    E.gemm(K.tv16, 0, K.trs, 0, M.tproj, K.tvec, 0, 1);
+    const uint32_t Du = uint32_t(D);
+    [E.c setComputePipelineState:e.ps["klast_prep"]];
+    [E.c setBuffer:K.tv1 offset:0 atIndex:0]; [E.c setBuffer:M.lastlin offset:0 atIndex:1];
+    [E.c setBuffer:M.lastn offset:0 atIndex:2]; [E.c setBuffer:K.lmod offset:0 atIndex:3]; [E.c setBytes:&Du length:4 atIndex:4];
+    [E.c dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    // text: fusion across the 12 layers of each token, projector, refiner over the text, txtmlp -> K.ctx [T][D]
+    if (!K.ctx_siap) {
+        memcpy(K.xt.contents, K.hid.contents, size_t(R) * M.Ctx * 4);
+        for (const KTf& B : M.lw) krea_tf(e, G, M, K, B, K.xt, R, M.NL);
+        const uint32_t pp[4] = {uint32_t(T), uint32_t(M.NL), uint32_t(M.Ctx), 0};   // uint3 in Metal is 16 bytes
+        [E.c setComputePipelineState:e.ps["proj_layers"]];
+        [E.c setBuffer:K.xt offset:0 atIndex:0]; [E.c setBuffer:M.projw offset:0 atIndex:1];
+        [E.c setBuffer:K.xt2 offset:0 atIndex:2]; [E.c setBytes:pp length:16 atIndex:3];
+        [E.c dispatchThreads:MTLSizeMake(size_t(T) * M.Ctx, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        for (const KTf& B : M.rf) krea_tf(e, G, M, K, B, K.xt2, T, T);
+        G.rows(K.xt2, 0, M.xnorm, 0, nil, 0, K.a16, K.rs, T, M.Ctx, 4);
+        E.gemm(K.a16, 0, K.rs, 0, M.x1, K.y, 0, T);
+        G.rows(K.y, 0, nil, 0, nil, 0, K.a16, K.rs, T, D, 2);
+        E.gemm(K.a16, 0, K.rs, 0, M.x3, K.ctx, 0, T);
+        putus();
+        K.ctx_siap = true;
+    }
+    memcpy(K.hres.contents, K.ctx.contents, size_t(T) * D * 4);          // combined = [text, image]
+    if (snap) { snap(-1, K.hres); }
+    G.rows(K.x, 0, nil, 0, nil, 0, K.a16, K.rs, Li, M.Cin, 0);
+    E.gemm(K.a16, 0, K.rs, 0, M.first, K.hres, size_t(T) * D * 4, Li);
+    const size_t d4 = size_t(D) * 4;
+    const int P = M.Hq + 2 * M.Hk;
+    const size_t plane = size_t(L) * 128 * 2;
+    for (size_t b = 0; b < M.blok.size(); ++b) {
+        const KBlok& B = M.blok[b];
+        [E.c setComputePipelineState:e.ps["kmod_prep"]];
+        [E.c setBuffer:K.tvec offset:0 atIndex:0]; [E.c setBuffer:B.lin offset:0 atIndex:1];
+        [E.c setBuffer:B.npre offset:0 atIndex:2]; [E.c setBuffer:B.npost offset:0 atIndex:3];
+        [E.c setBuffer:K.mods offset:0 atIndex:4]; [E.c setBytes:&Du length:4 atIndex:5];
+        [E.c dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        // attention: RMSNorm + modulation -> q / k / v / gate, qk-norm + RoPE, per-head fp16, GQA flash attention
+        G.rows(K.hres, 0, K.mods, 0, K.mods, d4, K.a16, K.rs, L, D, 8);
+        E.gemm(K.a16, 0, K.rs, 0, B.wq, K.q, 0, L); E.gemm(K.a16, 0, K.rs, 0, B.wk, K.k, 0, L);
+        E.gemm(K.a16, 0, K.rs, 0, B.wv, K.v, 0, L); E.gemm(K.a16, 0, K.rs, 0, B.gate, K.g, 0, L);
+        G.zero(K.mx, uint32_t(P));
+        G.qk(K, L, M.Hq, M.Hk, true, B.nq, B.nk);
+        const uint32_t np = uint32_t(P);
+        [E.c setComputePipelineState:e.ps["pow2s"]];
+        [E.c setBuffer:K.mx offset:0 atIndex:0]; [E.c setBuffer:K.hs offset:0 atIndex:1]; [E.c setBytes:&np length:4 atIndex:2];
+        [E.c dispatchThreads:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        const uint32_t pl[2] = {uint32_t(P), uint32_t(L)};
+        [E.c setComputePipelineState:e.ps["planes_half"]];
+        [E.c setBuffer:K.P offset:0 atIndex:0]; [E.c setBuffer:K.hs offset:0 atIndex:1]; [E.c setBuffer:K.PH offset:0 atIndex:2];
+        [E.c setBytes:pl length:8 atIndex:3];
+        [E.c dispatchThreads:MTLSizeMake(size_t(P) * L * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        struct { uint32_t L, Hq, Hk; float scale; } ap{uint32_t(L), uint32_t(M.Hq), uint32_t(M.Hk), 1.0f / std::sqrt(128.0f)};
+        [E.c setComputePipelineState:e.ps["attn16g_s8k32"]];
+        [E.c setBuffer:K.PH offset:0 atIndex:0]; [E.c setBuffer:K.PH offset:size_t(M.Hq) * plane atIndex:1];
+        [E.c setBuffer:K.PH offset:size_t(M.Hq + M.Hk) * plane atIndex:2]; [E.c setBuffer:K.hs offset:0 atIndex:3];
+        [E.c setBuffer:K.O offset:0 atIndex:4]; [E.c setBytes:&ap length:sizeof ap atIndex:5];
+        [E.c dispatchThreadgroups:MTLSizeMake((L + 63) / 64, M.Hq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        G.rows(K.O, 0, K.g, 0, nil, 0, K.a16, K.rs, L, D, 9);
+        E.gemm(K.a16, 0, K.rs, 0, B.wo, K.y, 0, L);
+        E.gate(K.hres, K.mods, 2 * d4, K.y, L, D);
+        // SwiGLU MLP
+        G.rows(K.hres, 0, K.mods, 3 * d4, K.mods, 4 * d4, K.a16, K.rs, L, D, 8);
+        E.gemm(K.a16, 0, K.rs, 0, B.mg, K.gt, 0, L); E.gemm(K.a16, 0, K.rs, 0, B.mu, K.up, 0, L);
+        G.rows(K.gt, 0, K.up, 0, nil, 0, K.a16, K.rs, L, M.F, 10);
+        E.gemm(K.a16, 0, K.rs, 0, B.md, K.y, 0, L);
+        E.gate(K.hres, K.mods, 5 * d4, K.y, L, D);
+        if (snap && std::find(snap_blok.begin(), snap_blok.end(), int(b)) != snap_blok.end()) { putus(); snap(int(b), K.hres); }
+    }
+    // last layer on the image rows
+    G.rows(K.hres, size_t(T) * d4, K.lmod, 0, K.lmod, d4, K.a16, K.rs, Li, D, 8);
+    E.gemm(K.a16, 0, K.rs, 0, M.last, K.vout, 0, Li);
+    [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+}
+
+// --uji-krea-dit MODEL_DIR T32_DIR: one Krea 2 forward at step 0 of the 1024x1024 fp32 truth (dump_krea32.py: same
+// weights, fp32 throughout, compact text). Thresholds (set before measuring): text path (txtmlp output) and the
+// combined state after blocks 0 / 13 / 27 cosine >= 0.9999, velocity cosine >= 0.9999 (official bf16: 0.999533),
+// one forward <= 20 s (official PyTorch MPS 37.5 s).
+static int uji_krea_dit(Eng& e, const std::string& model, const std::string& acuan) {
+    Acuan A;
+    if (!A.buka(acuan)) die("index.json tidak ada di " + acuan + " (jalankan dump_krea32.py)");
+    KDit M;
+    muat_krea(e, model, M);
+    const std::vector<int> sh = A.bentuk("hiddens"), sx = A.bentuk("x_0");
+    const int T = sh[0], Li = sx[0], hw = int(std::lround(std::sqrt(double(Li))));
+    if (hw * hw != Li || sh[1] != M.NL || sh[2] != M.Ctx || sx[1] != M.Cin) die("bentuk acuan tidak sesuai");
+    KKerja K = siapkan_krea(e, M, T, hw, hw);
+    const std::vector<float> hid = A.baca("hiddens"), x = A.baca("x_0"), ts = A.baca("ts");
+    memcpy(K.hid.contents, hid.data(), hid.size() * 4);
+    memcpy(K.x.contents, x.data(), x.size() * 4);
+    const int L = T + Li, D = M.D;
+    printf("== Krea 2 DiT satu langkah: %d token gambar (%dx%d) + %d token teks, t %.6f\n", Li, hw, hw, T, ts[0]);
+    bool ok = true;
+    auto banding = [&](const char* nama, const float* a, const std::vector<float>& r, size_t n) {
+        const double c = kosinus(a, r.data(), n);
+        double mx = 0; for (size_t i = 0; i < n; ++i) mx = std::max(mx, double(std::fabs(a[i])));
+        printf("  %-18s kosinus %.7f  |x|maks %.4g %s\n", nama, c, mx, c >= 0.9999 ? "" : "<");
+        ok &= c >= 0.9999;
+    };
+    auto t0 = std::chrono::steady_clock::now();
+    krea_maju(e, M, K, ts[0], [&](int b, id<MTLBuffer> hb) {
+        if (b < 0) { banding("teks (txtmlp)", (const float*)hb.contents, A.baca("ctx"), size_t(T) * D); return; }
+        const std::vector<float> r = A.baca("blok_" + std::to_string(b));
+        banding(("blok " + std::to_string(b)).c_str(), (const float*)hb.contents, r, size_t(L) * D);
+    }, {0, 13, 27});
+    const double t_awal = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const std::vector<float> rv = A.baca("v_0");
+    const double cv = kosinus((const float*)K.vout.contents, rv.data(), rv.size());
+    printf("  velocity           kosinus %.7f (ambang 0.9999; bf16 resmi 0.999533)\n", cv);
+    ok &= cv >= 0.9999;
+    krea_maju(e, M, K, ts[0]);                                     // warm (text path cached, as in a real run)
+    t0 = std::chrono::steady_clock::now();
+    krea_maju(e, M, K, ts[0]);
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("  satu langkah DiT: %.2f s (ambang 20 s; PyTorch MPS resmi 37.5 s); pertama dengan teks %.2f s\n", dt, t_awal);
+    ok &= dt <= 20.0;
+    printf("▸ uji-krea-dit: %s\n", ok ? "LULUS" : "GAGAL");
+    return ok ? 0 : 1;
+}

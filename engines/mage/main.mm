@@ -313,7 +313,9 @@ static id<MTLBuffer> vek_f32(Eng& e, const Safet& f, const std::string& nama) { 
     run1(e, "bf16_f32", {src, out}, &n, 4, n);
     return out;
 }
-static Lin muat_lin(Eng& e, const Safet& f, const std::string& nama, bool bias = true) {
+// grup > 0: MLX mixed 4 / 8-bit with that group size (Krea 2); bits per tensor from the shapes. grup = 0: 8-bit,
+// group from the shapes (Mage-Flow, unchanged).
+static Lin muat_lin(Eng& e, const Safet& f, const std::string& nama, bool bias = true, int grup = 0) {
     Lin L;
     NSDictionary* w = f.get(nama + ".weight");
     if (!w) die("tensor tidak ada: " + nama + ".weight");
@@ -324,13 +326,20 @@ static Lin muat_lin(Eng& e, const Safet& f, const std::string& nama, bool bias =
     if (sc) {
         NSDictionary* bi = f.get(nama + ".biases");
         const int words = [sh[1] intValue], sc_cols = [sc[@"shape"][1] intValue];
-        L.K = words * 4;                                           // 8-bit: 4 values per U32 word
+        int bits = 8;
+        if (grup > 0) {
+            L.K = sc_cols * grup;
+            bits = words * 32 / L.K;
+            if (bits * L.K != words * 32 || (bits != 4 && bits != 8)) die(nama + ": bits tidak dikenal");
+        } else {
+            L.K = words * 4;                                       // 8-bit: 4 values per U32 word
+        }
         if (dt != "U32" || !bi || L.K % sc_cols) die(nama + ": format kuantisasi tak dikenal");
         struct { uint32_t N, K, G; } p{uint32_t(L.N), uint32_t(L.K), uint32_t(L.K / sc_cols)};
         if (p.G != 32 && p.G != 64 && p.G != 128) die(nama + ": grup " + std::to_string(p.G));
         id<MTLBuffer> q = salin(e, f.ptr(w), f.bytes(w)), s = salin(e, f.ptr(sc), f.bytes(sc)), b = salin(e, f.ptr(bi), f.bytes(bi));
         L.w = [e.dev newBufferWithLength:size_t(L.N) * L.K * 2 options:MTLResourceStorageModeShared];
-        run1(e, "deq8_half", {q, s, b, L.w}, &p, sizeof p, size_t(L.N) * words);
+        run1(e, bits == 8 ? "deq8_half" : "deq4_half", {q, s, b, L.w}, &p, sizeof p, size_t(L.N) * words);
     } else {
         L.K = [sh[1] intValue];
         if (dt != "BF16") die(nama + ": dtype " + dt);
@@ -880,6 +889,8 @@ static double kosinus(const float* a, const float* b, size_t n) {
     return ab / std::sqrt(aa * bb + 1e-300);
 }
 
+#include "krea.h"
+
 // --uji-dit MODEL_DIR ACUAN_DIR: one forward at step 0 of the 1024x1024 reference, block by block against the fp32
 // reference with training-time timestep rounding (dump_dit32.py). Thresholds (set before measuring): every block's
 // image and text state cosine >= 0.9999, velocity cosine >= 0.99995, one forward <= 2.5 s (official PyTorch MPS 4.33 s).
@@ -1178,7 +1189,8 @@ int main(int argc, char** argv) {
             else if (std::string(argv[i]) == "--uji-vae" && i + 2 < argc) return uji_vae(e, argv[i + 1], argv[i + 2]);
             else if (std::string(argv[i]) == "--uji-gambar" && i + 3 < argc) return uji_gambar(e, argv[i + 1], argv[i + 2], argv[i + 3]);
             else if (std::string(argv[i]) == "--daemon" && i + 1 < argc) return daemon_mode(e, argv[i + 1]);
-        fprintf(stderr, "pemakaian: bihaba-mage --daemon MODEL_DIR | --uji-gemm | --uji-attn | --uji-dit MODEL_DIR ACUAN_DIR | --uji-vae MODEL_DIR ACUAN32_DIR | --uji-gambar MODEL_DIR ACUAN32_DIR BLOK32_DIR\n");
+            else if (std::string(argv[i]) == "--uji-krea-dit" && i + 2 < argc) return uji_krea_dit(e, argv[i + 1], argv[i + 2]);
+        fprintf(stderr, "pemakaian: bihaba-mage --daemon MODEL_DIR | --uji-gemm | --uji-attn | --uji-dit MODEL_DIR ACUAN_DIR | --uji-vae MODEL_DIR ACUAN32_DIR | --uji-gambar MODEL_DIR ACUAN32_DIR BLOK32_DIR | --uji-krea-dit KREA_DIR T32_DIR\n");
         return 2;
     }
 }
