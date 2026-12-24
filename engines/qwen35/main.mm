@@ -590,9 +590,9 @@ struct Qwen35Engine {
     id<MTLComputePipelineState> pso_qmv_w16m4[4] = {nil, nil, nil, nil}, pso_qmv_w16m4_add[4] = {nil, nil, nil, nil};
     bool w16_fused = true;
     // VB8: kernel verifikasi 3..8 baris 4-bit tanpa threadgroup memory (bagian 4G). BIHABA_VB8=0 kembali ke mma8;
-    // BIHABA_VB8_MIN=<3..8> baris minimum. Bawaan 3: di 27B n3 lama 133 ms, sedangkan VB8 memadatkan ke 8 baris
+    // BIHABA_VB8_MIN=<3..8> baris minimum. Bawaan dense 3, MoE 4: di 27B n3 lama 133 ms, sedangkan VB8 memadatkan ke 8 baris
     // dengan biaya tetap (n4 = n8 = 107-109 ms); n2 tetap w16m (81 ms).
-    bool vb8 = true; int vb8_min = 3;
+    bool vb8 = true; int vb8_min = 4;
     id<MTLComputePipelineState> pso_qmm4_vb8=nil, pso_qmm4_vb8_add=nil, pso_sw4_vb8=nil, pso_dn_in4_vb8=nil, pso_full_qkv4_vb8=nil;
     bool vb8_ok(const QTensor& t) const { return t.bits == 4 && (t.K % 128) == 0 && (t.w % 16) == 0 && t.gs_shift >= 5; }
     bool vb8_m(int M) const { return vb8 && M >= vb8_min && M <= MAX_M; }
@@ -1583,6 +1583,9 @@ struct Qwen35Engine {
         pso_sw4_mma8      = make_pso(dev, lib, "dense_swiglu_4b_mma8",    false, bf);
         pso_sw2_mma8      = make_pso(dev, lib, "dense_swiglu_2b_mma8",    false, bf);
         if (const char* v = getenv("BIHABA_VB8")) vb8 = atoi(v) != 0;
+        // MoE tetap mulai 4: dengan 3, jawaban chat acuan 35B MoE bergeser (regresi 25-12-2026), padahal keuntungannya kecil
+        // karena waktunya didominasi expert (pola yang sama dengan w16_fused di atas). Dense 9B dan 27B identik dengan 3.
+        vb8_min = is_moe ? 4 : 3;
         if (const char* v = getenv("BIHABA_VB8_MIN")) vb8_min = std::max(3, std::min(8, atoi(v)));
         if (vb8) {
             pso_qmm4_vb8      = make_pso(dev, lib, "qmm_4b_vb8",              false, bf);
