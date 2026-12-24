@@ -931,22 +931,23 @@ kernel void planes_half(device const float* J [[buffer(0)]], device const float*
 // hs [Hq + 2 Hk] (q heads, k heads, v heads), output O fp32 token-major [L][Hq * 128]. Same algorithm as attn16_impl.
 struct AttnGP { uint L, Hq, Hk; float scale; };
 // PV: element type of the P and V tiles in P * V (half: production; float: precision diagnosis).
-template <int NSG, int BK, typename PV>
-inline void attn16g_impl(device const half* Q, device const half* Kx, device const half* Vx, device const float* hs,
-                         device float* O, constant AttnGP& p, threadgroup half* Ks, threadgroup half* Vs,
+// KT: element type of Q and K in Q * K^T (half: planes divided by hs; float: the fp32 planes, no scale).
+template <int NSG, int BK, typename PV, typename KT>
+inline void attn16g_impl(device const KT* Q, device const KT* Kx, device const half* Vx, device const float* hs,
+                         device float* O, constant AttnGP& p, threadgroup KT* Ks, threadgroup half* Vs,
                          uint2 tg, uint sg, uint ln, uint tid) {
     constexpr int D = 128, LDK = D + 8, NT = NSG * 32, CH = BK * D / 8;
     const int L = int(p.L), Hq = int(p.Hq), Hk = int(p.Hk), h = int(tg.y), kh = h / (Hq / Hk);
     const int qrow = int(tg.x) * NSG * 8 + int(sg) * 8;
     const int qid = int(ln) / 4, fm = (qid & 4) + ((int(ln) / 2) % 4), fn = (qid & 2) * 2 + (int(ln) % 2) * 2;
-    device const half* Qh = Q + size_t(h) * L * D;
-    device const half* Kh = Kx + size_t(kh) * L * D;
+    device const KT* Qh = Q + size_t(h) * L * D;
+    device const KT* Kh = Kx + size_t(kh) * L * D;
     device const half* Vh = Vx + size_t(kh) * L * D;
-    const float sc = p.scale * hs[h] * hs[Hq + kh] * 1.4426950408889634f;
-    simdgroup_matrix<half, 8, 8> qf[D / 8];
+    const float sc = p.scale * (sizeof(KT) == 2 ? hs[h] * hs[Hq + kh] : 1.0f) * 1.4426950408889634f;
+    simdgroup_matrix<KT, 8, 8> qf[D / 8];
     {
-        device const half* qr = Qh + size_t(min(qrow + fm, L - 1)) * D + fn;
-        for (int i = 0; i < D / 8; ++i) reinterpret_cast<thread half2&>(qf[i].thread_elements()) = *(device const half2*)(qr + i * 8);
+        device const KT* qr = Qh + size_t(min(qrow + fm, L - 1)) * D + fn;
+        for (int i = 0; i < D / 8; ++i) reinterpret_cast<thread vec<KT, 2>&>(qf[i].thread_elements()) = *(device const vec<KT, 2>*)(qr + i * 8);
     }
     simdgroup_matrix<float, 8, 8> of[D / 8];
     for (int i = 0; i < D / 8; ++i) of[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -955,16 +956,18 @@ inline void attn16g_impl(device const half* Q, device const half* Kx, device con
         for (int c = int(tid); c < CH; c += NT) {
             const int r = c / (D / 8), dc = (c % (D / 8)) * 8, gk = min(k0 + r, L - 1);
             *(threadgroup uint4*)(Ks + r * LDK + dc) = *(device const uint4*)(Kh + size_t(gk) * D + dc);
+            if (sizeof(KT) == 4)                                   // 8 elements are 32 bytes in fp32
+                *(threadgroup uint4*)(Ks + r * LDK + dc + 4) = *(device const uint4*)(Kh + size_t(gk) * D + dc + 4);
             *(threadgroup uint4*)(Vs + r * LDK + dc) = *(device const uint4*)(Vh + size_t(gk) * D + dc);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_matrix<float, 8, 8> s[BK / 8];
         for (int kb = 0; kb < BK / 8; ++kb) {
             s[kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            threadgroup const half* kr = Ks + (kb * 8 + fn) * LDK + fm;
+            threadgroup const KT* kr = Ks + (kb * 8 + fn) * LDK + fm;
             for (int i = 0; i < D / 8; ++i) {
-                simdgroup_matrix<half, 8, 8> kf;
-                reinterpret_cast<thread half2&>(kf.thread_elements()) = half2(kr[i * 8], kr[i * 8 + LDK]);
+                simdgroup_matrix<KT, 8, 8> kf;
+                reinterpret_cast<thread vec<KT, 2>&>(kf.thread_elements()) = vec<KT, 2>(kr[i * 8], kr[i * 8 + LDK]);
                 simdgroup_multiply_accumulate(s[kb], qf[i], kf, s[kb]);
             }
         }
@@ -1017,7 +1020,7 @@ kernel void attn16g_s8k32(device const half* Q [[buffer(0)]], device const half*
                           uint ln [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup half Ks[32 * 136];
     threadgroup half Vs[32 * 136];
-    attn16g_impl<8, 32, half>(Q, K, V, hs, O, p, Ks, Vs, tg, sg, ln, tid);
+    attn16g_impl<8, 32, half, half>(Q, K, V, hs, O, p, Ks, Vs, tg, sg, ln, tid);
 }
 // ---- Krea precision diagnosis only (--diag-krea-dit), not used by the pipeline ----
 kernel void attn16g_pv32(device const half* Q [[buffer(0)]], device const half* K [[buffer(1)]],
@@ -1027,7 +1030,7 @@ kernel void attn16g_pv32(device const half* Q [[buffer(0)]], device const half* 
                          uint ln [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup half Ks[32 * 136];
     threadgroup half Vs[32 * 136];
-    attn16g_impl<8, 32, float>(Q, K, V, hs, O, p, Ks, Vs, tg, sg, ln, tid);
+    attn16g_impl<8, 32, float, half>(Q, K, V, hs, O, p, Ks, Vs, tg, sg, ln, tid);
 }
 // Whole attention in fp32 from the fp32 planes P = [Hq q | Hk k | Hk v] x [L][128]; heads h0 .. h0 + 7 per dispatch.
 struct AttnG32P { uint L, Hq, Hk; float scale; };
@@ -1099,4 +1102,49 @@ kernel void proj_layers(device const float* X [[buffer(0)]], device const float*
 kernel void axpy_f32(device float* x [[buffer(0)]], device const float* y [[buffer(1)]], constant float2& cn [[buffer(2)]],
                      uint gid [[thread_position_in_grid]]) {
     if (gid < uint(cn.y)) x[gid] += cn.x * y[gid];
+}
+
+// Q * K^T in fp32 (Q and K from the fp32 planes), P * V in fp16
+kernel void attn16g_qk32(device const float* Q [[buffer(0)]], device const float* K [[buffer(1)]],
+                         device const half* V [[buffer(2)]], device const float* hs [[buffer(3)]],
+                         device float* O [[buffer(4)]], constant AttnGP& p [[buffer(5)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint ln [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float Ks[32 * 136];
+    threadgroup half Vs[32 * 136];
+    attn16g_impl<8, 32, half, float>(Q, K, V, hs, O, p, Ks, Vs, tg, sg, ln, tid);
+}
+
+// Key centering: K[j] -= mean over j, per kv head. Softmax over the keys does not change when every logit of a row
+// moves by the same amount, and q . (k_j - c) = q . k_j - q . c does exactly that, so the result is mathematically
+// the same. What changes is rounding: a component shared by all keys no longer eats the 11 bits of fp16 (q and k).
+// Rewrites the plane maximum of the head. One threadgroup of 256 per kv head.
+kernel void kcenter(device float4* P [[buffer(0)]], device uint* mx [[buffer(1)]], constant uint3& lh [[buffer(2)]],
+                    uint h [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint ln [[thread_index_in_simdgroup]]) {
+    threadgroup float4 S[8 * 32];
+    const uint L = lh.x, Hq = lh.y;
+    device float4* K = P + size_t(Hq + h) * L * 32;
+    float4 s = 0.0f;
+    for (uint j = sg; j < L; j += 8) s += K[size_t(j) * 32 + ln];
+    S[sg * 32 + ln] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 c = 0.0f;
+    for (uint i = 0; i < 8; ++i) c += S[i * 32 + ln];
+    c /= float(L);
+    float4 m = 0.0f;
+    for (uint j = sg; j < L; j += 8) {
+        const float4 v = K[size_t(j) * 32 + ln] - c;
+        K[size_t(j) * 32 + ln] = v;
+        m = max(m, abs(v));
+    }
+    const float ms = simd_max(max(max(m.x, m.y), max(m.z, m.w)));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ln == 0) S[sg] = float4(ms);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && ln == 0) {
+        float a = 0.0f;
+        for (uint i = 0; i < 8; ++i) a = max(a, S[i].x);
+        mx[Hq + h] = as_type<uint>(a);
+    }
 }

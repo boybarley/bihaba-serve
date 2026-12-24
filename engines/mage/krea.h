@@ -139,7 +139,8 @@ static KKerja siapkan_krea(Eng& e, const KDit& M, int T, int h, int w) {
 }
 
 // Precision diagnosis (--diag-krea-dit); the pipeline always runs with the defaults.
-struct KOpsi { int attn = 0; bool gemm2 = false; };   // attn 0: fp16, 1: P and V in fp32, 2: all fp32; gemm2: A = hi + lo
+// attn 0: fp16, 1: P and V in fp32, 2: all fp32, 3: Q * K^T in fp32; gemm2: A = hi + lo; tengah: keys centered per head
+struct KOpsi { int attn = 0; bool gemm2 = false, tengah = false; };
 static KOpsi g_kopsi;
 
 struct KEnc {
@@ -271,6 +272,12 @@ static void krea_maju(Eng& e, const KDit& M, KKerja& K, float t,
         G.gemm(K.a16, 0, K.rs, 0, B.wv, K.v, 0, L); G.gemm(K.a16, 0, K.rs, 0, B.gate, K.g, 0, L);
         G.zero(K.mx, uint32_t(P));
         G.qk(K, L, M.Hq, M.Hk, true, B.nq, B.nk);
+        if (g_kopsi.tengah) {
+            const uint32_t lh[4] = {uint32_t(L), uint32_t(M.Hq), uint32_t(M.Hk), 0};
+            [E.c setComputePipelineState:e.ps["kcenter"]];
+            [E.c setBuffer:K.P offset:0 atIndex:0]; [E.c setBuffer:K.mx offset:0 atIndex:1]; [E.c setBytes:lh length:16 atIndex:2];
+            [E.c dispatchThreadgroups:MTLSizeMake(M.Hk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         const uint32_t np = uint32_t(P);
         [E.c setComputePipelineState:e.ps["pow2s"]];
         [E.c setBuffer:K.mx offset:0 atIndex:0]; [E.c setBuffer:K.hs offset:0 atIndex:1]; [E.c setBytes:&np length:4 atIndex:2];
@@ -290,8 +297,10 @@ static void krea_maju(Eng& e, const KDit& M, KKerja& K, float t,
                 putus();
             }
         } else {
-        [E.c setComputePipelineState:e.ps[g_kopsi.attn == 1 ? "attn16g_pv32" : "attn16g_s8k32"]];
-        [E.c setBuffer:K.PH offset:0 atIndex:0]; [E.c setBuffer:K.PH offset:size_t(M.Hq) * plane atIndex:1];
+        const bool q32 = g_kopsi.attn == 3;                        // fp32 planes K.P: twice the bytes per plane
+        [E.c setComputePipelineState:e.ps[q32 ? "attn16g_qk32" : g_kopsi.attn == 1 ? "attn16g_pv32" : "attn16g_s8k32"]];
+        [E.c setBuffer:(q32 ? K.P : K.PH) offset:0 atIndex:0];
+        [E.c setBuffer:(q32 ? K.P : K.PH) offset:size_t(M.Hq) * plane * (q32 ? 2 : 1) atIndex:1];
         [E.c setBuffer:K.PH offset:size_t(M.Hq + M.Hk) * plane atIndex:2]; [E.c setBuffer:K.hs offset:0 atIndex:3];
         [E.c setBuffer:K.O offset:0 atIndex:4]; [E.c setBytes:&ap length:sizeof ap atIndex:5];
         [E.c dispatchThreadgroups:MTLSizeMake((L + 63) / 64, M.Hq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -378,15 +387,15 @@ static int diag_krea_dit(Eng& e, const std::string& model, const std::string& ac
     for (int b : {0, 13, 27}) ref[b] = A.baca("blok_" + std::to_string(b));
     memcpy(K.hid.contents, hid.data(), hid.size() * 4);
     memcpy(K.x.contents, x.data(), x.size() * 4);
-    struct { const char* nama; int attn; bool g2; } var[] = {
-        {"produksi (fp16)", 0, false}, {"P dan V fp32", 1, false}, {"attention fp32", 2, false},
-        {"GEMM hi+lo", 0, true}, {"attention fp32 + GEMM hi+lo", 2, true}};
+    struct { const char* nama; int attn; bool g2, tengah; } var[] = {
+        {"sekarang (fp16)", 0, false, false}, {"K dipusatkan (fp16)", 0, false, true},
+        {"Q x K fp32", 3, false, false}, {"Q x K fp32 + K dipusatkan", 3, false, true},
+        {"attention fp32 (patokan)", 2, false, false}};
     printf("== galat relatif sqrt(2 (1 - kosinus)) dan kosinus terhadap kebenaran fp32\n");
     for (auto& v : var) {
-        g_kopsi.attn = v.attn; g_kopsi.gemm2 = v.g2;
+        g_kopsi.attn = v.attn; g_kopsi.gemm2 = v.g2; g_kopsi.tengah = v.tengah;
         K.ctx_siap = false;
-        printf("  %-28s", v.nama);
-        const auto t0 = std::chrono::steady_clock::now();
+        printf("  %-26s", v.nama);
         krea_maju(e, M, K, ts[0], [&](int b, id<MTLBuffer> hb) {
             if (b < 0) return;
             const float* h = (const float*)hb.contents;
@@ -397,7 +406,9 @@ static int diag_krea_dit(Eng& e, const std::string& model, const std::string& ac
             else printf(" b%d %.7f |", b, c);
         }, {0, 13, 27});
         const double cv = kosinus((const float*)K.vout.contents, rv.data(), rv.size());
-        printf(" v %.7f (galat %.3f%%) %.0f s\n", cv, 100 * std::sqrt(std::max(0.0, 2 * (1 - cv))),
+        const auto t0 = std::chrono::steady_clock::now();          // time: a second, warm forward without checks
+        krea_maju(e, M, K, ts[0]);
+        printf(" v %.7f (galat %.3f%%) %.2f s\n", cv, 100 * std::sqrt(std::max(0.0, 2 * (1 - cv))),
                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         fflush(stdout);
     }
