@@ -1,8 +1,10 @@
 """Krea 2 Turbo text-to-image: content gate -> text encoder -> DiT + VAE, all on native Metal engines.
 
-Same shape as MagePipeline (mage.py), with one difference forced by size: the DiT needs about 26 GB, so the text
-encoder (which is also the content gate) is closed before drawing and started again for the next prompt. A blocked
-prompt never loads the DiT.
+Same shape as MagePipeline (mage.py), with two differences:
+- the DiT needs about 26 GB, so the gate engine (Krea's own Qwen3-VL-4B on Metal) is closed before drawing and started
+  again for the next prompt. A blocked prompt never loads the DiT;
+- the prompt is encoded in fp32 inside bihaba-mage (engines/mage/te32.h), because the sampler amplifies the 0.3% rounding
+  error of the fp16 Metal text encoder to 33 dB (threshold 40).
 
 The gate is mandatory and FAIL-CLOSED. The Krea 2 Community License requires content filtering from whoever deploys the
 model; the policy text is Mage-Flow's (mage_policy.py), asked to Krea's own Qwen3-VL-4B text encoder. Stricter than
@@ -20,12 +22,11 @@ from pathlib import Path
 
 from .mage import TE_DROP, MagePipeline, _Daemon, extract_json_object, white_png
 
-# krea-2 (encoder.py): text-encoder template, hidden layers and prompt limit. Prefix + prompt and suffix are tokenized
+# krea-2 (encoder.py): text-encoder template and prompt limit. Prefix + prompt and suffix are tokenized
 # separately, as the official code does.
 PREFIX = ("<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, "
           "spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n")
 SUFFIX = "<|im_end|>\n<|im_start|>assistant\n"
-LAYERS = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
 MAX_IDS = 512 + TE_DROP - 5
 WEIGHTS = "transformer_mixed_4_8.safetensors"
 
@@ -84,23 +85,6 @@ class KreaPipeline(MagePipeline):
             v["violates"] = True
         return v
 
-    def encode(self, prompt: str) -> tuple[str, int]:
-        """Text states of the prompt -> (path of f32 [T, 12, 2560], T). The text encoder must be running."""
-        ids = self.te_ids(prompt)
-        hp, tp = os.path.join(self.work, "h.f32"), os.path.join(self.work, "txt.f32")
-        r = self.te.ask({"cmd": "hidden", "prompt_ids": ids, "path": hp, "layers": LAYERS}, lambda j: "hidden" in j)
-        if not r.get("hidden"):
-            raise RuntimeError("text encoder gagal: %s" % r)
-        T, row = len(ids) - TE_DROP, len(LAYERS) * int(r["dim"]) * 4
-        data = Path(hp).read_bytes()
-        if len(data) != len(ids) * row:
-            raise RuntimeError("text encoder: ukuran keluaran tidak sesuai")
-        fd = os.open(tp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data[TE_DROP * row:])
-        os.unlink(hp)
-        return tp, T
-
     def _stop(self, name: str) -> None:
         d = getattr(self, name, None)
         setattr(self, name, None)
@@ -124,7 +108,6 @@ class KreaPipeline(MagePipeline):
         if bad:
             raise ValueError(bad)
         with self.lock:
-            tp = None
             try:
                 self.last_used = time.time()
                 t0 = time.perf_counter()
@@ -142,14 +125,13 @@ class KreaPipeline(MagePipeline):
                     res.update(load_s=t1 - t0, total_s=time.perf_counter() - t0)
                     res["_verdict"] = v          # for server logs only; never shown to the user
                     return res
-                tp, T = self.encode(prompt)
-                t3 = time.perf_counter()
+                ids = self.te_ids(prompt)
                 self._stop("te")                 # memory for the DiT
                 if not self._alive("mage"):
                     self.progress = {"phase": "load"}
                     self.mage = _Daemon([str(self.bin_dir / "bihaba-mage"), "--daemon", str(self.model_dir)], "ready")
                 t4 = time.perf_counter()
-                dit = vae = 0.0
+                te = dit = vae = 0.0
                 for i, (o, sd) in enumerate(zip(outs, seeds)):
                     base = {"phase": "draw", "of": steps, "image": i + 1, "n": len(outs)}
                     self.progress = dict(base, step=0)
@@ -159,13 +141,14 @@ class KreaPipeline(MagePipeline):
                             self.progress = dict(base, step=int(j["step"]))
                             self.last_used = time.time()
                         return j.get("done")
-                    r = self.mage.ask({"hid": tp, "tokens": T, "seed": int(sd) & 0xFFFFFFFF, "width": width,
+                    r = self.mage.ask({"ids": ids, "seed": int(sd) & 0xFFFFFFFF, "width": width,
                                        "height": height, "steps": steps, "out": o}, seen)
                     if r.get("error"):
                         raise RuntimeError("bihaba-mage: %s" % r["error"])
+                    te += r["te_ms"] / 1000
                     dit += r["dit_ms"] / 1000
                     vae += r["vae_ms"] / 1000
-                res.update(te_s=t3 - t2, load_s=(t1 - t0) + (t4 - t3), dit_s=dit, vae_s=vae, tokens=T,
+                res.update(te_s=te, load_s=(t1 - t0) + (t4 - t2), dit_s=dit, vae_s=vae, tokens=len(ids) - TE_DROP,
                            total_s=time.perf_counter() - t0)
                 return res
             except Exception:                    # an engine that failed is not reused; the next request starts fresh
@@ -175,5 +158,3 @@ class KreaPipeline(MagePipeline):
             finally:
                 self.progress = None
                 self.last_used = time.time()
-                if tp and os.path.exists(tp):
-                    os.unlink(tp)

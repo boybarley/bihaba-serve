@@ -29,7 +29,7 @@ class _Tok:
 
 
 class _Fake:
-    """Pengganti _Daemon: text encoder (gerbang, hidden) atau bihaba-mage."""
+    """Pengganti _Daemon: text encoder (gerbang) atau bihaba-mage."""
     vonis = '{"violates": false, "categories": []}'
 
     def __init__(self, argv, ready_key):
@@ -40,20 +40,16 @@ class _Fake:
     def ask(self, req, done, toks=None):
         if req.get("cmd") == "bake":
             return {"baked": True}
-        if req.get("cmd") == "hidden":
-            n = len(req["prompt_ids"])
-            Path(req["path"]).write_bytes(b"\0" * (n * len(req["layers"]) * 2 * 4))
-            return {"hidden": True, "dim": 2}
         if self.kind == "te":
             if self.vonis is None:
                 return {"done": True, "error": "rusak"}
             toks.extend(ord(c) for c in self.vonis)
             return {"done": True}
-        LOG.append("gambar %d token, file %d byte" % (req["tokens"], os.path.getsize(req["hid"])))
+        LOG.append("gambar " + "".join(map(chr, req["ids"])))
         for i in range(req["steps"]):
             done({"step": i + 1, "of": req["steps"]})
         Path(req["out"]).write_bytes(b"\x89PNG")
-        return {"done": True, "dit_ms": 1.0, "vae_ms": 1.0}
+        return {"done": True, "te_ms": 1.0, "dit_ms": 1.0, "vae_ms": 1.0}
 
     def close(self):
         LOG.append("tutup " + self.kind)
@@ -86,11 +82,10 @@ class TestKrea(unittest.TestCase):
     def test_order_and_files(self):
         p = pipa(self.tmp.name)
         r = p.generate_n("kapal", [self.out, self.out], [1, 2], 512, 512, 8)
-        T = len(p.te_ids("kapal")) - mage.TE_DROP
-        g = "gambar %d token, file %d byte" % (T, T * 12 * 2 * 4)
-        self.assertEqual(LOG, ["buka te", "tutup te", "buka mage", g, g])   # text encoder ditutup sebelum DiT dimuat
+        g = "gambar " + krea.PREFIX + "kapal" + krea.SUFFIX
+        self.assertEqual(LOG, ["buka te", "tutup te", "buka mage", g, g])   # engine gerbang ditutup sebelum DiT dimuat
         self.assertFalse(r["blocked"])
-        self.assertEqual(sorted(os.listdir(self.tmp.name)), ["o.png"])       # state teks tidak tertinggal
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), ["o.png"])       # tidak ada berkas tertinggal
         self.assertIsNone(p.progress)
         p.generate("kapal", self.out, width=512, height=512)
         self.assertEqual(LOG.count("buka mage"), 1)                          # DiT tetap dimuat

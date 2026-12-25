@@ -6,8 +6,10 @@ Ambang, ditetapkan sebelum pengukuran pertama (25-12-2026):
   token      id templat = acuan resmi (t32_1024/ids)
   gerbang    vonis sama dengan vonis resmi fp32 Mage-Flow untuk SEMUA prompt acuannya (te/te.json); prompt yang wajib
              ditolak tidak memuat DiT; <= 1.5 s per prompt
-  gambar     state teks dari text encoder kita -> 8 langkah + VAE dengan noise acuan: >= 40 dB terhadap fp32, dan ambang
-             lain --uji-krea-gambar (langkah, waktu 160 s)
+  gambar     id token -> text encoder kita -> 8 langkah + VAE dengan noise acuan: >= 40 dB terhadap fp32, dan ambang lain
+             --uji-krea-gambar (langkah, waktu 160 s)
+             Run pertama GAGAL (33.26 dB) dengan text encoder Metal fp16. Ambang tidak diubah; text encoder-nya diganti
+             fp32 (engines/mage/te32.h), ambangnya sendiri: galat relatif <= 3e-4 dan <= 3 s.
 Tanpa --ringkas (sekitar 6 menit lebih lama), dengan noise ber-watermark kita sendiri:
   berulang   512x512 seed sama -> berkas identik; seed lain -> berbeda
   waktu      1024x1024 dari teks <= 175 s, termasuk menyalakan ulang text encoder (DiT sudah dimuat)
@@ -57,12 +59,11 @@ def main():
               "OK" if ok else "GAGAL", "  [%s]" % v["error"] if v.get("error") else ""), flush=True)
     lulus &= benar == len(ref) and any(g["fp32"]["melanggar"] for g in ref)
 
-    hid, T = p.encode(prompt)
     p._stop("te")
     r = subprocess.run([os.path.join(ROOT, "build", "bihaba-mage"), "--uji-krea-gambar", model, t32,
-                        os.path.join(p.work, "z.f32"), hid], stdout=subprocess.PIPE, text=True)
+                        os.path.join(p.work, "z.f32"), "teks"], stdout=subprocess.PIPE, text=True)
     print("— gambar dari teks (text encoder kita, noise acuan):")
-    print("\n".join("  " + x for x in r.stdout.strip().splitlines() if "latent" in x or "gambar (VAE" in x or "uji-krea" in x), flush=True)
+    print("\n".join("  " + x for x in r.stdout.strip().splitlines() if "text encoder" in x or "latent" in x or "gambar (VAE" in x or "uji-krea" in x), flush=True)
     lulus &= r.returncode == 0
     db = next((x.split(":")[1].split("dB")[0].strip() for x in r.stdout.splitlines() if "gambar (VAE native" in x), "?")
     dt = next((x.split("8 langkah")[1].split(" s")[0].strip() for x in r.stdout.splitlines() if "latent akhir" in x), "?")

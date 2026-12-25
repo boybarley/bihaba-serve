@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -279,8 +280,12 @@ class TestHTTP(unittest.TestCase):
         self.assertEqual(code, 200)
         code, _ = self.req("/v1/chat/completions", {"messages": [{"role": "user", "content": "boom"}]})
         self.assertEqual(code, 400)
-        code, m = self.req("/v1/metrics")
-        ep = m["endpoints"]["/v1/chat/completions"]
+        for _ in range(100):                                       # dicatat sesudah respons terkirim: tunggu sebentar
+            code, m = self.req("/v1/metrics")
+            ep = m["endpoints"]["/v1/chat/completions"]
+            if ep["count"] >= n0 + 2:
+                break
+            time.sleep(0.02)
         self.assertEqual(ep["count"], n0 + 2)
         self.assertGreaterEqual(ep["errors"], 1)
         ok = next(r for r in m["recent"] if r["path"] == "/v1/chat/completions" and r["status"] == 200)

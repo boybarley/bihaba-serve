@@ -411,16 +411,17 @@ static void krea_denoise(Eng& e, const KDit& M, KKerja& K, std::vector<float>& x
     }
 }
 
-// --uji-krea-gambar MODEL_DIR T32_DIR OUT_Z [HID]: all 8 Turbo steps from the truth's noise and text states, our own schedule
+// --uji-krea-gambar MODEL_DIR T32_DIR OUT_Z [teks]: all 8 Turbo steps from the truth's noise and text states, our own schedule
 // and an fp32 Euler step. Thresholds (set before measuring): schedule equal (1e-6), velocity cosine of every step
 // >= 0.999 and >= the official bf16 pipeline, latent cosine >= 0.9999, 8 steps <= 160 s (official 300 s).
 // OPEN EXCEPTION (2026-12-25): the latent reaches 0.9998206, not 0.9999. The attention is already at fp32 level; what is
 // left comes from the fp16 GEMM operands and grows over the last steps. A = hi + lo removes it but doubles the GEMM time.
 // The image is 40.37 dB from the truth (threshold 40, official bf16 23.95). The target stays 0.9999 and is printed as not
 // reached; below 0.9997 the test fails (regression guard).
-// HID: text states from our own text encoder (scripts/krea/cek_krea_e2e.py) instead of the truth's; same thresholds.
+// "teks": text states from our own text encoder (te32.h) instead of the truth's: the whole path from token ids. Same
+// thresholds, plus text states within 3e-4 (relative) of the fp32 truth in <= 3 s (set 2026-12-25 before measuring).
 // OUT_Z (f32 [16][128][128]) is decoded and compared by scripts/krea/cek_krea_gambar.py.
-static int uji_krea_gambar(Eng& e, const std::string& model, const std::string& acuan, const std::string& outz, const std::string& hidp = "") {
+static int uji_krea_gambar(Eng& e, const std::string& model, const std::string& acuan, const std::string& outz, bool teks = false) {
     Acuan A;
     if (!A.buka(acuan)) die("index.json tidak ada di " + acuan);
     KDit M;
@@ -431,14 +432,26 @@ static int uji_krea_gambar(Eng& e, const std::string& model, const std::string& 
     KKerja K = siapkan_krea(e, M, T, hw, hw);
     std::vector<float> hid = A.baca("hiddens"), x = A.baca("x_0");
     const std::vector<float> tref = A.baca("ts");
-    if (!hidp.empty()) {
-        FILE* hf = fopen(hidp.c_str(), "rb");
-        if (!hf || fread(hid.data(), 4, hid.size(), hf) != hid.size() || fgetc(hf) != EOF) die("ukuran HID tidak sama dengan acuan: " + hidp);
-        fclose(hf);
+    bool ok_teks = true;
+    if (teks) {
+        std::vector<int32_t> ids;
+        for (float v : A.baca("ids")) ids.push_back(int32_t(v));
+        KTeks TE; TE.buka(model);
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<float> h;
+        const std::string err = TE.jalan(ids, h);
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (!err.empty() || h.size() != hid.size()) die("text encoder: " + (err.empty() ? std::string("ukuran") : err));
+        double a = 0, b = 0;
+        for (size_t i = 0; i < h.size(); ++i) { const double d = double(h[i]) - hid[i]; a += d * d; b += double(hid[i]) * hid[i]; }
+        const double g = std::sqrt(a / b);
+        ok_teks = g <= 3e-4 && dt <= 3.0;
+        printf("  text encoder fp32 (CPU): galat relatif %.2e (ambang 3e-4), %.2f s (ambang 3.0) %s\n", g, dt, ok_teks ? "" : "<");
+        hid = h;
     }
     memcpy(K.hid.contents, hid.data(), hid.size() * 4);
     const std::vector<float> ts = krea_ts(8);
-    bool ok = tref.size() == ts.size();
+    bool ok = ok_teks && tref.size() == ts.size();
     for (size_t i = 0; ok && i < ts.size(); ++i) ok &= std::fabs(ts[i] - tref[i]) <= 1e-6f;
     printf("== Krea 2 Turbo 8 langkah, %d token gambar + %d token teks; jadwal t %s\n", Li, T, ok ? "sama" : "BEDA");
     const double resmi[8] = {0.999533, 0.998697, 0.997268, 0.996002, 0.992742, 0.991432, 0.990105, 0.987019};

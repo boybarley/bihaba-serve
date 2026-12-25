@@ -5,6 +5,40 @@
 // and the temporal upsampling convolutions are skipped on the first frame. Weights: vae/diffusion_pytorch_model.safetensors
 // (F32), stored as fp16 GEMM matrices. Largest state: 1024x1024x96 fp32 (403 MB), three of them.
 
+#include "te32.h"
+
+// Krea 2 text encoder (te32.h) over the model's own file, which stays mapped: pages come and go with memory pressure.
+struct KTeks {
+    Safet f; te32::Cfg c;
+    void buka(const std::string& dir) {
+        const std::string d = dir + "/text_encoder";
+        if (!f.open(d + "/model.safetensors")) die("tidak bisa membuka " + d + "/model.safetensors");
+        NSData* j = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(d + "/config.json").c_str()]];
+        NSDictionary* o = j ? [NSJSONSerialization JSONObjectWithData:j options:0 error:nil] : nil;
+        if ([o[@"text_config"] isKindOfClass:[NSDictionary class]]) o = o[@"text_config"];
+        if (![o isKindOfClass:[NSDictionary class]] || !o[@"hidden_size"]) die("text encoder Krea: config.json tidak terbaca");
+        c.D = [o[@"hidden_size"] intValue]; c.Hq = [o[@"num_attention_heads"] intValue]; c.Hk = [o[@"num_key_value_heads"] intValue];
+        c.hd = o[@"head_dim"] ? [o[@"head_dim"] intValue] : c.D / c.Hq; c.nl = [o[@"num_hidden_layers"] intValue];
+        if (o[@"rms_norm_eps"]) c.eps = [o[@"rms_norm_eps"] floatValue];
+        id rp = o[@"rope_theta"];
+        for (NSString* k in @[@"rope_parameters", @"rope_scaling"])
+            if (!rp && [o[k] isKindOfClass:[NSDictionary class]]) rp = o[k][@"rope_theta"];
+        if (rp) c.theta = [rp doubleValue];
+    }
+    // ids -> hidden states of the 12 layers after the 34 template tokens, [T - 34][12][D]
+    std::string jalan(const std::vector<int32_t>& ids, std::vector<float>& out) const {
+        const Safet& F = f;
+        return te32::encode([&F](const std::string& n) {
+            te32::Tensor t;
+            NSDictionary* d = F.get(n);
+            if (!d) return t;
+            t.p = F.ptr(d); t.dtype = [d[@"dtype"] UTF8String];
+            for (NSNumber* v in (NSArray*)d[@"shape"]) t.shape.push_back([v intValue]);
+            return t;
+        }, c, ids, {2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35}, 34, out);
+    }
+};
+
 struct KvRes { id<MTLBuffer> n1, n2; Lin c1, c2, sc; int Cin, C; };
 struct KVae {
     Lin pq, cin, cout, up[3], q, k, v, o;

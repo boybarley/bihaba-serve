@@ -1,10 +1,10 @@
 // bihaba-mage — Krea 2 Turbo daemon (included by main.mm). Created by Boy Barley (Bihaba — Team Pasai Aceh)
 //
 // --daemon KREA_DIR: DiT + VAE loaded once; one JSON request per line on stdin:
-//   {"hid": "/abs/hid.f32", "tokens": T, "seed": 42, "width": 1024, "height": 1024, "steps": 8, "out": "/abs/out.png"}
-// hid = 12 text-encoder layers after the 34 template tokens, f32 [T, 12, 2560] (bihaba-transformer cmd "hidden" with
-// "layers"). Replies: {"step": i, "of": n} after every step, then {"done": true, ...}. The content gate runs BEFORE this,
-// in the caller (python/bihaba_serve/krea.py). Sizes: multiples of 64 px, 512..2048 per side, at most 1024x1024 pixels
+//   {"ids": [...], "seed": 42, "width": 1024, "height": 1024, "steps": 8, "out": "/abs/out.png"}
+// ids = prompt tokens in Krea's text-encoder template; they are encoded here in fp32 (te32.h), and the same ids are not
+// encoded twice. Replies: {"step": i, "of": n} after every step, then {"done": true, ...}. The content gate runs BEFORE
+// this, in the caller (python/bihaba_serve/krea.py). Sizes: multiples of 64 px, 512..2048 per side, at most 1024x1024 pixels
 // in total (VAE limit); only 1024x1024 is measured against the fp32 truth.
 //
 // Watermark: Gaussian Shading like Mage-Flow (noise.h), with our own message. Mage-Flow's noise has the same sign pattern
@@ -20,6 +20,8 @@ static std::vector<float> krea_noise(const std::vector<uint32_t>& key, uint32_t 
 static int daemon_krea(Eng& e, const std::string& model) {
     KDit M; muat_krea(e, model, M);
     KVae V; muat_kvae(e, model, V);
+    KTeks TE; TE.buka(model);
+    std::vector<int32_t> ids0; std::vector<float> hs;              // text states of the last prompt
     const std::vector<uint32_t> key = kunci_gs();
     KKerja K;                                                      // one shape at a time (about 2 GB at 1024x1024)
     printf("{\"ready\":true,\"engine\":\"bihaba-krea\",\"ctx\":%d,\"layers\":%d}\n", M.Ctx, M.NL);
@@ -34,24 +36,25 @@ static int daemon_krea(Eng& e, const std::string& model) {
             NSDictionary* r = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:size_t(n)] options:0 error:nil];
             if (![r isKindOfClass:[NSDictionary class]]) { balas(@{@"done": @YES, @"error": @"request bukan JSON"}); continue; }
             const auto t0 = std::chrono::steady_clock::now();
-            NSString* hid = r[@"hid"]; NSString* out = r[@"out"];
-            const int T = [r[@"tokens"] intValue], W = r[@"width"] ? [r[@"width"] intValue] : 1024;
+            NSString* out = r[@"out"];
+            std::vector<int32_t> ids;
+            if ([r[@"ids"] isKindOfClass:[NSArray class]]) for (id v in (NSArray*)r[@"ids"]) ids.push_back([v isKindOfClass:[NSNumber class]] ? [v intValue] : -1);
+            const int T = int(ids.size()) - 34, W = r[@"width"] ? [r[@"width"] intValue] : 1024;
             const int H = r[@"height"] ? [r[@"height"] intValue] : 1024, steps = r[@"steps"] ? [r[@"steps"] intValue] : 8;
             const uint32_t seed = uint32_t([r[@"seed"] unsignedLongLongValue]);
             std::string err;
-            if (![hid isKindOfClass:[NSString class]] || ![out isKindOfClass:[NSString class]] || ![hid hasPrefix:@"/"] || ![out hasPrefix:@"/"])
-                err = "hid dan out harus path absolut";
-            else if (T < 1 || T > 1024) err = "tokens harus 1..1024";
+            if (![out isKindOfClass:[NSString class]] || ![out hasPrefix:@"/"]) err = "out harus path absolut";
+            else if (T < 1 || T > 1024) err = "ids harus 35..1058 token";
             else if (W % 64 || H % 64 || W < 512 || H < 512 || W > 2048 || H > 2048 || W * H > 1024 * 1024)
                 err = "ukuran harus kelipatan 64, sisi 512..2048, luas paling besar 1024x1024";
             else if (steps < 1 || steps > 50) err = "steps 1..50";
-            std::vector<float> hs;
-            if (err.empty()) {
-                hs.resize(size_t(T) * M.NL * M.Ctx);
-                FILE* f = fopen([hid UTF8String], "rb");
-                if (!f || fread(hs.data(), 4, hs.size(), f) != hs.size() || fgetc(f) != EOF) err = "file hid tidak bisa dibaca atau ukurannya bukan tokens x 12 x ctx";
-                if (f) fclose(f);
+            if (err.empty() && ids != ids0) {
+                ids0.clear();
+                err = TE.jalan(ids, hs);
+                if (err.empty() && hs.size() != size_t(T) * M.NL * M.Ctx) err = "text encoder: ukuran tidak cocok dengan DiT";
+                if (err.empty()) ids0 = ids;
             }
+            const auto tt = std::chrono::steady_clock::now();
             if (!err.empty()) { balas(@{@"done": @YES, @"error": [NSString stringWithUTF8String:err.c_str()]}); continue; }
             const int hh = H / 16, ww = W / 16;
             if (K.T != T || K.h != hh || K.w != ww) { K = KKerja(); K = siapkan_krea(e, M, T, hh, ww); }
@@ -73,7 +76,7 @@ static int daemon_krea(Eng& e, const std::string& model) {
             if (err.empty() && !tulis_png([out UTF8String], b.data(), W, H)) err = "PNG gagal ditulis";
             auto ms = [](auto a, auto c) { return std::chrono::duration<double, std::milli>(c - a).count(); };
             if (!err.empty()) balas(@{@"done": @YES, @"error": [NSString stringWithUTF8String:err.c_str()]});
-            else balas(@{@"done": @YES, @"ms": @(ms(t0, std::chrono::steady_clock::now())), @"noise_ms": @(ms(t0, t1)),
+            else balas(@{@"done": @YES, @"ms": @(ms(t0, std::chrono::steady_clock::now())), @"te_ms": @(ms(t0, tt)), @"noise_ms": @(ms(tt, t1)),
                          @"dit_ms": @(ms(t1, t2)), @"vae_ms": @(ms(t2, t3)), @"width": @(W), @"height": @(H)});
         }
     }
