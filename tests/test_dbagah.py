@@ -68,6 +68,42 @@ class TestDbagah(unittest.TestCase):
         self.assertEqual(cocok_seri(out, dec, "kayu jati, duduk", "kayu jati, tua"), 0.4)
         self.assertIsNone(cocok_seri(out, dec, "kayu jati, duduk", "kayu dan"))
 
+    @unittest.skipUnless(shutil.which("clang++") or shutil.which("c++"), "butuh kompiler C++")
+    def test_short_prefill_tail_covers_every_token(self):
+        """prefill_range + pf_ekor (kode engine apa adanya): tiap token dibaca tepat sekali, berurutan, untuk semua panjang."""
+        m = (ROOT / "engines/qwen35/main.mm").read_text()
+        a, b = m.index("    bool pf_ekor_on = true;"), m.index("    int32_t prefill_incremental(")
+        kode = r"""
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+struct RepRowsParams {}; struct StateSnapshot {};
+struct E {
+    bool vb8 = true, is_moe = false, q4 = false; struct { bool active = false; } vis; int prefill_chunk = 512; enum { MAX_P = 2048 };
+    std::vector<int32_t> cached_ids, dibaca; std::vector<int> langkah; int head = 0, cek = -1;
+    void capture_snapshot(StateSnapshot&, std::vector<int32_t>, int p) { cek = p; } void ckpt_add(StateSnapshot&&) {}
+    void run_step_m(const int32_t* x, int M, int pos, int32_t*, bool h, RepRowsParams, void*, bool, int32_t*, float*, bool, bool) {
+        if (pos != int(dibaca.size())) printf("POS SALAH"); dibaca.insert(dibaca.end(), x, x + M); langkah.push_back(M); head += h; }
+""" + m[a:b] + r"""};
+int main() {
+    for (int moe = 0; moe < 2; ++moe) for (int n = 1; n < 1200; ++n) {
+        E e; e.is_moe = moe; std::vector<int32_t> p(n); for (int i = 0; i < n; ++i) p[i] = i;
+        int pos = 0; const int cap = n > 520 ? 512 : -1;
+        e.prefill_range(p, 0, p.size(), pos, true, false, nullptr, nullptr, nullptr, cap);
+        if (e.dibaca != p || e.cached_ids != p || pos != n || e.head != 1 || e.cek != cap) { printf("GAGAL n=%d", n); return 1; }
+        if (moe && int(e.langkah.size()) != (n + 511) / 512) { printf("MoE berubah n=%d", n); return 1; }
+        if (!moe && n == 26 && e.langkah != std::vector<int>{8, 8, 8, 2}) { printf("n=26 tidak dipecah"); return 1; }
+        if (!moe && n == 64 && e.langkah.size() != 1) { printf("n=64 dipecah"); return 1; }
+    }
+    printf("OK");
+}"""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "s.cpp").write_text(kode)
+            subprocess.run([shutil.which("clang++") or shutil.which("c++"), "-std=c++17", "-w", f"{d}/s.cpp", "-o", f"{d}/s"], check=True)
+            self.assertEqual(subprocess.run([f"{d}/s"], capture_output=True, text=True).stdout, "OK")
+
     def test_off_without_draft(self):
         """Tanpa --draft / BIHABA_DRAFT tidak ada penyadapan residual; kernel draf tidak masuk berkas kernel qwen35."""
         m = (ROOT / "engines/qwen35/main.mm").read_text()

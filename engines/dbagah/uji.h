@@ -148,6 +148,58 @@ static int titik_seri(Qwen35Engine& eng, const char* path, int n) {
     return 0;
 }
 
+// --uji-ekor ULANG: prefill prompt pendek, cara lama (satu potongan GEMM) lawan ekor per 8 baris (Qwen35Engine::pf_ekor).
+// Ambang, ditetapkan sebelum pengukuran pertama (25-12-2026):
+//   kecepatan: rata-rata waktu untuk 12..56 token <= 0.80x cara lama; tidak ada panjang yang lebih lambat dari 1.03x
+//   kebenaran: token pertama sama; bila berbeda, selisih logit kedua token <= 0.125 (nyaris seri)
+static int uji_ekor(Qwen35Engine& eng, int ulang) {
+    if (eng.is_moe || eng.q4 || !eng.vb8) { printf("uji-ekor: hanya model qwen35 dense dengan kernel VB8\n"); return 1; }
+    // teks alami: lanjutan greedy model sendiri, mulai dari satu token
+    const RepRowsParams rp{};
+    std::vector<int32_t> t{16};
+    eng.reset_states();
+    for (int i = 0; i < 520; ++i) { int32_t o = 0; eng.run_step_m(&t[size_t(i)], 1, i, &o, true, rp); t.push_back(o); }
+    struct Hasil { double ms; int32_t id, ti[64]; float tv[64]; };
+    auto baca = [&](int n, int geser, bool on) {
+        Hasil h{};
+        const std::vector<int32_t> p(t.begin() + geser, t.begin() + geser + n);
+        int pos = 0, re = 0;
+        eng.pf_ekor_on = on;
+        eng.reset_states(); eng.ram_snap = StateSnapshot{};
+        const auto t0 = std::chrono::steady_clock::now();
+        h.id = eng.prefill_incremental(p, 0, pos, re, true, h.ti, h.tv);
+        h.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return h;
+    };
+    const bool sv = eng.pf_ekor_on;
+    baca(64, 0, false); baca(40, 0, true);                           // pemanasan
+    printf("== prefill pendek, terbaik dari %d\n%5s %9s %9s %7s %6s | %s\n", ulang, "token", "lama ms", "ekor ms", "rasio", "ekor", "token pertama");
+    double jml = 0.0, buruk = 0.0; int nj = 0; bool sama = true;
+    for (int n : {4, 9, 12, 16, 20, 26, 32, 40, 48, 56, 60, 64, 72, 80, 88, 96, 104, 112, 120, 128, 200, 300}) {
+        double a = 1e18, b = 1e18; std::string ket = "sama";
+        for (int u = 0; u < ulang; ++u) {
+            const Hasil x = baca(n, 37 * u, false), y = baca(n, 37 * u, true);
+            a = std::min(a, x.ms); b = std::min(b, y.ms);
+            if (x.id == y.id) continue;
+            float p = -1e30f, q = -1e30f;
+            for (int k = 0; k < 64; ++k) { if (x.ti[k] == x.id) p = x.tv[k]; if (x.ti[k] == y.id) q = x.tv[k]; }
+            char bf[96]; snprintf(bf, sizeof bf, "BERBEDA, selisih logit %.4f%s", p - q, p - q <= 0.125f ? " (nyaris seri)" : " ✗");
+            ket = bf; sama = sama && p - q <= 0.125f;
+        }
+        eng.pf_ekor_on = true;
+        const double r = b / a;
+        if (n >= 12 && n <= 56) { jml += r; ++nj; }
+        buruk = std::max(buruk, r);
+        printf("%5d %9.1f %9.1f %6.2fx %6d | %s\n", n, a, b, r, eng.pf_ekor(n), ket.c_str());
+        fflush(stdout);
+    }
+    eng.pf_ekor_on = sv;
+    const bool ok = sama && jml / nj <= 0.80 && buruk <= 1.03;
+    printf("12..56 token: rata-rata %.2fx (ambang 0.80) | terburuk %.2fx (ambang 1.03) | token pertama %s\n", jml / nj, buruk, sama ? "✓" : "✗");
+    printf("▸ uji-ekor: %s\n", ok ? "LULUS" : "GAGAL");
+    return ok ? 0 : 1;
+}
+
 // Hanya kecepatan, untuk dibandingkan dengan engine lain: median dari `ulang` kali per prompt. Baris "laju nama tok/s terima".
 static int laju_dbagah(Qwen35Engine& eng, const char* path, int n, int ulang, const double cost[9]) {
     if (!g_db) { fprintf(stderr, "✗ --laju-dbagah butuh --draft FOLDER_DRAFT_MODEL\n"); return 1; }

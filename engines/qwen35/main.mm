@@ -1619,6 +1619,7 @@ struct Qwen35Engine {
         pso_sw4_mma8      = make_pso(dev, lib, "dense_swiglu_4b_mma8",    false, bf);
         pso_sw2_mma8      = make_pso(dev, lib, "dense_swiglu_2b_mma8",    false, bf);
         if (const char* v = getenv("BIHABA_VB8")) vb8 = atoi(v) != 0;
+        if (const char* v = getenv("BIHABA_PF_EKOR")) pf_ekor_on = atoi(v) != 0;
         // MoE tetap mulai 4: dengan 3, jawaban chat acuan 35B MoE bergeser (regresi 25-12-2026), padahal keuntungannya kecil
         // karena waktunya didominasi expert (pola yang sama dengan w16_fused di atas). Dense 9B dan 27B identik dengan 3.
         vb8_min = is_moe ? 4 : 3;
@@ -3740,6 +3741,23 @@ struct Qwen35Engine {
     //   Level 1: Live multi-turn `cached_ids` (0ms restore!)
     //   Level 2: Baked in-RAM / disk `ram_snap` (0.4ms restore for stateless multi-user API sharing a system prompt!)
     //   Auto-captures `ram_snap` at `prefix_len` whenever a new shared system prompt is seen!
+    // Ekor prompt pendek (dense): GEMM prefill bekerja per petak 64 baris (setengah petak kosong bisa dilewati), jadi 26
+    // token di 27B dibayar seperti 32 dan termasuk dekuantisasi satu petak penuh: 590 ms. Kernel VB8 (verifikasi DBagah)
+    // membaca 8 token dalam 109 ms. pf_ekor(n) = berapa token terakhir dari potongan n token yang dibaca lewat langkah
+    // <= 8 baris. Biaya dalam satuan satu langkah VB8, dari data 9B (CHANGELOG, prefill pendek) dan 27B (uji server
+    // 25-12-2026): GEMM 32 / 64 / 96 / 128 token = 5.0 / 7.5 / 12 / 14.5. BIHABA_PF_EKOR=0 mematikan.
+    bool pf_ekor_on = true;
+    int pf_ekor(int n) const {
+        if (!pf_ekor_on || !vb8 || is_moe || q4 || vis.active || n <= 8 || n >= 512) return 0;
+        auto G = [](int m) { const int r = m % 64; return m == 0 ? 0.0 : 0.5 + 7.0 * (m / 64) + (r == 0 ? 0.0 : r <= 32 ? 4.5 : 7.0); };
+        auto V = [](int m) { static const double c[8] = {0.0, 0.48, 0.74, 0.98, 0.98, 0.99, 0.99, 1.0}; return double(m / 8) + c[m % 8]; };
+        int ekor = 0;
+        double best = 0.97 * G(n);                                 // hanya bila untungnya jelas
+        for (int s : {n / 64 * 64, n / 32 * 32})
+            if (s < n && G(s) + V(n - s) < best) { best = G(s) + V(n - s); ekor = n - s; }
+        if (V(n) < best) ekor = n;
+        return ekor;
+    }
     void prefill_range(const std::vector<int32_t>& pids, size_t start, size_t end, int& pos,
                        bool run_last_head, bool want_top64, int32_t* last_out_id,
                        int32_t* last_top64_ids, float* last_top64_vals, int cap_at = -1) {
@@ -3748,8 +3766,14 @@ struct Qwen35Engine {
         int32_t out_id = 0;
         int32_t t64_i[64];
         float   t64_v[64];
-        for (size_t i = start; i < end; i += size_t(chunk_max)) {
-            const int chunk = int(std::min<size_t>(size_t(chunk_max), end - i));
+        int ekor = -1;                                             // token yang masih dibaca per <= 8 baris; -1 = belum diputuskan
+        for (size_t i = start; i < end;) {
+            int chunk = int(std::min<size_t>(size_t(chunk_max), end - i));
+            if (ekor < 0 && i + size_t(chunk) == end) {            // potongan terakhir
+                ekor = pf_ekor(chunk);
+                if (chunk > ekor) chunk -= ekor;                   // bagian GEMM dulu
+            }
+            if (ekor > 0 && size_t(ekor) == end - i) { chunk = std::min(8, ekor); ekor -= chunk; }
             const bool is_last = run_last_head && (i + size_t(chunk) == end);
             if (cap_at >= 0 && pos == cap_at) {   // checkpoint per pesan: salin state SEBELUM chunk ini
                 StateSnapshot s;
@@ -3761,6 +3785,7 @@ struct Qwen35Engine {
                        is_last && want_top64, t64_i, t64_v, /*prefill=*/true, /*head_last_only=*/true);
             for (int c = 0; c < chunk; ++c) cached_ids.push_back(pids[i + size_t(c)]);
             pos += chunk;
+            i += size_t(chunk);
             if (is_last) {
                 if (last_out_id) *last_out_id = out_id;
                 if (want_top64 && last_top64_ids && last_top64_vals) {
@@ -4617,6 +4642,7 @@ int main(int argc, char** argv) {
         for (int i = 2; i + 1 < argc; ++i) {
             if (strcmp(argv[i], "--uji-dbagah") == 0)
                 return uji_dbagah(eng, argv[i + 1], i + 2 < argc && argv[i + 2][0] != '-' ? std::max(16, atoi(argv[i + 2])) : 200, cost);
+            if (strcmp(argv[i], "--uji-ekor") == 0) return uji_ekor(eng, std::max(1, atoi(argv[i + 1])));
             if (strcmp(argv[i], "--titik-seri") == 0 && i + 2 < argc) return titik_seri(eng, argv[i + 1], std::max(16, atoi(argv[i + 2])));
             if (strcmp(argv[i], "--laju-dbagah") == 0 && i + 3 < argc)
                 return laju_dbagah(eng, argv[i + 1], std::max(16, atoi(argv[i + 2])), std::max(1, atoi(argv[i + 3])), cost);
