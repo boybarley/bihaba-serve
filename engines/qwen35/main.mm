@@ -3744,14 +3744,17 @@ struct Qwen35Engine {
     // Ekor prompt pendek (dense): GEMM prefill bekerja per petak 64 baris (setengah petak kosong bisa dilewati), jadi 26
     // token di 27B dibayar seperti 32 dan termasuk dekuantisasi satu petak penuh: 590 ms. Kernel VB8 (verifikasi DBagah)
     // membaca 8 token dalam 109 ms. pf_ekor(n) = berapa token terakhir dari potongan n token yang dibaca lewat langkah
-    // <= 8 baris. Biaya dalam satuan satu langkah VB8 (107 ms di 27B), terukur dengan --uji-ekor 25-12-2026:
-    // GEMM 32 / 64 / 96 / 128 token = 584 / 864 / 1265 / 1445 ms. Di atas 128 token hanya sisa <= 16 yang dipisah.
+    // <= 8 baris. Biaya GEMM 32 / 64 / 96 / 128 token dalam satuan satu langkah VB8, terukur dengan --uji-ekor 25-12-2026:
+    // 27B 584 / 864 / 1265 / 1445 ms (langkah 107 ms), 9B 157 / 226 / 361 / 428 ms (langkah 32.8 ms). Dense yang lebih
+    // kecil memakai tabel 9B, yang lebih jarang memecah. Di atas 128 token hanya sisa <= 16 yang dipisah.
     // BIHABA_PF_EKOR=0 mematikan.
     bool pf_ekor_on = true;
     int pf_ekor(int n) const {
         if (!pf_ekor_on || !vb8 || is_moe || q4 || vis.active || n <= 8 || n >= 512) return 0;
         if (n > 128) return n % 64 <= 16 ? n % 64 : 0;
-        auto G = [](int m) { static const double g[5] = {0.0, 5.45, 8.05, 11.8, 13.5}; return g[(m + 31) / 32]; };
+        static const double g27[5] = {0.0, 5.45, 8.05, 11.8, 13.5}, g9[5] = {0.0, 4.78, 6.9, 11.0, 13.05};
+        const double* g = dim > 4096 ? g27 : g9;
+        auto G = [g](int m) { return g[(m + 31) / 32]; };
         auto V = [](int m) { static const double c[8] = {0.0, 0.48, 0.74, 0.98, 0.98, 0.99, 0.99, 1.0}; return double(m / 8) + c[m % 8]; };
         int ekor = 0;
         double best = 0.97 * G(n);                                 // hanya bila untungnya jelas
