@@ -16,10 +16,12 @@ violation.
 """
 from __future__ import annotations
 
+import collections
 import json
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -81,8 +83,29 @@ def white_png(path: str, width: int, height: int) -> None:
 
 class _Daemon:
     def __init__(self, argv, ready_key):
-        self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, errors="replace", bufsize=1)
+        self.last = collections.deque(maxlen=3)    # last stderr lines, for the error message when the engine dies
+        self.err = threading.Thread(target=self._stderr, daemon=True)
+        self.err.start()
         self.ready = self.read(lambda j: j.get(ready_key))
+
+    def _stderr(self):
+        for line in self.p.stderr:                 # still shown in the server terminal
+            sys.stderr.write(line)
+            sys.stderr.flush()
+            if line.strip():
+                self.last.append(line.strip())
+
+    def why(self) -> str:
+        """Why the engine is gone: exit code or signal, and its last words."""
+        try:
+            rc = self.p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            return "masih berjalan tetapi tidak menjawab"
+        self.err.join(timeout=1)
+        w = "kode keluar %d" % rc if rc >= 0 else "sinyal %d%s" % (-rc, " (dihentikan sistem, biasanya memori habis)" if rc == -9 else "")
+        return w + ("; pesan terakhir: " + " | ".join(self.last) if self.last else "")
 
     def read(self, done, toks=None):
         for line in self.p.stdout:
@@ -94,7 +117,7 @@ class _Daemon:
                 toks.append(j["tok"])
             if done(j):
                 return j
-        raise RuntimeError("engine berhenti: " + " ".join(self.p.args[:2]))
+        raise RuntimeError("engine %s berhenti: %s" % (os.path.basename(self.p.args[0]), self.why()))
 
     def ask(self, req, done, toks=None):
         self.p.stdin.write(json.dumps(req) + "\n")

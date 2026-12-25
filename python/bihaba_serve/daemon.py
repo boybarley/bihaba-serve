@@ -1297,6 +1297,9 @@ class ModelPool:
                 self.image = cls(spec)
                 print(f"▸ Image generation siap dalam {self.image.load_s:.1f} s", flush=True)
             self.image.last_used = time.time()
+            if getattr(self.image, "MEM_BYTES", 0):                  # Krea 2: sisa anggaran di samping model chat yang aktif
+                self.image.mem_room = (self.mem_budget - model_bytes(self.active.info if self.active else None)
+                                       if self.mem_budget else None)
             return self.image
 
     def unload_image(self) -> bool:

@@ -42,6 +42,8 @@ class KreaPipeline(MagePipeline):
              ["4:3", 1152, 896], ["3:4", 896, 1152], ["1:1 S", 512, 512]]
     LICENSE = "Krea 2 is licensed under the Krea 2 Community License Agreement. https://krea.ai/krea-2-licensing"
     MEM_BYTES = 26 * 2 ** 30                       # fp16 DiT 22.7 GiB + working buffers + VAE
+    GATE_BYTES = 8 * 2 ** 30                       # gate engine while it runs (estimate): weights, KV, buffers
+    mem_room: int | None = None                    # memory budget minus the chat model, set by the server; None = no limit
 
     def __init__(self, model_dir: str, bin_dir: str | None = None):
         from tokenizers import Tokenizer
@@ -113,7 +115,16 @@ class KreaPipeline(MagePipeline):
                 t0 = time.perf_counter()
                 self.progress = {"phase": "gate"}
                 if not self._alive("te"):
-                    self.start_te(self.te_dir, self.bin_dir)
+                    if self._alive("mage") and self.mem_room is not None and self.mem_room < self.MEM_BYTES + self.GATE_BYTES:
+                        self._stop("mage")       # chat + DiT + gate do not fit: the DiT is loaded again after the verdict
+                    try:
+                        self.start_te(self.te_dir, self.bin_dir)
+                    except RuntimeError:
+                        if not self._alive("mage"):
+                            raise
+                        self._stop("te")         # once more with the DiT's memory free
+                        self._stop("mage")
+                        self.start_te(self.te_dir, self.bin_dir)
                 t1 = time.perf_counter()
                 v = self.screen(prompt)
                 t2 = time.perf_counter()

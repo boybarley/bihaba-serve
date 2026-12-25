@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "python"))
 from bihaba_serve import krea, mage   # noqa: E402
 
 LOG = []
+REAL_DAEMON = mage._Daemon
 
 
 class _Proc:
@@ -112,6 +113,46 @@ class TestKrea(unittest.TestCase):
             self.assertIsNotNone(f(w, h))
         for _, w, h in mage.MagePipeline.SIZES:
             self.assertIsNone(mage.MagePipeline.size_problem(w, h))
+
+    def test_dit_makes_room_for_gate(self):
+        p = pipa(self.tmp.name)
+        for room, n in ((None, 1), (40 * 2 ** 30, 1), (29 * 2 ** 30, 2)):    # 29 GB: sisa di samping 35B MoE pada Mac 64 GB
+            LOG.clear()
+            p._stop("mage"); p.mem_room = room
+            LOG.clear()
+            p.generate("a", self.out, width=512, height=512)
+            p.generate("b", self.out, width=512, height=512)
+            self.assertEqual(LOG.count("buka mage"), n, room)
+            if n == 2:
+                i = [k for k, x in enumerate(LOG) if x == "buka te"][1]
+                self.assertEqual(LOG[i - 1], "tutup mage")                   # DiT dilepas SEBELUM gerbang kedua menyala
+
+    def test_gate_start_retried_once_without_dit(self):
+        p = pipa(self.tmp.name)
+        p.generate("a", self.out, width=512, height=512)
+        asli, kali = krea.KreaPipeline.start_te, []
+
+        def rapuh(s, *a):
+            kali.append(s.mage is not None)
+            if len(kali) == 1:
+                raise RuntimeError("engine berhenti")
+            asli(s, *a)
+        with mock.patch.object(krea.KreaPipeline, "start_te", rapuh):
+            self.assertFalse(p.generate("b", self.out, width=512, height=512)["blocked"])
+        self.assertEqual(kali, [True, False])
+        with mock.patch.object(krea.KreaPipeline, "start_te", side_effect=RuntimeError("mati")) as m:
+            p._stop("mage")
+            with self.assertRaises(RuntimeError):                            # tanpa DiT: tidak diulang, tidak ada gambar
+                p.generate("c", self.out, width=512, height=512)
+            self.assertEqual(m.call_count, 1)
+
+    def test_dead_engine_says_why(self):
+        for kode, harap in (("import sys; sys.stderr.write('✗ bobot rusak\\n'); sys.exit(1)", ("kode keluar 1", "bobot rusak")),
+                            ("import os; os.kill(os.getpid(), 9)", ("sinyal 9", "memori"))):
+            with mock.patch("sys.stderr"), self.assertRaises(RuntimeError) as e:
+                REAL_DAEMON([sys.executable, "-c", kode], "ready")
+            for h in harap:
+                self.assertIn(h, str(e.exception))
 
     def test_failed_engine_not_reused(self):
         p = pipa(self.tmp.name)
