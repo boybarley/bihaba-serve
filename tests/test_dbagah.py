@@ -98,6 +98,18 @@ class TestDbagah(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     resolve_draft(d)
 
+    def test_port_checked_before_model_load(self):
+        import socket
+        from bihaba_serve.server import port_problem
+        with socket.socket() as a:
+            a.bind(("127.0.0.1", 0))
+            a.listen()
+            port = a.getsockname()[1]
+            self.assertIn("sudah dipakai", port_problem("127.0.0.1", port))
+        self.assertIsNone(port_problem("127.0.0.1", port))
+        cli = (ROOT / "python/bihaba_serve/cli.py").read_text()
+        self.assertLess(cli.index("port_problem(args.host"), cli.index("pool = ModelPool("))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -155,11 +155,11 @@ inline std::vector<uint32_t> key_words_from_be_bytes(const uint8_t* b, size_t n)
 
 // msg: 256 bits from SHA-256("MageFlow:<i>") (sha: a callable sha(const std::string&, uint8_t out[32]))
 template <class Sha>
-std::vector<uint8_t> message_bits(Sha sha) {
+std::vector<uint8_t> message_bits(Sha sha, const std::string& awalan = "MageFlow:") {
     std::vector<uint8_t> out;
     for (int counter = 0; out.size() < 256; ++counter) {
         uint8_t d[32];
-        sha("MageFlow:" + std::to_string(counter), d);
+        sha(awalan + std::to_string(counter), d);
         for (int i = 0; i < 32; ++i)
             for (int k = 0; k < 8; ++k) out.push_back((d[i] >> k) & 1);
     }
@@ -171,9 +171,9 @@ std::vector<uint8_t> message_bits(Sha sha) {
 struct RawNoise { size_t i; double arg, z; };
 template <class Sha>
 std::vector<float> encode_noise(int C, int H, int W, const std::vector<uint32_t>& key, uint32_t seed, Sha sha,
-                                std::vector<RawNoise>* dbg_raw = nullptr) {
+                                std::vector<RawNoise>* dbg_raw = nullptr, const std::string& awalan = "MageFlow:") {
     const size_t n = size_t(C) * H * W;
-    const std::vector<uint8_t> msg = message_bits(sha);
+    const std::vector<uint8_t> msg = message_bits(sha, awalan);
     Pcg64 g{SeedSeq(key)};
     std::vector<uint8_t> pad(n);
     std::vector<uint16_t> pos(n);

@@ -110,6 +110,29 @@ class _Daemon:
 
 
 class MagePipeline:
+    FAMILY = "mage-flow"
+    STEPS = 4
+    SIZES = [["1:1", 1024, 1024], ["2:1", 1024, 512], ["1:2", 512, 1024], ["3:2", 1536, 1024], ["2:3", 1024, 1536],
+             ["1:1 L", 1536, 1536], ["1:1 S", 512, 512], ["2:1 L", 2048, 1024]]
+
+    @classmethod
+    def size_problem(cls, w: int, h: int) -> str | None:
+        if w % 512 or h % 512 or not (512 <= w <= 2048 and 512 <= h <= 2048):
+            return "size: kelipatan 512 dari 512 sampai 2048 (mis. 1024x1024)"
+        return None
+
+    def start_te(self, te_dir, bin_dir) -> None:
+        """Text encoder daemon with the policy prompt baked, so that a request only processes its own tokens."""
+        self.te = _Daemon([str(bin_dir / "bihaba-transformer"), str(te_dir), "--daemon", "--max-seq", "4096"], "ready")
+        a, b = self.ids(gate_text("a")), self.ids(gate_text("b"))
+        n = 0
+        while n < min(len(a), len(b)) and a[n] == b[n]:
+            n += 1
+        r = self.te.ask({"cmd": "bake", "prompt_ids": a[:n]}, lambda j: "baked" in j)
+        if not r.get("baked"):
+            raise RuntimeError("prefix aturan gerbang gagal di-bake: %s" % r)
+        self.gate_prefix = n
+
     def __init__(self, model_dir: str, bin_dir: str | None = None):
         from tokenizers import Tokenizer
 
@@ -129,15 +152,7 @@ class MagePipeline:
         th = threading.Thread(target=lambda: box.update(
             mage=_Daemon([str(bin_dir / "bihaba-mage"), "--daemon", str(self.model_dir)], "ready")))
         th.start()
-        self.te = _Daemon([str(bin_dir / "bihaba-transformer"), str(te_dir), "--daemon", "--max-seq", "4096"], "ready")
-        a, b = self.ids(gate_text("a")), self.ids(gate_text("b"))
-        n = 0
-        while n < min(len(a), len(b)) and a[n] == b[n]:
-            n += 1
-        r = self.te.ask({"cmd": "bake", "prompt_ids": a[:n]}, lambda j: "baked" in j)
-        if not r.get("baked"):
-            raise RuntimeError("prefix aturan gerbang gagal di-bake: %s" % r)
-        self.gate_prefix = n
+        self.start_te(te_dir, bin_dir)
         th.join()
         if "mage" not in box:
             raise RuntimeError("bihaba-mage gagal start")

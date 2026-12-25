@@ -6,7 +6,7 @@ SATU perintah untuk menguji SEMUA kelas model — pengganti "test sana sini".
   python3 scripts/uji_semua.py                  # setiap build baru: bandingkan dengan acuan
 
 Yang diuji per kelas model (transformer kecil, transformer menengah, qwen35 dense, qwen35 MoE, qwen35 dense besar);
-vision, suara dan gambar (Mage-Flow) diuji dengan skrip cek masing-masing (patokan absolut).
+vision, suara dan gambar (Mage-Flow, Krea 2) diuji dengan skrip cek masing-masing (patokan absolut).
   1. tes offline                       2. bench: Prefill check & =greedy (kebenaran kernel)
   3. jawaban chat 3 giliran vs acuan    4. angka kecepatan vs acuan (turun > 5% = GAGAL)
 Hasil akhir: satu tabel + LULUS/GAGAL. Folder repo = folder tempat skrip ini berada (stabil atau eksperimen).
@@ -261,6 +261,29 @@ def main() -> int:
             ok = bool(js.get("ok")) and r.returncode == 0
             gagal += 0 if ok else 1
             baris.append(("gambar (Mage-Flow)", "-", "-", "PNG ✓" if ok else "PNG ✗", js.get("ket", "")[:60],
+                          "LULUS" if ok else "GAGAL"))
+
+    # Gambar (Krea 2 Turbo): vonis gerbang = resmi untuk semua prompt acuan, lalu teks → text encoder → 8 langkah → VAE
+    # dengan noise acuan ≥ 40 dB terhadap fp32 (scripts/krea/cek_krea_e2e.py --ringkas, ±4 menit). Dilewati tanpa model/acuan.
+    krea_model, krea_ac = HOME / "models" / "krea2", ACUAN / "krea2"
+    if not a.hanya or a.hanya in "gambar krea":
+        perlu = [krea_model / "transformer_mixed_4_8.safetensors", mage_py, krea_ac / "t32_1024" / "index.json",
+                 mage_ac / "te" / "te.json"]
+        kurang = [x for x in perlu if not x.exists()]
+        if kurang:
+            baris.append(("gambar (Krea 2)", "-", "-", "-", "dilewati: tidak ada " + kurang[0].name, "-"))
+        else:
+            print("… gambar: Krea 2, gerbang → TE → 8 langkah → VAE (±4 menit)", flush=True)
+            r = sh([str(mage_py), str(REPO / "scripts" / "krea" / "cek_krea_e2e.py"), str(krea_model), str(krea_ac),
+                    str(mage_ac), "--ringkas"])
+            (ACUAN / "log_krea.txt").write_text(r.stdout + r.stderr)
+            try:
+                js = json.loads(r.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                js = {"ok": False, "ket": "(lihat log_krea.txt)"}
+            ok = bool(js.get("ok")) and r.returncode == 0
+            gagal += 0 if ok else 1
+            baris.append(("gambar (Krea 2)", "-", "-", "PNG ✓" if ok else "PNG ✗", js.get("ket", "")[:60],
                           "LULUS" if ok else "GAGAL"))
 
     if mode == "simpan":   # gabung: menyimpan satu kelas tidak menghapus acuan kelas lain

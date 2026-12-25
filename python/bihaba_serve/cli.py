@@ -15,7 +15,7 @@ from . import __version__
 from .align import align_model_dir
 from .daemon import EngineDaemon, ModelPool, default_prefill_chunk, engine_env, find_engine_binary
 from .detector import detect_model, resolve_draft, scan_models_dir
-from .server import run_server
+from .server import port_problem, run_server
 
 
 def _repo_root() -> Path:
@@ -100,7 +100,8 @@ def main() -> None:
     p_srv.add_argument("--tts-python", default=None,
                        help="Python pekerja untuk adapter TTS ONNX (default ~/tts-env/bin/python)")
     p_srv.add_argument("--image-model", default=None,
-                       help="Folder Mage-Flow-Turbo untuk /v1/images/generations; dimuat saat dipakai pertama")
+                       help="Folder Mage-Flow-Turbo atau Krea 2 Turbo untuk /v1/images/generations; dimuat saat dipakai pertama "
+                            "(Krea 2 butuh ±26 GB di samping model chat)")
     p_srv.add_argument("--idle-unload-min", type=float, default=15.0,
                        help="Lepas model opsional (STT) setelah sekian menit tanpa permintaan (0 = tidak pernah)")
     p_srv.add_argument("--mem-budget-gb", type=float, default=0.0,
@@ -327,6 +328,9 @@ def main() -> None:
         return
 
     if args.cmd == "serve":
+        bad_port = port_problem(args.host, args.port)
+        if bad_port:
+            sys.exit(f"✗ {bad_port}")
         sys_text = Path(args.system_file).expanduser().read_text() if args.system_file else None
         if args.ckpt_dir:   # engine membaca env saat start; proses engine mewarisi lingkungan server
             os.environ["BIHABA_CKPT_DIR"] = str(Path(args.ckpt_dir).expanduser().resolve())

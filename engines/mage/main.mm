@@ -1176,6 +1176,8 @@ static int daemon_mode(Eng& e, const std::string& model) {
     return 0;
 }
 
+#include "krea_daemon.h"
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         Eng e;
@@ -1189,9 +1191,12 @@ int main(int argc, char** argv) {
             else if (std::string(argv[i]) == "--uji-dit" && i + 2 < argc) return uji_dit(e, argv[i + 1], argv[i + 2]);
             else if (std::string(argv[i]) == "--uji-vae" && i + 2 < argc) return uji_vae(e, argv[i + 1], argv[i + 2]);
             else if (std::string(argv[i]) == "--uji-gambar" && i + 3 < argc) return uji_gambar(e, argv[i + 1], argv[i + 2], argv[i + 3]);
-            else if (std::string(argv[i]) == "--daemon" && i + 1 < argc) return daemon_mode(e, argv[i + 1]);
+            else if (std::string(argv[i]) == "--daemon" && i + 1 < argc) {
+                const std::string d = argv[i + 1];                 // Krea 2 folder: one file with the mixed 4 / 8-bit DiT
+                return access((d + "/transformer_mixed_4_8.safetensors").c_str(), R_OK) == 0 ? daemon_krea(e, d) : daemon_mode(e, d);
+            }
             else if (std::string(argv[i]) == "--diag-krea-dit" && i + 2 < argc) return diag_krea_dit(e, argv[i + 1], argv[i + 2]);
-            else if (std::string(argv[i]) == "--uji-krea-gambar" && i + 3 < argc) return uji_krea_gambar(e, argv[i + 1], argv[i + 2], argv[i + 3]);
+            else if (std::string(argv[i]) == "--uji-krea-gambar" && i + 3 < argc) return uji_krea_gambar(e, argv[i + 1], argv[i + 2], argv[i + 3], i + 4 < argc ? argv[i + 4] : "");
             else if (std::string(argv[i]) == "--uji-krea-vae" && i + 2 < argc) return uji_krea_vae(e, argv[i + 1], argv[i + 2]);
             else if (std::string(argv[i]) == "--uji-krea-dit" && i + 2 < argc) return uji_krea_dit(e, argv[i + 1], argv[i + 2]);
         fprintf(stderr, "pemakaian: bihaba-mage --daemon MODEL_DIR | --uji-gemm | --uji-attn | --uji-dit MODEL_DIR ACUAN_DIR | --uji-vae MODEL_DIR ACUAN32_DIR | --uji-gambar MODEL_DIR ACUAN32_DIR BLOK32_DIR | --uji-krea-dit KREA_DIR T32_DIR\n");

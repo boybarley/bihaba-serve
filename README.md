@@ -104,6 +104,7 @@ All endpoints are served by one process (default `http://127.0.0.1:8090`). With 
 | `GET` | `/v1/models` | Available models and aliases, with `vision` flags |
 | `POST` | `/v1/audio/transcriptions` | Speech-to-text from a file (OpenAI-compatible) |
 | `POST` | `/v1/audio/speech` | Text-to-speech (WAV or PCM, optionally streamed) |
+| `POST` | `/v1/images/generations` | Text-to-image (`--image-model`, OpenAI-compatible, base64 PNG). Every prompt passes a mandatory content filter |
 | `GET` | `/v1/audio/voices` | Text-to-speech voices |
 | `WS` | `/v1/audio/live` | Live speech-to-text with partials |
 | `WS` | `/v1/audio/assistant` | Voice assistant: speech in, speech out, with barge-in |
@@ -318,7 +319,7 @@ Speech-to-text: Qwen3-ASR (`qwen3_asr`) in the transformer engine, tested with t
 
 KISI model files (`.kisi4`): the `bihaba-kisi` engine (`engines/bihaba/`, a fork of the qwen35 engine that is checked to stay identical to it) runs Qwen3.5 dense and MoE-hybrid models and Qwen4 MoE from a single KISI file, zero-copy, at the same decode speed as the `.safetensors` folder. The file carries the weights, tokenizer, chat template, RoPE scaling, EOS list and a self-test, and while the model loads the engine checks the file's structure, metadata hash, root hash and signature in the background; `kisi_cek verify` also hashes every tensor against its SHA-256. The reader (`engines/kisi/`, `kisi_cek check|verify|dump`) implements KISI 4.3 Level 2 for minors 0–3 and passes conformance kit 4 (97 vectors) on Linux and macOS. The format itself (specification, reference reader, conformance kits and example models) is published separately at [boybarley/kisi-format](https://github.com/boybarley/kisi-format) (specification 4.3.4, [doi:10.5281/zenodo.25401295](https://doi.org/10.5281/zenodo.25401295)). `make kisi` builds the engine; the server lists every `.kisi4` in the models folder as its own model. Ready-made KISI models, including Qwen3.5-35B-A3B and Qwen4-35B-A3B, are shared at [huggingface.co/kisi-community](https://huggingface.co/kisi-community); [kisi-convert](https://github.com/boybarley/kisi-convert) makes your own.
 
-Not supported yet: GGUF containers, native text-to-speech models (the macOS system voices work through `--tts-model system`), image generation.
+Not supported yet: GGUF containers, native text-to-speech models (the macOS system voices work through `--tts-model system`).
 
 ## Benchmarks (Apple M1 Max, 64 GB)
 

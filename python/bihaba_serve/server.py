@@ -65,6 +65,30 @@ def _state_file(state_dir: str | None, name: str | None) -> tuple[str | None, st
     return str(root / base), None
 
 
+def image_info(spec: str | None) -> dict | None:
+    """Untuk studio: keluarga model gambar, jumlah langkah, ukuran yang ditawarkan, dan catatan lisensinya."""
+    if not spec:
+        return None
+    from .daemon import image_class
+    c = image_class(spec)
+    return {"family": c.FAMILY, "steps": c.STEPS, "sizes": c.SIZES, "license": getattr(c, "LICENSE", None)}
+
+
+def port_problem(host: str, port: int) -> str | None:
+    """Alasan server tidak bisa membuka host:port, atau None. Diperiksa SEBELUM model dimuat (27B: belasan detik)."""
+    import errno
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)   # sama dengan HTTPServer
+        try:
+            s.bind((host, port))
+        except (OSError, OverflowError) as exc:
+            if getattr(exc, "errno", None) == errno.EADDRINUSE:
+                return (f"port {port} sudah dipakai program lain. Lihat pemakainya: lsof -nP -iTCP:{port} -sTCP:LISTEN "
+                        f"— atau pakai port lain: --port {port + 1}")
+            return f"tidak bisa membuka {host}:{port}: {exc}"
+    return None
+
+
 def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None,
                cors_origin: str | None = None, state_dir: str | None = None) -> None:
     from .metrics import Metrics, engine_processes
@@ -292,6 +316,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                     "asr_model": next(iter(getattr(pool, 'asr_catalog', {})), None),
                     "tts_model": pool.tts_name() if hasattr(pool, "tts_name") else getattr(pool, "tts_spec", None),
                     "image_model": Path(pool.image_spec).expanduser().name if getattr(pool, "image_spec", None) else None,
+                    "image": image_info(getattr(pool, "image_spec", None)),
                     "total_requests": pool.total_requests,
                     "queued": pool.gate.queued if getattr(pool, "gate", None) else 0,
                     "uptime_sec": round(time.time() - pool.started_at, 1),
@@ -499,11 +524,15 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 gen.close()
 
         def _images(self, req: dict):
-            """OpenAI /v1/images/generations di atas Mage-Flow-Turbo. Gerbang konten wajib (gagal-tertutup); prompt yang
+            """OpenAI /v1/images/generations di atas Mage-Flow-Turbo atau Krea 2 Turbo. Gerbang konten wajib (gagal-tertutup); prompt yang
             ditolak → 400 content_policy_violation tanpa alasan/kategori. Ekstensi: seed, steps. Hanya b64_json."""
             import base64
             import secrets
-            img = pool.get_image() if hasattr(pool, "get_image") else None
+            try:
+                img = pool.get_image() if hasattr(pool, "get_image") else None
+            except (MemoryError, RuntimeError, OSError) as exc:
+                self._send_json(503, {"error": {"message": f"model gambar tidak bisa dimuat: {exc}"}})
+                return
             if img is None:
                 self._send_json(400, {"error": {"message": "image generation tidak aktif (jalankan server dengan --image-model)"}})
                 return
@@ -516,12 +545,14 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
             try:
                 w, h = (int(v) for v in str(req.get("size") or "1024x1024").lower().split("x"))
                 n = int(req.get("n") or 1)
-                steps = int(req.get("steps") or 4)
+                steps = int(req.get("steps") or getattr(img, "STEPS", 4))
                 seed = int(req["seed"]) if req.get("seed") is not None else secrets.randbits(32)
             except (ValueError, TypeError):
                 return bad("size harus WxH; n, steps, seed bilangan bulat")
-            if w % 512 or h % 512 or not (512 <= w <= 2048 and 512 <= h <= 2048):
-                return bad("size: kelipatan 512 dari 512 sampai 2048 (mis. 1024x1024)")
+            from .mage import MagePipeline
+            size_err = getattr(img, "size_problem", MagePipeline.size_problem)(w, h)
+            if size_err:
+                return bad(size_err)
             if not 1 <= n <= 4 or not 1 <= steps <= 50:
                 return bad("n 1..4, steps 1..50")
             if str(req.get("response_format") or "b64_json") != "b64_json":
@@ -550,7 +581,7 @@ def run_server(pool: ModelPool, host: str, port: int, api_key: str | None = None
                 os.unlink(o)
             pool.total_requests += 1
             self._send_json(200, {"created": int(time.time()), "data": data,
-                                  "timing": {k: round(r[k], 3) for k in ("gate_s", "te_s", "dit_s", "vae_s", "total_s")}})
+                                  "timing": {k: round(r[k], 3) for k in ("load_s", "gate_s", "te_s", "dit_s", "vae_s", "total_s") if k in r}})
 
         def _do_POST(self):
             if not self._authorized():

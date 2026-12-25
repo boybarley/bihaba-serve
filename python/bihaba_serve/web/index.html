@@ -473,13 +473,14 @@ function fmtUp(s) { if (!s) return "—"; const h = Math.floor(s / 3600), m = Ma
 const I18N = {
   id: {
     "nav.chats": "Daftar percakapan", "nav.settings": "Pengaturan",
-    "img.btn": "🎨 gambar", "img.btnT": "Studio gambar (Mage-Flow-Turbo)", "img.title": "STUDIO GAMBAR", "img.prompt": "PROMPT",
+    "img.btn": "🎨 gambar", "img.btnT": "Studio gambar", "img.title": "STUDIO GAMBAR", "img.prompt": "PROMPT",
     "img.ph": "Pelabuhan Sabang saat matahari terbit, kabut tipis, foto realistis", "img.size": "UKURAN", "img.count": "JUMLAH · SEED",
     "img.dice": "Seed acak tiap kali (klik untuk mengunci seed)", "img.go": "Buat gambar", "img.busy": "Sedang membuat…",
     "img.note": "Mage-Flow-Turbo · 4 langkah · native Metal. Setiap prompt melewati filter konten wajib; gambar membawa watermark tak terlihat.",
     "img.empty": "Tulis prompt, pilih ukuran, lalu buat.", "img.load": "memuat model gambar (sekali)…", "img.dev": "mengembangkan {n} gambar · {s} s",
     "img.blocked": "Ditolak oleh filter konten.", "img.err": "Gagal: {e}", "img.dl": "⇩ PNG", "img.reuse": "↺ seed", "img.needPrompt": "Prompt masih kosong",
-    "img.gate": "gerbang", "img.total": "total",
+    "img.gate": "gerbang", "img.total": "total", "img.step": "langkah {i} dari {of} · {s} s", "img.gateRun": "memeriksa prompt…",
+    "img.noteK": "Krea 2 Turbo · 8 langkah · native Metal, sekitar 3 menit per gambar. Setiap prompt melewati filter konten wajib; gambar membawa watermark tak terlihat. Krea 2 is licensed under the Krea 2 Community License Agreement (krea.ai/krea-2-licensing).",
     "st.connecting": "menghubungkan…", "st.ok": "terhubung", "st.busy": "menghasilkan…", "st.down": "server tidak terjangkau",
     "st.loading": "memuat {m}…", "st.bake": "bake…", "st.listen": "asisten mendengarkan…", "st.answer": "asisten menjawab…", "st.queued": "menunggu giliran engine (#{n})…", "err.retry": "{e} — coba lagi dalam {s} s",
     "chat.newBtn": "＋ Percakapan baru", "chat.new": "Percakapan baru", "chat.del": "Hapus", "chat.delA": "Hapus percakapan",
@@ -562,13 +563,14 @@ const I18N = {
   },
   en: {
     "nav.chats": "Conversations", "nav.settings": "Settings",
-    "img.btn": "🎨 image", "img.btnT": "Image studio (Mage-Flow-Turbo)", "img.title": "IMAGE STUDIO", "img.prompt": "PROMPT",
+    "img.btn": "🎨 image", "img.btnT": "Image studio", "img.title": "IMAGE STUDIO", "img.prompt": "PROMPT",
     "img.ph": "Sabang harbour at sunrise, light mist, realistic photo", "img.size": "SIZE", "img.count": "COUNT · SEED",
     "img.dice": "Random seed every time (click to lock the seed)", "img.go": "Generate", "img.busy": "Generating…",
     "img.note": "Mage-Flow-Turbo · 4 steps · native Metal. Every prompt passes the mandatory content filter; images carry an invisible watermark.",
     "img.empty": "Write a prompt, pick a size, generate.", "img.load": "loading the image model (once)…", "img.dev": "developing {n} image(s) · {s} s",
     "img.blocked": "Rejected by the content filter.", "img.err": "Failed: {e}", "img.dl": "⇩ PNG", "img.reuse": "↺ seed", "img.needPrompt": "The prompt is empty",
-    "img.gate": "gate", "img.total": "total",
+    "img.gate": "gate", "img.total": "total", "img.step": "step {i} of {of} · {s} s", "img.gateRun": "checking the prompt…",
+    "img.noteK": "Krea 2 Turbo · 8 steps · native Metal, about 3 minutes per image. Every prompt passes the mandatory content filter; images carry an invisible watermark. Krea 2 is licensed under the Krea 2 Community License Agreement (krea.ai/krea-2-licensing).",
     "st.connecting": "connecting…", "st.ok": "connected", "st.busy": "generating…", "st.down": "server unreachable",
     "st.loading": "loading {m}…", "st.bake": "baking…", "st.listen": "assistant listening…", "st.answer": "assistant answering…", "st.queued": "waiting for the engine (#{n})…", "err.retry": "{e} — retry in {s} s",
     "chat.newBtn": "＋ New chat", "chat.new": "New chat", "chat.del": "Delete", "chat.delA": "Delete conversation",
@@ -1710,7 +1712,15 @@ $("langBtn").onclick = () => {
 const ST = { sizes: [["1:1", 1024, 1024], ["2:1", 1024, 512], ["1:2", 512, 1024], ["3:2", 1536, 1024], ["2:3", 1024, 1536],
                      ["1:1 L", 1536, 1536], ["1:1 S", 512, 512], ["2:1 L", 2048, 1024]],
              size: store.get("st.size", 0), n: store.get("st.n", 1), lockSeed: store.get("st.lock", false),
-             secPerMpx: store.get("st.spm", 10.5), loaded: false, gal: [], busy: false };
+             secPerMpx: store.get("st.spm", 10.5), fam: "mage-flow", load: 14, loaded: false, gal: [], busy: false };
+// Server menentukan model gambarnya: ukuran, catatan, dan perkiraan waktu mengikuti keluarga itu.
+function stFamily() {
+  const im = health && health.image; if (!im || im.family === ST.fam) return;
+  ST.fam = im.family; ST.sizes = im.sizes; ST.size = 0;
+  const krea = im.family === "krea2";
+  ST.load = krea ? 24 : 14; ST.secPerMpx = store.get("st.spm." + im.family, krea ? 157 : 10.5);
+  if (krea) { const n = document.querySelector("#imgDlg .st-note"); n.dataset.i18n = "img.noteK"; n.textContent = t("img.noteK"); }
+}
 function stRender() {
   $("stAr").innerHTML = ""; ST.sizes.forEach(([lab, w, h], i) => {
     const b = document.createElement("button"); b.className = i === ST.size ? "on" : "";
@@ -1736,7 +1746,7 @@ function stShow(items, w, h) {
     const img = new Image(); img.src = it.url; img.alt = it.prompt; f.appendChild(img);
     const act = document.createElement("div"); act.className = "act";
     const dl = document.createElement("button"); dl.textContent = t("img.dl");
-    dl.onclick = () => { const a = document.createElement("a"); a.href = it.url; a.download = `bihaba-mage-${it.seed}.png`; a.click(); };
+    dl.onclick = () => { const a = document.createElement("a"); a.href = it.url; a.download = `bihaba-${ST.fam === "krea2" ? "krea2" : "mage"}-${it.seed}.png`; a.click(); };
     const re = document.createElement("button"); re.textContent = t("img.reuse");
     re.onclick = () => { ST.lockSeed = true; store.set("st.lock", true); $("stSeed").value = String(it.seed); $("stPrompt").value = it.prompt; stRender(); };
     act.append(dl, re); f.appendChild(act);
@@ -1760,12 +1770,25 @@ async function stGo() {
   const m = $("stMain"); m.innerHTML = ""; m.classList.remove("multi");
   const f = stFrame(w, h, "dev"); f.style.height = "100%"; f.style.width = "auto";
   f.innerHTML = `<div class="st-prog"><span></span><div class="bar"><b></b></div></div>`; m.appendChild(f);
-  const est = (ST.loaded ? 0 : 14) + 0.8 + ST.secPerMpx * (w * h / 1048576) * n, t0 = performance.now();
+  const est = (ST.loaded ? 0 : ST.load) + 0.8 + ST.secPerMpx * (w * h / 1048576) * n, t0 = performance.now();
+  let prog = null;                                // langkah nyata dari server (Krea 2), bila ada
   const tick = setInterval(() => {
     const s = (performance.now() - t0) / 1000;
-    f.querySelector("span").textContent = !ST.loaded && s < 14 ? t("img.load") : t("img.dev", { n, s: s.toFixed(1) });
-    f.querySelector("b").style.width = Math.min(96, 100 * s / est) + "%";
+    if (prog && prog.phase === "draw") {
+      const k = (prog.image - 1) * prog.of + prog.step, all = prog.n * prog.of;
+      f.querySelector("span").textContent = t("img.step", { i: k, of: all, s: s.toFixed(0) });
+      f.querySelector("b").style.width = Math.min(98, 100 * k / all) + "%";
+      return;
+    }
+    f.querySelector("span").textContent = prog && prog.phase === "gate" ? t("img.gateRun") : (prog && prog.phase === "load") || (!prog && !ST.loaded && s < ST.load) ? t("img.load") : t("img.dev", { n, s: s.toFixed(1) });
+    if (!prog) f.querySelector("b").style.width = Math.min(96, 100 * s / est) + "%";
   }, 200);
+  const poll = ST.fam !== "krea2" ? 0 : setInterval(async () => {
+    try {
+      const j = await (await fetch(conn().base + "/v1/services", { headers: headers(false) })).json();
+      prog = ((j.data || []).find((x) => x.slot === "image") || {}).progress || prog;
+    } catch { /* server sibuk: tampilan lama dipertahankan */ }
+  }, 1500);
   try {
     const { base } = conn();
     const r = await fetch(base + "/v1/images/generations", { method: "POST", headers: headers(true),
@@ -1779,7 +1802,7 @@ async function stGo() {
     if (!r.ok) throw new Error(j?.error?.message || `HTTP ${r.status}`);
     const items = j.data.map((d) => ({ url: "data:image/png;base64," + d.b64_json, seed: d.seed, prompt }));
     const tm = j.timing || {};
-    if (tm.dit_s) { ST.secPerMpx = (tm.dit_s + tm.vae_s) / n / (w * h / 1048576); store.set("st.spm", ST.secPerMpx); }
+    if (tm.dit_s) { ST.secPerMpx = (tm.dit_s + tm.vae_s) / n / (w * h / 1048576); store.set(ST.fam === "mage-flow" ? "st.spm" : "st.spm." + ST.fam, ST.secPerMpx); }
     ST.gal.push({ items, w, h }); if (ST.gal.length > 24) ST.gal.shift();
     stShow(items, w, h); stGallery();
     const sp = (k, v, c) => `<span class="${c || ""}">${k} <b>${Number(v || 0).toFixed(2)} s</b></span>`;
@@ -1787,10 +1810,10 @@ async function stGo() {
   } catch (e) {
     m.innerHTML = ""; const d = document.createElement("div"); d.className = "st-empty"; d.textContent = t("img.err", { e: e.message }); m.appendChild(d);
   } finally {
-    clearInterval(tick); ST.busy = false; $("stGo").disabled = false; $("stGo").firstChild.textContent = t("img.go"); refreshHealth();
+    clearInterval(tick); clearInterval(poll); ST.busy = false; $("stGo").disabled = false; $("stGo").firstChild.textContent = t("img.go"); refreshHealth();
   }
 }
-$("imgBtn").onclick = () => { stRender(); $("imgDlg").showModal(); $("stPrompt").focus(); };
+$("imgBtn").onclick = () => { stFamily(); stRender(); $("imgDlg").showModal(); $("stPrompt").focus(); };
 $("stClose").onclick = () => $("imgDlg").close();
 $("stGo").onclick = stGo;
 $("stDice").onclick = () => { ST.lockSeed = !ST.lockSeed; store.set("st.lock", ST.lockSeed); stRender(); };

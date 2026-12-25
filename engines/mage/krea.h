@@ -396,15 +396,31 @@ static std::vector<float> krea_latent(const float* x, int h, int w) {
     return z;
 }
 
-// --uji-krea-gambar MODEL_DIR T32_DIR OUT_Z: all 8 Turbo steps from the truth's noise and text states, our own schedule
+// The sampler: fp32 Euler over the schedule ts, x in place. on_v(i, velocity, seconds) after every step. Used by the test
+// below and by the daemon, so the measured path is the served path.
+static void krea_denoise(Eng& e, const KDit& M, KKerja& K, std::vector<float>& x, const std::vector<float>& ts,
+                         const std::function<void(int, const float*, double)>& on_v) {
+    for (size_t i = 0; i + 1 < ts.size(); ++i) {
+        memcpy(K.x.contents, x.data(), x.size() * 4);
+        const auto t0 = std::chrono::steady_clock::now();
+        krea_maju(e, M, K, ts[i]);
+        const float* v = (const float*)K.vout.contents;
+        if (on_v) on_v(int(i), v, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        const float d = ts[i + 1] - ts[i];
+        for (size_t j = 0; j < x.size(); ++j) x[j] += d * v[j];
+    }
+}
+
+// --uji-krea-gambar MODEL_DIR T32_DIR OUT_Z [HID]: all 8 Turbo steps from the truth's noise and text states, our own schedule
 // and an fp32 Euler step. Thresholds (set before measuring): schedule equal (1e-6), velocity cosine of every step
 // >= 0.999 and >= the official bf16 pipeline, latent cosine >= 0.9999, 8 steps <= 160 s (official 300 s).
 // OPEN EXCEPTION (2026-12-25): the latent reaches 0.9998206, not 0.9999. The attention is already at fp32 level; what is
 // left comes from the fp16 GEMM operands and grows over the last steps. A = hi + lo removes it but doubles the GEMM time.
 // The image is 40.37 dB from the truth (threshold 40, official bf16 23.95). The target stays 0.9999 and is printed as not
 // reached; below 0.9997 the test fails (regression guard).
+// HID: text states from our own text encoder (scripts/krea/cek_krea_e2e.py) instead of the truth's; same thresholds.
 // OUT_Z (f32 [16][128][128]) is decoded and compared by scripts/krea/cek_krea_gambar.py.
-static int uji_krea_gambar(Eng& e, const std::string& model, const std::string& acuan, const std::string& outz) {
+static int uji_krea_gambar(Eng& e, const std::string& model, const std::string& acuan, const std::string& outz, const std::string& hidp = "") {
     Acuan A;
     if (!A.buka(acuan)) die("index.json tidak ada di " + acuan);
     KDit M;
@@ -413,8 +429,13 @@ static int uji_krea_gambar(Eng& e, const std::string& model, const std::string& 
     const int T = sh[0], Li = sx[0], hw = int(std::lround(std::sqrt(double(Li))));
     if (hw * hw != Li) die("acuan harus persegi");
     KKerja K = siapkan_krea(e, M, T, hw, hw);
-    const std::vector<float> hid = A.baca("hiddens"), tref = A.baca("ts");
-    std::vector<float> x = A.baca("x_0");
+    std::vector<float> hid = A.baca("hiddens"), x = A.baca("x_0");
+    const std::vector<float> tref = A.baca("ts");
+    if (!hidp.empty()) {
+        FILE* hf = fopen(hidp.c_str(), "rb");
+        if (!hf || fread(hid.data(), 4, hid.size(), hf) != hid.size() || fgetc(hf) != EOF) die("ukuran HID tidak sama dengan acuan: " + hidp);
+        fclose(hf);
+    }
     memcpy(K.hid.contents, hid.data(), hid.size() * 4);
     const std::vector<float> ts = krea_ts(8);
     bool ok = tref.size() == ts.size();
@@ -422,22 +443,15 @@ static int uji_krea_gambar(Eng& e, const std::string& model, const std::string& 
     printf("== Krea 2 Turbo 8 langkah, %d token gambar + %d token teks; jadwal t %s\n", Li, T, ok ? "sama" : "BEDA");
     const double resmi[8] = {0.999533, 0.998697, 0.997268, 0.996002, 0.992742, 0.991432, 0.990105, 0.987019};
     double total = 0;
-    for (int i = 0; i < 8; ++i) {
-        memcpy(K.x.contents, x.data(), x.size() * 4);
-        const auto t0 = std::chrono::steady_clock::now();
-        krea_maju(e, M, K, ts[i]);
-        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    krea_denoise(e, M, K, x, ts, [&](int i, const float* v, double dt) {
         total += dt;
-        const float* v = (const float*)K.vout.contents;
         const std::vector<float> rv = A.baca("v_" + std::to_string(i));
         const double c = kosinus(v, rv.data(), rv.size());
         printf("  langkah %d: kosinus velocity %.7f (bf16 resmi %.6f)  %.2f s %s\n", i, c, resmi[i], dt,
                c >= 0.999 && c >= resmi[i] ? "" : "<");
         fflush(stdout);
         ok &= c >= 0.999 && c >= resmi[i];
-        const float d = ts[i + 1] - ts[i];
-        for (size_t j = 0; j < x.size(); ++j) x[j] += d * v[j];
-    }
+    });
     const std::vector<float> z = krea_latent(x.data(), hw, hw), rz = A.baca("z");
     if (rz.size() != z.size()) die("bentuk z acuan");
     const double cz = kosinus(z.data(), rz.data(), z.size());

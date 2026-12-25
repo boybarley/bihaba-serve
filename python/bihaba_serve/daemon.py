@@ -1107,6 +1107,13 @@ class _Preempt:
         return self.pool.active is self.d
 
 
+def image_class(spec: str):
+    """Kelas pipeline untuk folder --image-model."""
+    from .krea import KreaPipeline, is_krea
+    from .mage import MagePipeline
+    return KreaPipeline if is_krea(spec) else MagePipeline
+
+
 class ModelPool:
     """Manages active EngineDaemon + supports instant hot-swap when --models-dir is enabled.
 
@@ -1271,7 +1278,8 @@ class ModelPool:
             return self.tts
 
     def get_image(self):
-        """MagePipeline untuk --image-model (Mage-Flow-Turbo); dibuat saat dipakai pertama. None bila tidak dikonfigurasi."""
+        """Pipeline untuk --image-model (Mage-Flow-Turbo atau Krea 2 Turbo); dibuat saat dipakai pertama. None bila tidak
+        dikonfigurasi. MemoryError bila model gambar tidak muat di samping model chat (Krea 2: ±26 GB)."""
         spec = getattr(self, "image_spec", None)
         if not spec:
             return None
@@ -1279,9 +1287,14 @@ class ModelPool:
             self.image_lock = threading.Lock()
         with self.image_lock:
             if getattr(self, "image", None) is None:
-                from .mage import MagePipeline
+                cls = image_class(spec)
+                need, used = getattr(cls, "MEM_BYTES", 0), model_bytes(self.active.info if self.active else None)
+                if need and self.mem_budget and used + need > self.mem_budget:
+                    raise MemoryError(f"memori tidak cukup untuk model gambar: chat {used / 2**30:.1f} GB + gambar "
+                                      f"{need / 2**30:.1f} GB > anggaran {self.mem_budget / 2**30:.1f} GB "
+                                      "(--mem-budget-gb, atau pakai model chat yang lebih kecil)")
                 print(f"▸ Memuat image generation {spec} ...", flush=True)
-                self.image = MagePipeline(spec)
+                self.image = cls(spec)
                 print(f"▸ Image generation siap dalam {self.image.load_s:.1f} s", flush=True)
             self.image.last_used = time.time()
             return self.image
@@ -1346,6 +1359,7 @@ class ModelPool:
             im = getattr(self, "image", None)
             out.append({"slot": "image", "loaded": im is not None, "model": Path(self.image_spec).expanduser().name,
                         "optional": True, "idle_s": round(time.time() - im.last_used, 1) if im else None,
+                        "progress": getattr(im, "progress", None) if im else None,
                         "idle_unload_s": self.idle_unload_s or None})
         return out
 
