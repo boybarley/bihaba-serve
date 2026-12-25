@@ -14,6 +14,7 @@ Krea 2 is licensed under the Krea 2 Community License Agreement: https://krea.ai
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import tempfile
 import threading
@@ -44,6 +45,7 @@ class KreaPipeline(MagePipeline):
     MEM_BYTES = 26 * 2 ** 30                       # fp16 DiT 22.7 GiB + working buffers + VAE
     GATE_BYTES = 8 * 2 ** 30                       # gate engine while it runs (estimate): weights, KV, buffers
     mem_room: int | None = None                    # memory budget minus the chat model, set by the server; None = no limit
+    hush = None                                    # context manager from the server: the chat engine rests inside it
 
     def __init__(self, model_dir: str, bin_dir: str | None = None):
         from tokenizers import Tokenizer
@@ -103,19 +105,23 @@ class KreaPipeline(MagePipeline):
     def generate(self, prompt, out, seed=42, width=1024, height=1024, steps=8):
         return self.generate_n(prompt, [out], [seed], width, height, steps)
 
+    def _tight(self) -> bool:
+        """The chat model, the DiT and the gate do not fit together."""
+        return self.mem_room is not None and self.mem_room < self.MEM_BYTES + self.GATE_BYTES
+
     def generate_n(self, prompt: str, outs: list[str], seeds: list[int], width: int = 1024, height: int = 1024,
                    steps: int = 8) -> dict:
         outs = [os.path.abspath(os.path.expanduser(o)) for o in outs]
         bad = self.size_problem(width, height)
         if bad:
             raise ValueError(bad)
-        with self.lock:
+        with self.lock, (self.hush() if self.hush and self._tight() else contextlib.nullcontext()):
             try:
                 self.last_used = time.time()
                 t0 = time.perf_counter()
                 self.progress = {"phase": "gate"}
                 if not self._alive("te"):
-                    if self._alive("mage") and self.mem_room is not None and self.mem_room < self.MEM_BYTES + self.GATE_BYTES:
+                    if self._alive("mage") and self._tight():
                         self._stop("mage")       # chat + DiT + gate do not fit: the DiT is loaded again after the verdict
                     try:
                         self.start_te(self.te_dir, self.bin_dir)

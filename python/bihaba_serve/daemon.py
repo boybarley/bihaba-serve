@@ -254,6 +254,48 @@ def engine_env(bin_path: Path) -> dict:
     return env
 
 
+class _EngineLock:
+    """Kunci engine chat yang bisa beristirahat: selama rest, proses engine dihentikan sementara (SIGSTOP) setiap kali kunci
+    bebas, dan dilanjutkan (SIGCONT) begitu ada yang memakainya. Engine yang berhenti tidak memperpanjang residency GPU-nya,
+    jadi bobotnya boleh dilepas macOS untuk model gambar; prosesnya, KV, dan sesi tetap utuh."""
+
+    def __init__(self, send):
+        self._l, self._g = threading.Lock(), threading.Lock()
+        self._send, self.resting = send, False
+
+    def acquire(self, *a, **k) -> bool:
+        ok = self._l.acquire(*a, **k)
+        if ok:
+            with self._g:
+                if self.resting:
+                    self._send(signal.SIGCONT)
+        return ok
+
+    def release(self) -> None:
+        with self._g:
+            if self.resting:
+                self._send(signal.SIGSTOP)
+        self._l.release()
+
+    def locked(self) -> bool:
+        return self._l.locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+    def rest(self, on: bool) -> None:
+        with self._g:
+            was, self.resting = self.resting, on
+            if was and not on:
+                self._send(signal.SIGCONT)
+        if on and self._l.acquire(False):          # sedang dipakai → berhenti saat pemakainya selesai
+            self.release()
+
+
 class EngineDaemon:
     def __init__(
         self,
@@ -283,7 +325,7 @@ class EngineDaemon:
         # urutan temperature: request → --temp (bila disetel) → default model → 0.6 (perilaku lama `serve`)
         self.default_temp = float(default_temp) if default_temp is not None else float(self.gen_defaults.get("temperature", 0.6))
         self.default_rep_pen = rep_penalty
-        self.lock = threading.Lock()
+        self.lock = _EngineLock(self._signal)
 
         bin_path = find_engine_binary(model_info.engine, repo_root)
         cmd = [
@@ -337,6 +379,18 @@ class EngineDaemon:
         self._sess_file = self._sess_disk_path()
         self._sess_disk_load()
 
+    def _signal(self, sig) -> None:
+        p = getattr(self, "proc", None)
+        if p is not None and p.poll() is None:
+            try:
+                os.kill(p.pid, sig)
+            except OSError:
+                pass
+
+    def rest(self, on: bool) -> None:
+        """Istirahatkan engine selama model gambar bekerja; permintaan chat yang datang tetap membangunkannya."""
+        self.lock.rest(on)
+
     def _cancel(self) -> None:
         """Hentikan generasi engine sekarang (stop sequence cocok / klien putus), bukan menunggu max_tokens."""
         if self.can_cancel and self.proc.poll() is None:
@@ -356,6 +410,8 @@ class EngineDaemon:
         self._sess = None
         self._sess_lru().clear()
         if self.proc and self.proc.poll() is None:
+            if isinstance(getattr(self, "lock", None), _EngineLock):
+                self.rest(False)                   # proses yang berhenti tidak menerima SIGTERM
             try:
                 self.proc.stdin.close()
                 self.proc.terminate()
@@ -1300,7 +1356,22 @@ class ModelPool:
             if getattr(self.image, "MEM_BYTES", 0):                  # Krea 2: sisa anggaran di samping model chat yang aktif
                 self.image.mem_room = (self.mem_budget - model_bytes(self.active.info if self.active else None)
                                        if self.mem_budget else None)
+                self.image.hush = self._chat_rests
             return self.image
+
+    @contextmanager
+    def _chat_rests(self):
+        """Engine chat beristirahat selama blok ini (BIHABA_IMAGE_REST=0 → tidak, sebagai pembanding)."""
+        d = self.active if os.environ.get("BIHABA_IMAGE_REST", "1") != "0" else None
+        if not hasattr(d, "rest"):
+            d = None
+        if d is not None:
+            d.rest(True)
+        try:
+            yield
+        finally:
+            if d is not None:
+                d.rest(False)
 
     def unload_image(self) -> bool:
         lock = getattr(self, "image_lock", None)

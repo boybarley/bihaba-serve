@@ -225,8 +225,11 @@ static void krea_maju(Eng& e, const KDit& M, KKerja& K, float t,
     id<MTLCommandBuffer> cb = [e.q commandBuffer];
     Enc E{e, [cb computeCommandEncoder]};
     KEnc G{e, E, K};
+    auto cek = [&]() {                                              // out of memory / timeout must not become a picture
+        if (cb.error) die(std::string("GPU gagal di DiT Krea: ") + [[cb.error localizedDescription] UTF8String]);
+    };
     auto putus = [&]() {
-        [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted]; cek();
         cb = [e.q commandBuffer]; E.c = [cb computeCommandEncoder];
     };
     // time: tmlp (Linear 256 -> D, GELU tanh, Linear) = t_vec; tproj (GELU tanh, Linear D -> 6D) = shared modulation
@@ -325,7 +328,7 @@ static void krea_maju(Eng& e, const KDit& M, KKerja& K, float t,
     // last layer on the image rows
     G.rows(K.hres, size_t(T) * d4, K.lmod, 0, K.lmod, d4, K.a16, K.rs, Li, D, 8);
     G.gemm(K.a16, 0, K.rs, 0, M.last, K.vout, 0, Li);
-    [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    [E.c endEncoding]; [cb commit]; [cb waitUntilCompleted]; cek();
 }
 
 // --uji-krea-dit MODEL_DIR T32_DIR: one Krea 2 forward at step 0 of the 1024x1024 fp32 truth (dump_krea32.py: same

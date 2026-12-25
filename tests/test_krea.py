@@ -154,6 +154,23 @@ class TestKrea(unittest.TestCase):
             for h in harap:
                 self.assertIn(h, str(e.exception))
 
+    def test_chat_rests_only_when_tight(self):
+        import contextlib
+
+        @contextlib.contextmanager
+        def hush():
+            LOG.append("chat tidur")
+            yield
+            LOG.append("chat bangun")
+        for room, tidur in ((None, 0), (40 * 2 ** 30, 0), (29 * 2 ** 30, 1)):
+            LOG.clear()
+            p = pipa(self.tmp.name)
+            p.hush, p.mem_room = hush, room
+            p.generate("a", self.out, width=512, height=512)
+            self.assertEqual(LOG.count("chat tidur"), tidur, room)
+            if tidur:
+                self.assertEqual((LOG[0], LOG[-1]), ("chat tidur", "chat bangun"))   # gerbang dan gambar di dalamnya
+
     def test_failed_engine_not_reused(self):
         p = pipa(self.tmp.name)
         with mock.patch.object(_Fake, "ask", side_effect=RuntimeError("engine berhenti")):
@@ -176,6 +193,75 @@ class TestKrea(unittest.TestCase):
         with self.assertRaises(MemoryError):
             pool.get_image()
         json.dumps(image_info(str(d)))
+
+
+class TestChatRests(unittest.TestCase):
+    """Kunci engine chat: proses sungguhan berhenti selama istirahat, bangun saat dipakai, tidur lagi sesudahnya."""
+
+    def setUp(self):
+        import subprocess
+        from bihaba_serve.daemon import EngineDaemon, _EngineLock
+        self.d = object.__new__(EngineDaemon)
+        self.d.proc = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.d.lock = _EngineLock(self.d._signal)
+        self.addCleanup(self.bersih)
+
+    def bersih(self):
+        self.d.lock.rest(False)
+        self.d.proc.kill()
+        self.d.proc.wait()
+        self.d.proc.stdin.close()
+        self.d.proc.stdout.close()
+
+    def berhenti(self):
+        import subprocess
+        import time
+        time.sleep(0.05)
+        return subprocess.run(["ps", "-o", "stat=", "-p", str(self.d.proc.pid)], capture_output=True, text=True).stdout.strip()[:1] == "T"
+
+    def tanya(self):
+        with self.d.lock:
+            self.d.proc.stdin.write("halo\n")
+            self.d.proc.stdin.flush()
+            return self.d.proc.stdout.readline()
+
+    def test_rest_wake_rest(self):
+        self.assertFalse(self.berhenti())
+        self.d.rest(True)
+        self.assertTrue(self.berhenti())
+        self.assertEqual(self.tanya(), "halo\n")
+        self.assertTrue(self.berhenti())
+        self.d.rest(False)
+        self.assertFalse(self.berhenti())
+        self.assertEqual(self.tanya(), "halo\n")
+        self.assertFalse(self.berhenti())
+
+    def test_busy_engine_is_not_stopped(self):
+        with self.d.lock:
+            self.d.rest(True)
+            self.assertFalse(self.berhenti())
+        self.assertTrue(self.berhenti())
+
+    def test_resting_engine_closes_cleanly(self):
+        import collections
+        self.d._sess, self.d._sessions = None, collections.OrderedDict()
+        self.d.rest(True)
+        self.d.close()
+        self.assertIsNotNone(self.d.proc.poll())
+        self.assertNotEqual(self.d.proc.returncode, -9)      # berhenti baik-baik, bukan dibunuh
+
+    def test_pool_switch(self):
+        from bihaba_serve.daemon import ModelPool
+        pool = object.__new__(ModelPool)
+        pool.active = self.d
+        with pool._chat_rests():
+            self.assertTrue(self.berhenti())
+        self.assertFalse(self.berhenti())
+        with mock.patch.dict(os.environ, {"BIHABA_IMAGE_REST": "0"}), pool._chat_rests():
+            self.assertFalse(self.berhenti())
+        with self.assertRaises(ValueError), pool._chat_rests():
+            raise ValueError
+        self.assertFalse(self.berhenti())
 
 
 if __name__ == "__main__":
