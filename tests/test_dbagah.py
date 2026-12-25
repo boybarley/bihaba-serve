@@ -56,6 +56,18 @@ class TestDbagah(unittest.TestCase):
         self.assertGreater(r["kode"], 1.2, out)
         self.assertGreater(r["json"], 1.8, out)
 
+    def test_near_tie_exception_is_narrow(self):
+        """Pengecualian nyaris seri hanya berlaku tepat di titik beda pertama, dengan dua token itu juga."""
+        sys.path.insert(0, str(ROOT / "scripts/dbagah"))
+        from cek_dbagah_server import cocok_seri
+        kata = {1: "kayu", 2: " jati", 3: ",", 4: " dan", 5: " duduk", 6: " tua"}
+        dec = lambda ids: "".join(kata[i] for i in ids)   # noqa: E731
+        out = "tok x 1 2 3 5\nseri x 2 3 4 0.0000\nseri x 3 5 6 0.4000\n"
+        self.assertEqual(cocok_seri(out, dec, "kayu jati, duduk", "kayu jati dan tua"), 0.0)
+        self.assertEqual(cocok_seri(out, dec, "kayu jati dan tua", "kayu jati, duduk"), 0.0)
+        self.assertEqual(cocok_seri(out, dec, "kayu jati, duduk", "kayu jati, tua"), 0.4)
+        self.assertIsNone(cocok_seri(out, dec, "kayu jati, duduk", "kayu dan"))
+
     def test_off_without_draft(self):
         """Tanpa --draft / BIHABA_DRAFT tidak ada penyadapan residual; kernel draf tidak masuk berkas kernel qwen35."""
         m = (ROOT / "engines/qwen35/main.mm").read_text()
