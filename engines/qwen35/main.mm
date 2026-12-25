@@ -3744,12 +3744,14 @@ struct Qwen35Engine {
     // Ekor prompt pendek (dense): GEMM prefill bekerja per petak 64 baris (setengah petak kosong bisa dilewati), jadi 26
     // token di 27B dibayar seperti 32 dan termasuk dekuantisasi satu petak penuh: 590 ms. Kernel VB8 (verifikasi DBagah)
     // membaca 8 token dalam 109 ms. pf_ekor(n) = berapa token terakhir dari potongan n token yang dibaca lewat langkah
-    // <= 8 baris. Biaya dalam satuan satu langkah VB8, dari data 9B (CHANGELOG, prefill pendek) dan 27B (uji server
-    // 25-12-2026): GEMM 32 / 64 / 96 / 128 token = 5.0 / 7.5 / 12 / 14.5. BIHABA_PF_EKOR=0 mematikan.
+    // <= 8 baris. Biaya dalam satuan satu langkah VB8 (107 ms di 27B), terukur dengan --uji-ekor 25-12-2026:
+    // GEMM 32 / 64 / 96 / 128 token = 584 / 864 / 1265 / 1445 ms. Di atas 128 token hanya sisa <= 16 yang dipisah.
+    // BIHABA_PF_EKOR=0 mematikan.
     bool pf_ekor_on = true;
     int pf_ekor(int n) const {
         if (!pf_ekor_on || !vb8 || is_moe || q4 || vis.active || n <= 8 || n >= 512) return 0;
-        auto G = [](int m) { const int r = m % 64; return m == 0 ? 0.0 : 0.5 + 7.0 * (m / 64) + (r == 0 ? 0.0 : r <= 32 ? 4.5 : 7.0); };
+        if (n > 128) return n % 64 <= 16 ? n % 64 : 0;
+        auto G = [](int m) { static const double g[5] = {0.0, 5.45, 8.05, 11.8, 13.5}; return g[(m + 31) / 32]; };
         auto V = [](int m) { static const double c[8] = {0.0, 0.48, 0.74, 0.98, 0.98, 0.99, 0.99, 1.0}; return double(m / 8) + c[m % 8]; };
         int ekor = 0;
         double best = 0.97 * G(n);                                 // hanya bila untungnya jelas

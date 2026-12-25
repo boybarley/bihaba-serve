@@ -175,7 +175,7 @@ static int uji_ekor(Qwen35Engine& eng, int ulang) {
     baca(64, 0, false); baca(40, 0, true);                           // pemanasan
     printf("== prefill pendek, terbaik dari %d\n%5s %9s %9s %7s %6s | %s\n", ulang, "token", "lama ms", "ekor ms", "rasio", "ekor", "token pertama");
     double jml = 0.0, buruk = 0.0; int nj = 0; bool sama = true;
-    for (int n : {4, 9, 12, 16, 20, 26, 32, 40, 48, 56, 60, 64, 72, 80, 88, 96, 104, 112, 120, 128, 200, 300}) {
+    for (int n : {4, 9, 12, 16, 20, 26, 32, 40, 48, 56, 58, 60, 64, 72, 80, 88, 96, 100, 104, 112, 120, 128, 140, 200, 264, 300}) {
         double a = 1e18, b = 1e18; std::string ket = "sama";
         for (int u = 0; u < ulang; ++u) {
             const Hasil x = baca(n, 37 * u, false), y = baca(n, 37 * u, true);
