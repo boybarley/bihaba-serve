@@ -88,6 +88,66 @@ static int uji_dbagah(Qwen35Engine& eng, const char* path, int n, const double c
     return ok ? 0 : 1;
 }
 
+// Apakah verifikasi beberapa token sekaligus memilih token yang sama dengan langkah satu token? Tidak memakai draft model:
+// jawaban greedy M = 1 diputar ulang dalam blok 2, 3, 4 dan 8 (draf sempurna), lalu tiap argmax dibandingkan.
+//   "tok nama id..."                       jawaban greedy M = 1
+//   "seri nama i a b selisih"              posisi yang dua token teratasnya berjarak <= 0.5 logit
+//   "balik nama jalur i a b selisih"       posisi yang argmax-nya berbeda; selisih = keunggulan a atas b pada M = 1
+// Jalur "8lama" = blok 8 dengan kernel sebelum DBagah (BIHABA_VB8=0).
+static int titik_seri(Qwen35Engine& eng, const char* path, int n) {
+    const auto ps = db_prompts(path, eng.vocab);
+    if (ps.empty()) return 1;
+    const RepRowsParams rp{};
+    for (const auto& p : ps) {
+        if (int(p.ids.size()) + n + 9 > eng.max_seq) { fprintf(stderr, "✗ prompt %s terlalu panjang\n", p.name.c_str()); return 1; }
+        std::vector<int32_t> t, ti;                       // t[i+1] = argmax sesudah t[i]; ti/tv: top-64 langkah itu
+        std::vector<float> tv;
+        int pos0 = 0, re = 0;
+        eng.reset_states(); eng.ram_snap = StateSnapshot{};
+        t.push_back(eng.prefill_incremental(p.ids, 0, pos0, re));
+        for (int i = 0; i < n && !eng.is_eos(t.back()); ++i) {
+            int32_t o = 0, k[64]; float v[64];
+            eng.run_step_m(&t[size_t(i)], 1, pos0 + i, &o, true, rp, nullptr, true, k, v);
+            t.push_back(o);
+            ti.insert(ti.end(), k, k + 64); tv.insert(tv.end(), v, v + 64);
+        }
+        const int L = int(t.size()) - 1;
+        printf("tok %s", p.name.c_str());
+        for (int32_t x : t) printf(" %d", x);
+        printf("\n");
+        for (int i = 0; i < L; ++i) {
+            const float d = tv[size_t(i) * 64] - tv[size_t(i) * 64 + 1];
+            if (d <= 0.5f) printf("seri %s %d %d %d %.4f\n", p.name.c_str(), i + 1, ti[size_t(i) * 64], ti[size_t(i) * 64 + 1], d);
+        }
+        const bool sv = eng.vb8;
+        const struct { const char* nama; int M; bool vb8; } jalur[] = {{"2", 2, true}, {"3", 3, true}, {"4", 4, true}, {"8", 8, true}, {"8lama", 8, false}};
+        for (const auto& j : jalur) {
+            eng.vb8 = sv && j.vb8;
+            eng.reset_states(); eng.ram_snap = StateSnapshot{};
+            int q = 0;
+            eng.prefill_incremental(p.ids, 0, q, re);
+            for (int i = 0; i + j.M <= L; i += j.M) {
+                int32_t o[8];
+                eng.run_step_m(&t[size_t(i)], j.M, q + i, o, true, rp);
+                eng.pending_dn_commit = j.M;              // semua "draf" benar → seluruh blok dipakai
+                for (int m = 0; m < j.M; ++m) {
+                    const int32_t a = t[size_t(i + m + 1)];
+                    if (o[m] == a) continue;
+                    float x = -1e30f, y = -1e30f;
+                    for (int k = 0; k < 64; ++k) {
+                        if (ti[size_t(i + m) * 64 + size_t(k)] == a) x = tv[size_t(i + m) * 64 + size_t(k)];
+                        if (ti[size_t(i + m) * 64 + size_t(k)] == o[m]) y = tv[size_t(i + m) * 64 + size_t(k)];
+                    }
+                    printf("balik %s %s %d %d %d %.4f\n", p.name.c_str(), j.nama, i + m + 1, a, o[m], x - y);
+                }
+            }
+        }
+        eng.vb8 = sv;
+        fflush(stdout);
+    }
+    return 0;
+}
+
 // Hanya kecepatan, untuk dibandingkan dengan engine lain: median dari `ulang` kali per prompt. Baris "laju nama tok/s terima".
 static int laju_dbagah(Qwen35Engine& eng, const char* path, int n, int ulang, const double cost[9]) {
     if (!g_db) { fprintf(stderr, "✗ --laju-dbagah butuh --draft FOLDER_DRAFT_MODEL\n"); return 1; }

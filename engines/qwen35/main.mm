@@ -4617,6 +4617,7 @@ int main(int argc, char** argv) {
         for (int i = 2; i + 1 < argc; ++i) {
             if (strcmp(argv[i], "--uji-dbagah") == 0)
                 return uji_dbagah(eng, argv[i + 1], i + 2 < argc && argv[i + 2][0] != '-' ? std::max(16, atoi(argv[i + 2])) : 200, cost);
+            if (strcmp(argv[i], "--titik-seri") == 0 && i + 2 < argc) return titik_seri(eng, argv[i + 1], std::max(16, atoi(argv[i + 2])));
             if (strcmp(argv[i], "--laju-dbagah") == 0 && i + 3 < argc)
                 return laju_dbagah(eng, argv[i + 1], std::max(16, atoi(argv[i + 2])), std::max(1, atoi(argv[i + 3])), cost);
             if (strcmp(argv[i], "--acuan-draf") == 0 && i + 2 < argc) return acuan_draf(eng, argv[i + 1], argv[i + 2]);
