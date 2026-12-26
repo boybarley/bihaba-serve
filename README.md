@@ -10,6 +10,7 @@
   <a href="https://github.com/boybarley/bihaba-serve/releases"><img src="https://img.shields.io/github/v/tag/boybarley/bihaba-serve?label=version&color=111111&style=flat-square" alt="Version"></a>
   <img src="https://img.shields.io/badge/platform-Apple_Silicon_(Metal)-111111?style=flat-square&logo=apple" alt="Apple Silicon">
   <a href="https://huggingface.co/Bihaba"><img src="https://img.shields.io/badge/models-Hugging_Face-111111?style=flat-square" alt="Hugging Face"></a>
+  <a href="https://huggingface.co/kisi-community"><img src="https://img.shields.io/badge/KISI_models-kisi--community-111111?style=flat-square" alt="KISI models on Hugging Face"></a>
   <a href="https://bihaba.id/"><img src="https://img.shields.io/badge/ecosystem-bihaba.id-111111?style=flat-square" alt="bihaba.id"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-111111?style=flat-square" alt="License"></a>
   <a href="https://doi.org/10.5281/zenodo.25661442"><img src="https://img.shields.io/badge/DOI-10.5281%2Fzenodo.25661442-111111?style=flat-square" alt="DOI 10.5281/zenodo.25661442"></a>
