@@ -1,6 +1,8 @@
 # Changelog
 
 ## v1.10.0
+Archived on Zenodo: https://doi.org/10.5281/zenodo.25661442
+
 Text-to-image, a draft model for the 27B, faster short prompts, and Inkling 2 Mini as a preview. Every number below was measured on an Apple M1 Max (64 GB); all ten classes of `scripts/uji_semua.py` pass with answers identical to the baseline.
 
 | Measured on Apple M1 Max (64 GB) | Result |
