@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- **`--top-k` is no longer recommended for mixture-of-experts models.** The README examples ran Qwen3.5-35B-A3B with `--top-k 4`. Measured on 160 automatically graded questions (8 skills × 20, one seed, thinking off): unset (8 experts) 104/160 correct and 17/20 word problems at 102.9 tok/s; `--top-k 6` 94/160 and 3/20 at 101.1 tok/s; `--top-k 4` 70/160 and 6/20 at 118.1 tok/s. The examples now leave it unset. The engine is unchanged, and the test suite keeps `--top-k 4` for its MoE class so the baseline stays comparable.
+
 ## v1.9.7
 Archived on Zenodo: https://doi.org/10.5281/zenodo.25403953
 

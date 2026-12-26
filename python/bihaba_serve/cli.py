@@ -118,7 +118,8 @@ def main() -> None:
                        help="Detik: chat panjang disela (lalu dilanjutkan) bila klien lain menunggu; 0 = mati. "
                             "Diukur M1 Max (Bihaba MoE): chat singkat pengguna kedua 2.95 → 1.12 s, chat panjang +108 ms. "
                             "Giliran asisten suara selalu boleh menyela chat (engine qwen35)")
-    p_srv.add_argument("--top-k", type=int, default=0, help="Override MoE active experts (e.g. 4)")
+    p_srv.add_argument("--top-k", type=int, default=0,
+                       help="MoE active experts; 0 = the model's own (recommended). Fewer is faster but answers worse")
     p_srv.add_argument("--spec", type=int, default=7, help="Max speculative draft tokens (0..7)")
     p_srv.add_argument("--draft", default=os.environ.get("BIHABA_DRAFT"),
                        help="Draft model DBagah untuk Qwen3.8-27B (folder, atau org/nama di cache Hugging Face, mis. "
@@ -154,7 +155,7 @@ def main() -> None:
 
     p_chat = sub.add_parser("chat", help="Interactive terminal chat")
     p_chat.add_argument("--model", required=True)
-    p_chat.add_argument("--top-k", type=int, default=0)
+    p_chat.add_argument("--top-k", type=int, default=0, help="MoE active experts; 0 = the model's own (recommended)")
     p_chat.add_argument("--spec", type=int, default=7)
     p_chat.add_argument("--draft", default=os.environ.get("BIHABA_DRAFT"), help="Draft model DBagah (lihat `serve --draft`)")
     p_chat.add_argument("--max-seq", type=int, default=16384)

@@ -68,7 +68,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 Start the server with the Web Console, then open `http://127.0.0.1:8090/`:
 ```zsh
 bihaba-serve align ~/models/Bihaba-bagus-pakai          # optional, once: zero-copy mmap (copy + atomic rename)
-bihaba-serve serve --models-dir ~/models --model ~/models/Bihaba-bagus-pakai --top-k 4 --port 8090
+bihaba-serve serve --models-dir ~/models --model ~/models/Bihaba-bagus-pakai --port 8090
 ```
 
 ### Use it from the OpenAI SDK
@@ -121,15 +121,23 @@ All endpoints are served by one process (default `http://127.0.0.1:8090`). With 
 | Task | Command |
 |---|---|
 | List compatible models | `bihaba-serve list ~/models` |
-| Terminal chat | `bihaba-serve chat --model ~/models/Bihaba-bagus-pakai --top-k 4 --temp 0.6` |
-| Single-model server | `bihaba-serve serve --model ~/models/Bihaba-bagus-pakai --top-k 4 --temp 0.6 --port 8090` |
-| Bake a system prompt to disk | `bihaba-serve bake --model <dir> --top-k 4 --system-file deploy/system_prompt.example.txt --out sys.tstate` |
-| Serve with a baked prompt | `bihaba-serve serve --model <dir> --top-k 4 --load-state sys.tstate --port 8090` |
-| Benchmark and roofline | `bihaba-serve bench --model <dir> --top-k 4 --profile --tokens 128` |
+| Terminal chat | `bihaba-serve chat --model ~/models/Bihaba-bagus-pakai --temp 0.6` |
+| Single-model server | `bihaba-serve serve --model ~/models/Bihaba-bagus-pakai --temp 0.6 --port 8090` |
+| Bake a system prompt to disk | `bihaba-serve bake --model <dir> --system-file deploy/system_prompt.example.txt --out sys.tstate` |
+| Serve with a baked prompt | `bihaba-serve serve --model <dir> --load-state sys.tstate --port 8090` |
+| Benchmark and roofline | `bihaba-serve bench --model <dir> --profile --tokens 128` |
+
+**Mixture-of-experts models: leave `--top-k` unset.** The model then uses the number of experts it was trained with (8 for Qwen3.5-35B-A3B). Fewer experts decode a little faster but answer clearly worse. Qwen3.5-35B-A3B 4-bit (`Bihaba-bagus-pakai`), 160 automatically graded questions (8 skills × 20, one seed, thinking off):
+
+| `--top-k` | Correct | Word problems | Decode (`bench`, 128 tokens) |
+|---|---|---|---|
+| unset (8) | **104/160** | **17/20** | 102.9 tok/s |
+| 6 | 94/160 | 3/20 | 101.1 tok/s |
+| 4 | 70/160 | 6/20 | 118.1 tok/s |
 
 **Exposing on the LAN.** Always use an API key, and allow HTTP baking into one folder only:
 ```zsh
-bihaba-serve serve --model ~/models/Bihaba-bagus-pakai --top-k 4 --host 0.0.0.0 \
+bihaba-serve serve --model ~/models/Bihaba-bagus-pakai --host 0.0.0.0 \
   --api-key "$(openssl rand -hex 24)" --state-dir ~/.bihaba/states --cors '*'
 ```
 
@@ -161,7 +169,7 @@ curl -s http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/
 ### Speech-to-text
 Add a Qwen3-ASR model next to the chat model; it is loaded on the first transcription and kept apart from the chat engine:
 ```zsh
-bihaba-serve serve --model ~/models/Bihaba-bagus-pakai --top-k 4 --asr-model ~/models/Qwen3-ASR-1.7B --port 8090
+bihaba-serve serve --model ~/models/Bihaba-bagus-pakai --asr-model ~/models/Qwen3-ASR-1.7B --port 8090
 bihaba-serve transcribe meeting.m4a --model ~/models/Qwen3-ASR-1.7B --language id     # without a server
 ```
 
@@ -404,12 +412,14 @@ Every build is gated by this suite: greedy output, prefill correctness and chat 
 | Transformer, small | MNN-Pocket-0.3B (4-bit) | 516 | 7173 | 1283 |
 | Transformer, medium | Bihaba-AI-1.7B (6-bit) | 163 | 1491 | 471 |
 | Qwen3.5 dense | Qwythos-9B (4-bit) | 58 | 316 | 139 |
-| Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`) | 111 | 773 | 246 |
+| Qwen3.5 MoE | 35B-A3B (4-bit, `--top-k 4`)² | 111 | 773 | 246 |
 | Qwen3.5 dense, large | Qwen3.8-27B (4-bit) | 19 | 91 | 44 |
 | Qwen4 MoE | Qwen4-35B-A3B (4-bit) | 74 | 526 | 162 |
 | Vision | Qwythos-9B + test image | 58 | ViT 177 ms | – |
 
 ¹ `bench` uses a synthetic repeating prompt, the best case for n-gram drafting. On everyday single replies, measured with [`scripts/spek_nyata.py`](scripts/spek_nyata.py) (prose, chat, code, rewriting a given text, JSON extraction, a two-turn code revision; 256 tokens each), the gain is small: median 1.00× on Qwen4 and 1.02× on 9B, at most 1.09×. It helps most when the reply copies from the context (rewriting reaches 1.45 tokens per step on 9B). Every accepted token is the greedy choice of the verification step, but the verification kernels are not bit-identical to the decode kernels, so at near-ties the text can branch from plain greedy: 5 of 12 replies did, always to a token in the top 3, with logit gaps of 0.000–0.41 (two were exact ties).
+
+² The suite keeps `--top-k 4` for this class so every build is compared with the same baseline. For answers, use the default ([Usage](#usage)).
 
 Older measurements (cold start, baked-prefix TTFT, v1.0 → v1.5) are kept in the [CHANGELOG](CHANGELOG.md#historical-benchmarks-v11v15-era-apple-m1-max-64-gb).
 
