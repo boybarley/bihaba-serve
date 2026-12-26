@@ -45,7 +45,9 @@ It runs quantized **Qwen4 MoE, Qwen3.5 dense and 256-expert MoE (with image inpu
 - **Guaranteed-valid JSON and function calling.**
   - `response_format: {"type": "json_object"}` is decoded under a JSON automaton in lockstep with the engine, so the answer is always a valid JSON object, on every model family, at 94–99% of normal decode speed. Without it, 0 of 5 answers from the large models were strictly valid.
   - `tools` / `tool_choice` follow the OpenAI API, including streaming `tool_calls`. Prompts are rendered by the model's own chat template, token-identical to Hugging Face `apply_chat_template`. With `required` or a named function, the call itself is constrained, so it always parses.
-- **Voice assistant in under 0.3 s.** Speech-to-text, the chat model and native Metal text-to-speech (Supertonic 3, 48× real time) in one WebSocket. The first audio arrives 290 ms after the question ends on a 9B model, with barge-in.
+- **Voice assistant in under 0.3 s.** Speech-to-text, the chat model and native Metal text-to-speech (Supertonic 3, 48× real time) in one WebSocket. The first audio arrives 235 ms after the question ends on a 9B model, with barge-in.
+- **Text-to-image on Metal.** Mage-Flow-Turbo (1024×1024 in 10.6 s) and Krea 2 Turbo (8 steps, about 2.5 minutes), behind a mandatory content filter and with an invisible watermark in every image. See [Text-to-image](#text-to-image).
+- **DBagah draft model for Qwen3.8-27B.** An opt-in native DFlash 2 drafter: greedy decode 1.62× on average, 1.28× faster than mlx-dspark, with output identical to plain greedy. See [Draft model](#draft-model-dbagah).
 - **Bihaba Modular skill cards.** LoRA cards on one shared base, switched per request with no reload. Fused Metal kernels keep the card overhead at 16% of decode, and best-of-k candidates decode as parallel branches (3.3× faster than one after another).
 - **OpenAI-compatible server and Web Console.** `/v1/chat/completions` (SSE streaming), `/v1/audio/transcriptions`, `/v1/audio/live` and `/v1/audio/assistant` (WebSocket), `/v1/audio/speech` (with streaming), `/v1/models`, `/v1/state/bake`, `/health`, multi-model hot-swap, and a built-in Web UI with live telemetry.
 - **Secure by default.** Binds `127.0.0.1`, Bearer `--api-key`, 16 MB request limit, CORS only with `--cors`, and HTTP baking confined to `--state-dir`.
@@ -256,6 +258,28 @@ Every `/v1/*` request is recorded once it finishes, apart from the UI's own poll
 
 Measured on M1 Max with Qwen3-ASR-1.7B (BF16): files run at 16–23× real time with WER 0–0.6% on the test clips (`scripts/cek_asr_api.py`); live, a final arrives 0.6–0.7 s after a pause, and the joined finals have the same WER as the file path (`scripts/cek_asr_live.py`).
 
+### Text-to-image
+Start the server with an image model next to the chat model; it is loaded on the first image:
+```zsh
+bihaba-serve serve --model ~/models/Bihaba-bagus-pakai --image-model ~/models/Mage-Flow --port 8090
+curl -s http://127.0.0.1:8090/v1/images/generations -H 'Content-Type: application/json' \
+  -d '{"prompt":"Sabang harbour at sunrise, photo","size":"1024x1024","seed":42}' | jq -r '.data[0].b64_json' | base64 -d > sabang.png
+```
+`--image-model` takes a Mage-Flow-Turbo (4 steps) or Krea 2 Turbo (8 steps) folder. `n` (1–4), `seed` and `steps` are accepted; the answer is always `b64_json`. The Web Console has a 🎨 studio.
+
+- **Content filter.** Every prompt is judged first by the model's own text encoder; this cannot be turned off. An error or an unclear verdict blocks the prompt, and a blocked prompt returns `400 content_policy_violation` without a reason.
+- **Watermark.** Every image carries an invisible Gaussian-Shading watermark in its starting noise. The same seed gives the same image.
+- **Memory.** Krea 2 needs about 26 GB. Next to a large chat model, the server releases it between prompts and pauses the chat engine while drawing; chat answers stay identical, but a chat sent during drawing waits 14–22 s.
+- **Licenses.** Follow the license of the image model you use. Krea 2 is licensed under the Krea 2 Community License Agreement (https://krea.ai/krea-2-licensing), which requires content filtering, forbids removing the watermark or provenance, and has a revenue threshold for commercial use.
+
+### Draft model (DBagah)
+For Qwen3.8-27B dense, a native DFlash 2 drafter proposes up to 8 tokens and the model verifies them in one step, so every emitted token is still the model's own choice:
+```zsh
+hf download incoai/Qwen3.8-27B-DFlash2
+bihaba-serve serve --model ~/models/qwen3.8-27b --draft incoai/Qwen3.8-27B-DFlash2 --port 8090
+```
+Greedy decode, 6 tasks × 200 tokens: 1.62× on average (chat 20.5, prose 19.7, arithmetic 34.3, summary 40.8, code 31.2, JSON 39.8 tok/s against 19.2 without), all identical to plain greedy, and 1.28× faster than mlx-dspark 0.21.4 at its fastest setting. Through the server at temperature 0.6 the gain is 1.10×, and chat and summaries were 2–4% slower, so `--draft` is off by default. It is not used for seeded requests, image prompts or MoE models. Drafter weights: [incoai/Qwen3.8-27B-DFlash2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) (Apache-2.0); DFlash architecture by Z Lab (MIT).
+
 ### Structured output and function calling
 
 **JSON.** `response_format: {"type": "json_object"}` always returns a valid JSON object. Every model family supports it, and it is checked by `scripts/cek_json.py`:
@@ -320,6 +344,8 @@ curl localhost:8090/v1/chat/completions -d '{"cards":{"coding":0.7},"messages":[
 |---|---|---|---|
 | `engines/qwen35/` | `qwen3_5`, `qwen3_5_moe` (DeltaNet + full attention `hd=256`, partial RoPE / YaRN); `qwen4_moe` (4-stream hyper-connections, n-gram PLE, QSA sparse-attention indexer) | Qwen3.5 0.8B, 9B, 27B, 35B-A3B MoE; Qwen3.6 / 3.8 MLX fine-tunes; Qwen4-35B-A3B | MLX affine `.safetensors`: 2/3/4/8-bit, `gs=32/64`, BF16/FP16 |
 | `engines/transformer/` | `qwen2`, `qwen3`, `llama`, `mistral` | Qwen2.5 0.5B/1.5B, Qwen3 1.7B, Llama-3.2 1B, MNN-Pocket 0.3B | MLX affine `.safetensors`: 2/3/4/6/8-bit, `gs=32/64`, BF16/FP16 |
+| `engines/inkling/` (preview) | `inkling2`, `inkling2_loop` (looped MoE + ViT) | Inkling 2 Mini | NVFP4 and MLX affine 4-bit |
+| `engines/mage/` (text-to-image) | Mage-Flow-Turbo, Krea 2 Turbo (DiT + VAE) | `--image-model` folders | DiT and VAE in FP16 |
 
 Vision: Qwen3.5 and Qwen4 models that ship a `vision_config` and vision tower weights (tested on Qwythos-9B, Qwen3.8-27B, the 35B-A3B MoE and Qwen4-35B-A3B). Single images are supported; video input and remote `http(s)` image URLs are not.
 
@@ -486,6 +512,12 @@ Apache License 2.0.
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.10.0:** text-to-image, a draft model for the 27B, and faster short prompts.
+  - Mage-Flow-Turbo and Krea 2 Turbo on native Metal at `/v1/images/generations`, with a mandatory content filter and an invisible watermark (Krea 2: 40.42 dB against fp32, gate 4/4 equal to the official verdict).
+  - DBagah, an opt-in DFlash 2 drafter for Qwen3.8-27B: greedy decode 1.62×, 1.28× faster than mlx-dspark, output identical.
+  - First token on short prompts: 27B 570 → 158 ms (9 tokens), 9B 153 → 50 ms; voice first audio 295 → 235 ms.
+  - MoE examples run without `--top-k 4`: 104 against 70 of 160 questions right, at 13% lower decode speed.
+  - Inkling 2 Mini as a preview engine.
 - **v1.9.7:** image input and 27B models from a single KISI file.
   - `bihaba-kisi` runs the vision tower stored in a `.kisi4`; an image gives the same tokens as from the MLX folder (Qwen3.8-27B and Qwen4-35B-A3B, 48/48).
   - The KISI reader follows kisi-format 4.3.4, so Qwen3.5-27B and its fine-tunes load from a `.kisi4`.

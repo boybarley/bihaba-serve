@@ -1,6 +1,24 @@
 # Changelog
 
-## Unreleased
+## v1.10.0
+Text-to-image, a draft model for the 27B, faster short prompts, and Inkling 2 Mini as a preview. Every number below was measured on an Apple M1 Max (64 GB); all ten classes of `scripts/uji_semua.py` pass with answers identical to the baseline.
+
+| Measured on Apple M1 Max (64 GB) | Result |
+|---|---|
+| Krea 2 Turbo, 1024×1024 from text, 8 steps | DiT 148.9 s, image **40.42 dB** against an fp32 reference, content gate **4/4** equal to the official verdict (at most 0.70 s) |
+| Mage-Flow-Turbo, 1024×1024 from text, 4 steps | **10.6 s**, image **46.1 dB** against an fp32 reference, gate 0.63 s, 2/2 refusals |
+| DBagah draft model, Qwen3.8-27B, greedy, 6 tasks × 200 tokens | decode **1.62×** on average (19.2 → 31.2 tok/s on code), output identical to plain greedy |
+| Same, against mlx-dspark 0.21.4 at its fastest setting | **31.0 vs 24.3 tok/s** (1.28×; 1.34× in a second run) |
+| First token, Qwen3.8-27B, prompts of 9 / 26 / 40 tokens | 570 → **158**, 581 → **393**, 851 → **521** ms |
+| First token, Qwythos-9B, a 9-token prompt | 153 → **50** ms |
+| Voice assistant, first audio after the question | 295 → **235** ms |
+
+- **Text-to-image.** `--image-model` serves Mage-Flow-Turbo or Krea 2 Turbo at `/v1/images/generations` (OpenAI-compatible, base64 PNG, with `seed` and `steps`), and the Web Console has a 🎨 studio. Everything runs on native Metal engines: `bihaba-mage` (DiT and VAE) and `bihaba-transformer` (text encoder and content gate); Krea's prompt is encoded in fp32 on the CPU, because the sampler amplifies the 0.3% error of an fp16 encoder from 40 to 33 dB. The content gate is mandatory and fail-closed: an engine error or an unclear verdict blocks the prompt (`400 content_policy_violation`). Every image carries an invisible Gaussian-Shading watermark, and the same seed gives the same image.
+- **Krea 2 next to a large chat model.** When the chat model, the DiT (about 26 GB) and the gate do not fit together, the DiT is released before the gate starts, and the chat engine is paused while the image is drawn. A chat request wakes it, and its conversations stay. With Qwen3.5-35B-A3B: chat answers identical before, during and after drawing, with the session cache reused; a chat during drawing takes 14–22 s instead of under 1 s, and each new prompt loads the DiT again (19–38 s). An image engine that stops now reports its exit code or signal and its last lines.
+- **DBagah draft model (opt-in).** `--draft incoai/Qwen3.8-27B-DFlash2` for Qwen3.8-27B dense: a native DFlash 2 drafter (5 bidirectional layers, 8-token blocks, weights quantized to 4-bit at load) with an adaptive draft width, and VB8, a new kernel that verifies 8 tokens in 109 ms (one token: 52 ms). Every emitted token is still the main model's choice. Through the server: greedy 1.64×, temperature 0.6 1.10×; chat and summaries at temperature 0.6 were 2–4% slower, so it stays off by default. Not used for seeded requests, image prompts or MoE models. Drafter weights by incoai (Apache-2.0), DFlash architecture by Z Lab (MIT).
+- **Faster first token on short prompts** (dense Qwen3.5). The end of a prompt is read 8 rows at a time with VB8 when the measured cost table says it saves more than 3%; `BIHABA_PF_EKOR=0` turns it off. MoE, Qwen4 and image prompts are unchanged.
+- **Inkling 2 Mini (preview).** A new engine, `bihaba-inkling` (`inkling2`, `inkling2_loop`): text, image input, tool calls and an engine-side session cache, from an MLX folder or a `.kisi4` (KISI 4.4 draft, profile family 4). It is not yet part of `scripts/uji_semua.py`.
+- `serve` checks that the port is free before it loads a model.
 - **`--top-k` is no longer recommended for mixture-of-experts models.** The README examples ran Qwen3.5-35B-A3B with `--top-k 4`. Measured on 160 automatically graded questions (8 skills × 20, one seed, thinking off): unset (8 experts) 104/160 correct and 17/20 word problems at 102.9 tok/s; `--top-k 6` 94/160 and 3/20 at 101.1 tok/s; `--top-k 4` 70/160 and 6/20 at 118.1 tok/s. The examples now leave it unset. The engine is unchanged, and the test suite keeps `--top-k 4` for its MoE class so the baseline stays comparable.
 
 ## v1.9.7
