@@ -129,15 +129,28 @@ static void open_kisi(const std::string& path) {
 // Here n threads read the file in 4 MiB pread chunks as soon as it is open, before the Metal device and the kernels:
 // first the text weights other than the experts and the embedding, then those two, then the vision tower. The pages
 // land in the buffer cache the mapping shares, so the warm-up finds them in RAM. Nothing is copied into the engine
-// and no weight changes. When on, it replaces the low-QoS prefetch after "ready".
+// and no weight changes. When on, it replaces the low-QoS prefetch after "ready". A chunk whose pages are all in RAM
+// already (mincore) is skipped, so a warm start copies nothing.
 static int g_awal = 0;
+static bool all_resident(const uint8_t* p, uint64_t len, std::vector<char>& v) {
+    const uintptr_t pg = uintptr_t(getpagesize()), a = uintptr_t(p) & ~(pg - 1);
+    const size_t L = size_t(uintptr_t(p) + len - a), n = (L + pg - 1) / pg;
+    v.resize(n);
+#ifdef __APPLE__
+    if (mincore((caddr_t)a, L, v.data()) != 0) return false;
+#else
+    if (mincore((void*)a, L, reinterpret_cast<unsigned char*>(v.data())) != 0) return false;
+#endif
+    for (size_t i = 0; i < n; ++i) if (!(v[i] & 1)) return false;
+    return true;
+}
 static void early_read_start(const std::string& path) {
     const char* v = getenv("BIHABA_INK_AWAL");
     g_awal = v ? std::max(0, std::min(16, atoi(v))) : 0;
     if (!g_awal) return;
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { g_awal = 0; return; }
-    const uint8_t* base = g_kisi->base();
+    const uint8_t* const base = g_kisi->base();
     std::vector<std::pair<uint64_t, uint64_t>> grp[3];
     for (const kisi::Tensor& t : g_kisi->tensors_list()) {
         if (t.shard != 0 || !t.bytes) continue;
@@ -161,16 +174,18 @@ static void early_read_start(const std::string& path) {
             for (uint64_t o = 0; o < x.second; o += CH) chunks->push_back({x.first + o, std::min(CH, x.second - o), g});
         if (g == 0) n0 = chunks->size();
     }
-    struct St { std::atomic<size_t> next{0}, done{0}, done0{0}, bytes{0}, bytes0{0}; int live; };
+    struct St { std::atomic<size_t> next{0}, done{0}, done0{0}, bytes{0}, bytes0{0}, skip{0}; int live; };
     auto st = std::make_shared<St>();
     st->live = g_awal;
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < g_awal; ++i)
         std::thread([=] {
             std::vector<uint8_t> buf(CH);
+            std::vector<char> vec;
             for (size_t k; (k = st->next.fetch_add(1)) < chunks->size();) {
                 const Chunk& c = (*chunks)[k];
                 uint64_t got = 0;
+                if (all_resident(base + c.off, c.len, vec)) { st->skip += c.len; got = c.len; }
                 while (got < c.len) {
                     const ssize_t r = ::pread(fd, buf.data(), size_t(c.len - got), off_t(c.off + got));
                     if (r <= 0) break;
@@ -184,7 +199,8 @@ static void early_read_start(const std::string& path) {
                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
                 }
                 if (st->done.fetch_add(1) + 1 == chunks->size()) {
-                    fprintf(stderr, "▸ baca awal: %.1f GB dengan %d thread dalam %.1f s\n", st->bytes / 1e9, st->live,
+                    fprintf(stderr, "▸ baca awal: %.1f GB (%.1f GB sudah di RAM) dengan %d thread dalam %.1f s\n",
+                            st->bytes / 1e9, st->skip / 1e9, st->live,
                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
                     ::close(fd);
                 }
