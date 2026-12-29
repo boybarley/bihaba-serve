@@ -124,7 +124,7 @@ static void open_kisi(const std::string& path) {
     if (!(P.present && P.known && P.family == 4)) die("KISI: bukan profil keluarga 4 (inkling2_loop); tidak didukung engine ini");
 }
 
-// Cold start, BIHABA_INK_AWAL=n (n reader threads, 1 … 16; unset or 0 = off). From a cold page cache the warm-up
+// Cold start, BIHABA_INK_AWAL=n (n reader threads, 1 … 16; unset = 4, 0 = off). From a cold page cache the warm-up
 // before "ready" faults the weights in from the SSD page by page (about 5 s of an 8 s cold start on Inkling 2 Mini).
 // Here n threads read the file in 4 MiB pread chunks as soon as it is open, before the Metal device and the kernels:
 // first the text weights other than the experts and the embedding, then those two, then the vision tower. The pages
@@ -147,7 +147,7 @@ static bool all_resident(const uint8_t* p, uint64_t len, std::vector<char>& v) {
 }
 static void early_read_start(const std::string& path) {
     const char* v = getenv("BIHABA_INK_AWAL");
-    g_awal = v ? std::max(0, std::min(16, atoi(v))) : 0;
+    g_awal = v ? std::max(0, std::min(16, atoi(v))) : 4;
     if (!g_awal) return;
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { g_awal = 0; return; }

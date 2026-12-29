@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Inkling from a `.kisi4`: first token after a cold start 8.1 → 4.2 s.** With an empty page cache the warm-up before "ready" faulted the weights in from the SSD page by page (6.6 of 8.1 s). The engine now reads the file with 4 threads in 4 MiB chunks as soon as it is open, the text weights without experts first (1.29 GB in 0.20 s), all 15.9 GB in 2.4 s. When the file is already in RAM nothing is read and the start is as before. Measured on Apple M1 Max, Inkling 2 Mini KISI, `sudo purge` before each start: first token 8.13 → 4.15–4.29 s; warm 2.70 → 2.72 s, five starts each, alternating (+0.9%, within noise); chat and image greedy 64/64 tokens identical to the mlx-vlm reference. `BIHABA_INK_AWAL=0` turns it off, `=n` uses n threads. MLX folders and the other engines are unchanged.
+
 ## v1.10.0
 Archived on Zenodo: https://doi.org/10.5281/zenodo.25661442
 
