@@ -371,8 +371,8 @@ static void check_qtensor(const char* name, int bits, int gs, int K, int N) {
 }
 
 // Cold start (kisi/kisi_awal.h): threads that read the .kisi4 into the buffer cache as soon as it is open. Set by main
-// for --daemon only (BIHABA_KISI_AWAL=n threads; unset or 0 = off, until measured), so the CLI benchmarks keep
-// measuring first use as before.
+// for --daemon only (BIHABA_KISI_AWAL=n threads; unset = 4, 0 = off), so the CLI benchmarks keep measuring first use
+// as before.
 static int g_kisi_awal = 0;
 
 struct Qwen35Engine {
@@ -5025,7 +5025,7 @@ int main(int argc, char** argv) {
 
         if (daemon_mode) {
             const char* av = getenv("BIHABA_KISI_AWAL");
-            g_kisi_awal = av ? std::max(0, std::min(16, atoi(av))) : 0;
+            g_kisi_awal = av ? std::max(0, std::min(16, atoi(av))) : 4;
         }
         Qwen35Engine eng;
         eng.prefill_chunk = prefill_chunk;
