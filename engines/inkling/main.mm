@@ -33,6 +33,8 @@
 #include <algorithm>
 #include <cctype>
 #include <thread>
+#include <atomic>
+#include <memory>
 #include <pthread.h>
 #include <mach/mach.h>
 #include "../kisi/kisi_reader.h"   // KISI 4.4 (draft 2) family 4: the model as one .kisi4 file
@@ -120,6 +122,74 @@ static void open_kisi(const std::string& path) {
     if (!g_kisi->open(path)) die("KISI ditolak: " + g_kisi->error());
     const kisi::Profile& P = g_kisi->prof();
     if (!(P.present && P.known && P.family == 4)) die("KISI: bukan profil keluarga 4 (inkling2_loop); tidak didukung engine ini");
+}
+
+// Cold start, BIHABA_INK_AWAL=n (n reader threads, 1 … 16; unset or 0 = off). From a cold page cache the warm-up
+// before "ready" faults the weights in from the SSD page by page (about 5 s of an 8 s cold start on Inkling 2 Mini).
+// Here n threads read the file in 4 MiB pread chunks as soon as it is open, before the Metal device and the kernels:
+// first the text weights other than the experts and the embedding, then those two, then the vision tower. The pages
+// land in the buffer cache the mapping shares, so the warm-up finds them in RAM. Nothing is copied into the engine
+// and no weight changes. When on, it replaces the low-QoS prefetch after "ready".
+static int g_awal = 0;
+static void early_read_start(const std::string& path) {
+    const char* v = getenv("BIHABA_INK_AWAL");
+    g_awal = v ? std::max(0, std::min(16, atoi(v))) : 0;
+    if (!g_awal) return;
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) { g_awal = 0; return; }
+    const uint8_t* base = g_kisi->base();
+    std::vector<std::pair<uint64_t, uint64_t>> grp[3];
+    for (const kisi::Tensor& t : g_kisi->tensors_list()) {
+        if (t.shard != 0 || !t.bytes) continue;
+        const int g = t.name.rfind("visual.", 0) == 0 ? 2 : (t.ndim == 3 || t.name == "emb") ? 1 : 0;
+        grp[g].push_back({uint64_t(t.data - base), t.bytes});
+    }
+    const uint64_t CH = 4ull << 20;
+    struct Chunk { uint64_t off, len; int g; };
+    auto chunks = std::make_shared<std::vector<Chunk>>();
+    size_t n0 = 0;
+    for (int g = 0; g < 3; ++g) {
+        auto& r = grp[g];
+        std::sort(r.begin(), r.end());
+        std::vector<std::pair<uint64_t, uint64_t>> m;           // ranges, neighbours under 64 KiB apart merged
+        for (auto& x : r) {
+            if (!m.empty() && x.first <= m.back().first + m.back().second + (64u << 10))
+                m.back().second = std::max(m.back().second, x.first + x.second - m.back().first);
+            else m.push_back(x);
+        }
+        for (auto& x : m)
+            for (uint64_t o = 0; o < x.second; o += CH) chunks->push_back({x.first + o, std::min(CH, x.second - o), g});
+        if (g == 0) n0 = chunks->size();
+    }
+    struct St { std::atomic<size_t> next{0}, done{0}, done0{0}, bytes{0}, bytes0{0}; int live; };
+    auto st = std::make_shared<St>();
+    st->live = g_awal;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < g_awal; ++i)
+        std::thread([=] {
+            std::vector<uint8_t> buf(CH);
+            for (size_t k; (k = st->next.fetch_add(1)) < chunks->size();) {
+                const Chunk& c = (*chunks)[k];
+                uint64_t got = 0;
+                while (got < c.len) {
+                    const ssize_t r = ::pread(fd, buf.data(), size_t(c.len - got), off_t(c.off + got));
+                    if (r <= 0) break;
+                    got += uint64_t(r);
+                }
+                st->bytes += got;
+                if (c.g == 0) {
+                    st->bytes0 += got;
+                    if (st->done0.fetch_add(1) + 1 == n0)
+                        fprintf(stderr, "▸ baca awal: bobot teks tanpa expert %.2f GB dalam %.2f s\n", st->bytes0 / 1e9,
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                }
+                if (st->done.fetch_add(1) + 1 == chunks->size()) {
+                    fprintf(stderr, "▸ baca awal: %.1f GB dengan %d thread dalam %.1f s\n", st->bytes / 1e9, st->live,
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                    ::close(fd);
+                }
+            }
+        }).detach();
 }
 
 // KISI name -> the engine's name (MLX name without "language_model."): 4.4 section 3.4 in reverse
@@ -1881,7 +1951,7 @@ static int run_daemon(Engine& e, const std::string& dir) {
                 @"max_seq": @(e.max_seq), @"vision": @(e.vision), @"cancel": @YES});
     // KISI without copy: pages not yet in RAM are read from the SSD on first use (an expert when first routed). After
     // "ready" one low-QoS thread touches every page once, as engines/bihaba does. BIHABA_PREFETCH=0 turns it off.
-    if (g_kisi && (!getenv("BIHABA_PREFETCH") || strcmp(getenv("BIHABA_PREFETCH"), "0") != 0)) {
+    if (g_kisi && !g_awal && (!getenv("BIHABA_PREFETCH") || strcmp(getenv("BIHABA_PREFETCH"), "0") != 0)) {
         const uint8_t* base = g_kisi->base(); const size_t n = (size_t)g_kisi->size();
         std::thread([base, n] {
             pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
@@ -1972,6 +2042,7 @@ int main(int argc, char** argv) {
             while (a <= s.size()) { size_t b = s.find(',', a); if (b == std::string::npos) b = s.size();
                 if (b > a) g_skip.insert(s.substr(a, b - a)); a = b + 1; }
         }
+        if (daemon && is_kisi(dir)) { open_kisi(dir); early_read_start(dir); }
         e.dev = MTLCreateSystemDefaultDevice();
         e.q = [e.dev newCommandQueue];
         if (getenv("BIHABA_INK_WAKTU")) {
