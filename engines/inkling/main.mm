@@ -130,7 +130,8 @@ static void open_kisi(const std::string& path) {
 // first the text weights other than the experts and the embedding, then those two, then the vision tower. The pages
 // land in the buffer cache the mapping shares, so the warm-up finds them in RAM. Nothing is copied into the engine
 // and no weight changes. When on, it replaces the low-QoS prefetch after "ready". A chunk whose pages are all in RAM
-// already (mincore) is skipped, so a warm start copies nothing.
+// already (mincore) is skipped. A warm start is caught first from 64 chunks spread over the file: when all are in
+// RAM the early read does not start at all and the prefetch after "ready" runs as before, so a warm start pays nothing.
 static int g_awal = 0;
 static bool all_resident(const uint8_t* p, uint64_t len, std::vector<char>& v) {
     const uintptr_t pg = uintptr_t(getpagesize()), a = uintptr_t(p) & ~(pg - 1);
@@ -173,6 +174,21 @@ static void early_read_start(const std::string& path) {
         for (auto& x : m)
             for (uint64_t o = 0; o < x.second; o += CH) chunks->push_back({x.first + o, std::min(CH, x.second - o), g});
         if (g == 0) n0 = chunks->size();
+    }
+    {
+        std::vector<char> vec;
+        const size_t ns = std::min<size_t>(64, chunks->size());
+        size_t in = 0;
+        for (size_t i = 0; i < ns; ++i) {
+            const Chunk& c = (*chunks)[i * chunks->size() / ns];
+            in += all_resident(base + c.off, c.len, vec);
+        }
+        if (in == ns) {
+            fprintf(stderr, "▸ baca awal: dilewati, berkas sudah di RAM\n");
+            ::close(fd);
+            g_awal = 0;
+            return;
+        }
     }
     struct St { std::atomic<size_t> next{0}, done{0}, done0{0}, bytes{0}, bytes0{0}, skip{0}; int live; };
     auto st = std::make_shared<St>();
