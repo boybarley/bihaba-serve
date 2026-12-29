@@ -19,6 +19,7 @@
 #import <Metal/Metal.h>
 #include "../residency.h"
 #include "../kisi/kisi_reader.h"   // Bihaba engine: KISI0004 reader (validates before use, zero-copy mapping)
+#include "../kisi/kisi_awal.h"     // cold start: the file read into the buffer cache in parallel (BIHABA_KISI_AWAL)
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -369,6 +370,11 @@ static void check_qtensor(const char* name, int bits, int gs, int K, int N) {
     }
 }
 
+// Cold start (kisi/kisi_awal.h): threads that read the .kisi4 into the buffer cache as soon as it is open. Set by main
+// for --daemon only (BIHABA_KISI_AWAL=n threads; unset or 0 = off, until measured), so the CLI benchmarks keep
+// measuring first use as before.
+static int g_kisi_awal = 0;
+
 struct Qwen35Engine {
     static constexpr int MAX_M = 8;     // batas verifikasi spekulatif (draft ≤ 7)
     // batas chunk prefill. 1.7.0.dev11: 128 → 512. 1.8.2.dev8: 512 → 2048 — MoE: tiap expert rata-rata hanya
@@ -387,6 +393,7 @@ struct Qwen35Engine {
     // here); dense BF16 matrices are QTensor bits = 17 (kisi_* kernels), Q8_0 is repacked exactly to 8-bit affine g32.
     std::unique_ptr<kisi::File> kf;
     std::thread kisi_verify;            // kf->finish() (validasi berat) selama load; di-join sebelum "Ready"
+    bool awal_on = false;               // baca awal berjalan (kisi_awal.h): prefetch setelah "ready" tidak perlu
     std::atomic<bool> kisi_verify_ok{true};
     bool kisi_mode = false, kisi_plus_one = false;
     id<MTLComputePipelineState> pso_kisi_dmv = nil, pso_kisi_dmm = nil, pso_kisi_embed = nil, pso_kisi_silu = nil;
@@ -1010,6 +1017,7 @@ struct Qwen35Engine {
             // pembatas tetap dicek di sini sebelum byte mana pun dipakai.
             if (!kf->open(dir_path, /*defer_heavy=*/true)) { fprintf(stderr, "✗ KISI ditolak (%s): %s\n", dir_path.c_str(), kf->error().c_str()); return false; }
             kisi_verify = std::thread([this] { kisi_verify_ok = kf->finish(); });
+            if (g_kisi_awal) awal_on = kisi::awal_start(*kf, dir_path, g_kisi_awal);
             const kisi::Profile& P = kf->prof();
             if (!P.known || (P.family != 1 && P.family != 3)) {
                 fprintf(stderr, "✗ KISI valid, tetapi belum didukung engine Bihaba: profil family %u (didukung: 1 Qwen3.5 hibrida, 3 MoE hibrida)\n", P.family);
@@ -5015,6 +5023,10 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        if (daemon_mode) {
+            const char* av = getenv("BIHABA_KISI_AWAL");
+            g_kisi_awal = av ? std::max(0, std::min(16, atoi(av))) : 0;
+        }
         Qwen35Engine eng;
         eng.prefill_chunk = prefill_chunk;
         if (!eng.load(model_path, override_topk, willneed, req_max_seq)) return 1;
@@ -5976,7 +5988,7 @@ int main(int argc, char** argv) {
             // (MoE: tiap expert saat pertama dirutekan; tabel PLE Qwen4 per baris acak) → permintaan pertama setelah cache
             // file terbuang decode ±59–64 vs 71 tok/s (diukur setelah `sudo purge`). Setelah "ready", satu thread QoS
             // rendah menyentuh tiap halaman sekali, tanpa menunda permintaan. BIHABA_PREFETCH=0 → mati.
-            if (!getenv("BIHABA_PREFETCH") || strcmp(getenv("BIHABA_PREFETCH"), "0") != 0) {
+            if (!eng.awal_on && (!getenv("BIHABA_PREFETCH") || strcmp(getenv("BIHABA_PREFETCH"), "0") != 0)) {
                 std::vector<std::pair<const uint8_t*, size_t>> spans;
                 for (const auto& mf : eng.mapped_files)
                     if (mf.mapped && mf.mapped != MAP_FAILED && mf.fsize) spans.push_back({(const uint8_t*)mf.mapped, mf.fsize});
