@@ -1,6 +1,7 @@
 # Changelog
 
 ## v1.10.1
+Archived on Zenodo: https://doi.org/10.5281/zenodo.25797678
 
 Faster cold starts for KISI models. A server started after a reboot, or after the file has left RAM, now reaches its first token about twice as fast; a warm start is unchanged. Every number below was measured on an Apple M1 Max (64 GB) from process start to the first streamed token (`sudo purge` before each cold start, median of 3); all ten classes of `scripts/uji_semua.py` pass with identical answers.
 
