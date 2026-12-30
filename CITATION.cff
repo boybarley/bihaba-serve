@@ -16,8 +16,8 @@ repository-code: "https://github.com/boybarley/bihaba-serve"
 url: "https://bihaba.id/"
 license: Apache-2.0
 doi: 10.5281/zenodo.25661442   # Zenodo archive of v1.10.0
-version: "1.10.0"
-date-released: "2026-12-27"
+version: "1.10.1"
+date-released: "2026-12-30"
 keywords:
   - llm
   - inference

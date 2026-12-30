@@ -513,6 +513,8 @@ Apache License 2.0.
 ## Release history
 
 See [CHANGELOG.md](CHANGELOG.md). Recent releases:
+- **v1.10.1:** KISI models reach their first token about twice as fast from a cold start.
+  - The file is read in parallel as soon as it is opened, before the warm-up: Qwen4-35B 16.3 → 7.5 s, Qwen3.5-35B 10.7 → 5.1 s, Inkling 2 Mini 8.1 → 4.2 s; warm starts unchanged, answers identical.
 - **v1.10.0:** text-to-image, a draft model for the 27B, and faster short prompts.
   - Mage-Flow-Turbo and Krea 2 Turbo on native Metal at `/v1/images/generations`, with a mandatory content filter and an invisible watermark (Krea 2: 40.42 dB against fp32, gate 4/4 equal to the official verdict).
   - DBagah, an opt-in DFlash 2 drafter for Qwen3.8-27B: greedy decode 1.62×, 1.28× faster than mlx-dspark, output identical.

@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## v1.10.1
+
+Faster cold starts for KISI models. A server started after a reboot, or after the file has left RAM, now reaches its first token about twice as fast; a warm start is unchanged. Every number below was measured on an Apple M1 Max (64 GB) from process start to the first streamed token (`sudo purge` before each cold start, median of 3); all ten classes of `scripts/uji_semua.py` pass with identical answers.
+
+| Measured on Apple M1 Max (64 GB) | Result |
+|---|---|
+| Inkling 2 Mini KISI (15.9 GB), first token from a cold start | 8.13 → **4.15–4.29 s** |
+| Qwen3.5-35B-A3B KISI (20.4 GB), same | 10.69 → **5.11 s** |
+| Qwen4-35B-A3B KISI (32.2 GB), same | 16.34 → **7.53 s** |
+| Warm start, on and off alternating, 5 starts each | Inkling +0.9 %, Qwen3.5-35B +0.3 %, Qwen4-35B −14.4 % (with 64 GB, part of a 32 GB file leaves RAM between starts) |
+| Answers with and without | Inkling chat and image greedy 64/64 identical to mlx-vlm; Qwen3.5-35B greedy answers to 3 prompts identical |
 
 - **Inkling from a `.kisi4`: first token after a cold start 8.1 → 4.2 s.** With an empty page cache the warm-up before "ready" faulted the weights in from the SSD page by page (6.6 of 8.1 s). The engine now reads the file with 4 threads in 4 MiB chunks as soon as it is open, the text weights without experts first (1.29 GB in 0.20 s), all 15.9 GB in 2.4 s. When the file is already in RAM nothing is read and the start is as before. Measured on Apple M1 Max, Inkling 2 Mini KISI, `sudo purge` before each start: first token 8.13 → 4.15–4.29 s; warm 2.70 → 2.72 s, five starts each, alternating (+0.9%, within noise); chat and image greedy 64/64 tokens identical to the mlx-vlm reference. `BIHABA_INK_AWAL=0` turns it off, `=n` uses n threads. MLX folders and the other engines are unchanged.
 - **Qwen models from a `.kisi4` (`bihaba-kisi`): first token after a cold start 10.7 → 5.1 s.** Same method, now shared in `engines/kisi/kisi_awal.h`. Qwen3.5-35B-A3B KISI (20.4 GB) on Apple M1 Max, `sudo purge` before each start: first token 10.69 → 5.09–5.18 s, all 20.4 GB read in 3.1 s; warm 3.39 → 3.40 s, five starts each, alternating (+0.3%); greedy answers to three prompts identical with and without it from a cold start. `BIHABA_KISI_AWAL=0` turns it off. Only the server (`--daemon`) uses it, so the engine's own benchmarks still measure first use; safetensors folders and the `qwen35` engine are unchanged.
